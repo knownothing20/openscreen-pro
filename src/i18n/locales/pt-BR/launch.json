@@ -2,7 +2,9 @@
 	"tooltips": {
 		"hideHUD": "Ocultar HUD",
 		"hideHUDTip": "Ocultar a barra. Mostre-a de novo pelo ícone da bandeja do sistema.",
-		"closeApp": "Fechar App",
+		"closeApp": "Minimizar para a bandeja",
+		"expandHUD": "Expandir controles",
+		"collapseHUD": "Recolher para botão flutuante",
 		"restartRecording": "Excluir esta gravação e iniciar uma nova",
 		"cancelRecording": "Parar e excluir esta gravação",
 		"pauseRecording": "Pausar gravação",
@@ -65,7 +67,11 @@
 		"emptyTitle": "Nenhuma tela ou janela encontrada",
 		"emptyDescription": "Se você acabou de conceder a permissão de gravação de tela, recarregue este seletor. No macOS, pode ser necessário reabrir o OpenScreen.",
 		"loadFailedDescription": "O OpenScreen não conseguiu carregar as fontes de captura. Recarregue este seletor e tente novamente.",
-		"defaultSourceName": "Tela"
+		"defaultSourceName": "Tela",
+		"windowCrop": "Recortar janela",
+		"windowHint": "Arraste para selecionar. Minimizar, fechar ou redimensionar interrompe e salva a gravação.",
+		"windowAudio": "Com áudio do sistema, apenas este aplicativo e seus processos filhos",
+		"selectRegion": "Região personalizada"
 	},
 	"recording": {
 		"selectSource": "Por favor, selecione uma fonte para gravar",
@@ -102,7 +108,16 @@
 		"previewUnavailable": "Pré-visualização indisponível",
 		"about": "Sobre",
 		"version": "Versão {{version}}",
-		"checkingForUpdates": "Verificando…"
+		"checkingForUpdates": "Verificando…",
+		"afterRecording": "Após a gravação",
+		"afterRecordingEdit": "Abrir o editor",
+		"afterRecordingAsk": "Modo mínimo: perguntar se salvar ou editar",
+		"minimalModeHint": "O modo mínimo não abre o editor. Ao escolher Salvar, o arquivo é mostrado na pasta e a barra flutuante fica pronta para outra gravação; feche-a você mesmo quando terminar.",
+		"stopAfter": "Salvar após · HH / MM / SS (0 desativa)",
+		"recordStart": "Início da gravação",
+		"recordStartStandard": "Escolha uma fonte e contagem 3-2-1",
+		"recordStartInstant": "Instantâneo: um clique já começa",
+		"instantRecordHint": "A gravação instantânea pula o seletor de fonte e a contagem regressiva: grava a seleção atual (ou a tela principal quando nada está selecionado) e começa imediatamente."
 	},
 	"permissions": {
 		"title": "O OpenScreen precisa de algumas permissões",
@@ -158,5 +173,10 @@
 			"screenRequired": "A gravação de tela é necessária para gravar.",
 			"ready": "Tudo pronto."
 		}
+	},
+	"regionSelector": {
+		"hint": "Arraste para selecionar a área a gravar, solte e confirme. Esc cancela.",
+		"confirm": "Gravar esta área",
+		"cancel": "Cancelar"
 	}
 }

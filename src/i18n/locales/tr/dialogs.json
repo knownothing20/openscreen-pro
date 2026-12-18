@@ -88,5 +88,18 @@
 		"audioFiles": "Ses dosyaları",
 		"openscreenProject": "OpenScreen Projesi",
 		"allFiles": "Tüm Dosyalar"
+	},
+	"windowRegionName": "Pencere alanı {{width}}×{{height}}",
+	"windowChanged": "Pencereyi geri yükleyip yeniden seçin.",
+	"windowStopped": "Pencere küçültüldü, kapatıldı veya boyutu değişti. Kaydediliyor.",
+	"regionName": "Bölge {{width}}×{{height}}",
+	"regionInvalid": "Alanı tek bir ekran içinde yeniden seçin.",
+	"regionUnavailable": "Bölge kaydı kullanılamıyor. Tam ekran kaydı engellendi. Windows kayıt yardımcısını kontrol edin.",
+	"postRecording": {
+		"title": "Kayıt tamamlandı",
+		"message": "Kaydınız kaydedildi.",
+		"detail": "Dosya: {{fileName}}\nKaydet: dosyayı klasörde göster ve yeni bir kayıt için hazır kal\nDüzenle: düzenleyiciyi açıp çalışmaya devam et",
+		"save": "Kaydet",
+		"edit": "Düzenle"
 	}
 }

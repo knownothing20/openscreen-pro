@@ -2,7 +2,9 @@
 	"tooltips": {
 		"hideHUD": "HUD ausblenden",
 		"hideHUDTip": "Aufnahmeleiste ausblenden. Über das Symbol im Infobereich wieder einblenden.",
-		"closeApp": "App schließen",
+		"closeApp": "In den Infobereich minimieren",
+		"expandHUD": "Steuerung ausklappen",
+		"collapseHUD": "Zum schwebenden Button einklappen",
 		"restartRecording": "Diese Aufnahme löschen und eine neue starten",
 		"cancelRecording": "Stoppen und diese Aufnahme löschen",
 		"pauseRecording": "Aufnahme pausieren",
@@ -65,7 +67,11 @@
 		"emptyTitle": "Keine Bildschirme oder Fenster gefunden",
 		"emptyDescription": "Wenn du die Berechtigung zur Bildschirmaufnahme gerade erteilt hast, lade diese Auswahl neu. Unter macOS musst du OpenScreen eventuell neu öffnen.",
 		"loadFailedDescription": "OpenScreen konnte die Aufnahmequellen nicht laden. Lade diese Auswahl neu und versuche es erneut.",
-		"defaultSourceName": "Bildschirm"
+		"defaultSourceName": "Bildschirm",
+		"windowCrop": "Fensterbereich",
+		"windowHint": "Bereich ziehen. Verschieben und Verdecken ist möglich. Minimieren, Schließen oder Größenänderung beendet und speichert die Aufnahme.",
+		"windowAudio": "Bei Systemton nur diese App und Unterprozesse aufnehmen",
+		"selectRegion": "Eigener Bereich"
 	},
 	"recording": {
 		"selectSource": "Bitte wähle eine Quelle für die Aufnahme",
@@ -102,7 +108,16 @@
 		"previewUnavailable": "Vorschau nicht verfügbar",
 		"about": "Über",
 		"version": "Version {{version}}",
-		"checkingForUpdates": "Wird geprüft…"
+		"checkingForUpdates": "Wird geprüft…",
+		"afterRecording": "Nach der Aufnahme",
+		"afterRecordingEdit": "Editor öffnen",
+		"afterRecordingAsk": "Minimalmodus: Speichern oder Bearbeiten fragen",
+		"minimalModeHint": "Der Minimalmodus überspringt den Editor. Bei „Speichern“ wird die Datei im Ordner angezeigt und die schwebende Leiste bleibt für eine weitere Aufnahme bereit; schließen Sie sie selbst, wenn Sie fertig sind.",
+		"stopAfter": "Automatisch speichern · HH / MM / SS (0 aus)",
+		"recordStart": "Aufnahmestart",
+		"recordStartStandard": "Quelle wählen, dann 3-2-1-Countdown",
+		"recordStartInstant": "Sofort: ein Klick startet direkt",
+		"instantRecordHint": "Die Sofortaufnahme überspringt Quellenauswahl und Countdown: Sie nimmt die aktuelle Auswahl (oder den Hauptbildschirm, wenn nichts ausgewählt ist) sofort auf."
 	},
 	"permissions": {
 		"title": "OpenScreen benötigt einige Berechtigungen",
@@ -158,5 +173,10 @@
 			"screenRequired": "Zum Aufnehmen ist die Bildschirmaufnahme erforderlich.",
 			"ready": "Alles bereit."
 		}
+	},
+	"regionSelector": {
+		"hint": "Zum Auswählen des Aufnahmebereichs ziehen, loslassen und bestätigen. Esc bricht ab.",
+		"confirm": "Diesen Bereich aufnehmen",
+		"cancel": "Abbrechen"
 	}
 }

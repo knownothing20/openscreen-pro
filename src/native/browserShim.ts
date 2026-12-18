@@ -210,8 +210,12 @@ function createShimElectronAPI() {
 		getCurrentRecordingSession: () => Promise.resolve({ success: false, session: null }),
 		switchToHud: () => Promise.resolve({ success: true }),
 		switchToEditor: () => Promise.resolve({ success: true }),
+		// No tray or native dialog in a plain browser: behave like the regular flow.
+		showPostRecordingChoice: () => Promise.resolve({ action: "edit" as const }),
 		startNewRecording: () => Promise.resolve({ success: true }),
 		openSourceSelector: () => Promise.resolve({ success: true }),
+		openRegionSelector: () => Promise.resolve({ opened: false }),
+		confirmRegionSelection: () => Promise.resolve({ success: false }),
 		setHasUnsavedChanges: () => undefined,
 		sendCloseConfirmResponse: () => undefined,
 		onRequestCloseConfirm: () => () => undefined,
@@ -235,6 +239,7 @@ function createShimElectronAPI() {
 			return Promise.resolve(source);
 		},
 		getSelectedSource: () => Promise.resolve(shimSelectedSource),
+		resolveInstantRecordingSource: () => Promise.resolve(shimSelectedSource),
 		onSelectedSourceChanged: (callback: (source: ShimDesktopSource | null) => void) => {
 			shimSelectedSourceListeners.add(callback);
 			return () => shimSelectedSourceListeners.delete(callback);

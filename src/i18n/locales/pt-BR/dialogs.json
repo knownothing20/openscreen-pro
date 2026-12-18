@@ -88,5 +88,18 @@
 		"audioFiles": "Arquivos de áudio",
 		"openscreenProject": "Projeto OpenScreen",
 		"allFiles": "Todos os Arquivos"
+	},
+	"windowRegionName": "Área da janela {{width}}×{{height}}",
+	"windowChanged": "Restaure a janela e selecione novamente.",
+	"windowStopped": "Janela minimizada, fechada ou redimensionada. Salvando.",
+	"regionName": "Região {{width}}×{{height}}",
+	"regionInvalid": "Selecione a área novamente em uma única tela.",
+	"regionUnavailable": "Gravação de região indisponível. A captura da tela inteira foi bloqueada. Verifique o módulo de captura do Windows.",
+	"postRecording": {
+		"title": "Gravação concluída",
+		"message": "Sua gravação foi salva.",
+		"detail": "Arquivo: {{fileName}}\nSalvar: mostrar o arquivo na pasta e ficar pronto para outra gravação\nEditar: abrir o editor para continuar",
+		"save": "Salvar",
+		"edit": "Editar"
 	}
 }

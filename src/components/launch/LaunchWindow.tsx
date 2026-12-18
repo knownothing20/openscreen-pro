@@ -19,6 +19,7 @@ import type { WebcamQualityId } from "../../hooks/webcamCaptureTarget";
 import { requestCameraAccess } from "../../lib/requestCameraAccess";
 import {
 	HudCameraButton,
+	HudCompactPill,
 	HudCursorButton,
 	HudDivider,
 	HudDragHandle,
@@ -58,6 +59,9 @@ const AVAILABLE_LOCALES = getAvailableLocales();
 // Used only when the renderer can't see a real display (tests, headless).
 const FALLBACK_SCREEN_HEIGHT = 1080;
 
+/** Grace period before the unfolded bar folds back into the pill once the pointer leaves it. */
+const HUD_AUTO_COLLAPSE_DELAY_MS = 450;
+
 /**
  * Work-area height of the display, which is what the HUD's vertical budget is
  * really bounded by. Deliberately NOT `window.innerHeight`: the overlay window's
@@ -94,6 +98,7 @@ export function LaunchWindow() {
 	// tooltip/aria-label sentence ("Language: Deutsch").
 	const languageCode = locale.split("-")[0].toUpperCase();
 
+	const [stopAfter, setStopAfter] = useState(0);
 	const {
 		recording,
 		paused,
@@ -129,7 +134,14 @@ export function LaunchWindow() {
 		markerCount,
 		markerToastOpacity,
 		setMarkerToastOpacity,
-	} = useScreenRecorder();
+	} = useScreenRecorder(stopAfter);
+	const wasRecording = useRef(false);
+	useEffect(() => {
+		if (wasRecording.current && !recording) setStopAfter(0);
+		wasRecording.current = recording;
+	}, [recording]);
+	const timerSeconds =
+		recording && stopAfter ? Math.max(0, stopAfter - elapsedSeconds) : elapsedSeconds;
 
 	// Choosing a device and switching one on are deliberately separate concerns.
 	// The mic and camera buttons are plain on/off toggles that use whatever device
@@ -139,9 +151,18 @@ export function LaunchWindow() {
 	// camera on take two clicks.
 	const [isDeviceSettingsOpen, setIsDeviceSettingsOpen] = useState(false);
 	const [isLanguageMenuOpen, setIsLanguageMenuOpen] = useState(false);
+	// The HUD rests as a small floating pill; the full bar unfolds on demand.
+	const [hudCollapsed, setHudCollapsed] = useState(true);
 	const [trayLayout, setTrayLayout] = useState<"horizontal" | "vertical">(
 		() => loadUserPreferences().trayLayout,
 	);
+	// Minimal mode: a finished recording asks save-or-edit with a native dialog instead of
+	// always opening the editor window. Read fresh by the recorder at save time too, so
+	// this state only drives the settings panel's selection.
+	const [minimalMode, setMinimalMode] = useState(() => loadUserPreferences().minimalMode);
+	// Instant recording: one click starts right away (no picker, no countdown). Read fresh
+	// by the click handler and the recorder at start time; this state drives the panel.
+	const [instantRecord, setInstantRecord] = useState(() => loadUserPreferences().instantRecord);
 	// False until the platform, and on macOS and Linux the native helper, have answered: the
 	// cursor toggle is only shown once it is known to change something.
 	const [supportsCursorModeToggle, setSupportsCursorModeToggle] = useState(false);
@@ -703,6 +724,19 @@ export function LaunchWindow() {
 				const source = await window.electronAPI.getSelectedSource();
 				if (!cancelled) {
 					applySelectedSource(source);
+					// Instant mode: pre-resolve a source while the HUD idles, so the Record
+					// click has no enumeration round-trip in front of it. Skipped when a
+					// source is already selected (the user's pick wins) and where another
+					// authority owns the choice (the main process answers null there).
+					if (!source && loadUserPreferences().instantRecord) {
+						const resolveInstant = window.electronAPI.resolveInstantRecordingSource;
+						if (resolveInstant) {
+							const fallback = await resolveInstant().catch(() => null);
+							if (!cancelled && fallback) {
+								applySelectedSource(fallback);
+							}
+						}
+					}
 				}
 			} catch (error) {
 				console.warn("Failed to refresh selected source:", error);
@@ -721,7 +755,7 @@ export function LaunchWindow() {
 	useEffect(() => {
 		const cleanupSourceChanged = window.electronAPI?.onSelectedSourceChanged?.((source) => {
 			applySelectedSource(source);
-			if (!recordAfterSourceSelectionRef.current || recording) {
+			if (!source || !recordAfterSourceSelectionRef.current || recording) {
 				return;
 			}
 
@@ -761,7 +795,7 @@ export function LaunchWindow() {
 			// it to select, and waiting for a selection that can never arrive left
 			// the record button opening a modal instead of recording.
 			const sourceSelected = portalOwnsSource || (sourceSelectedOverride ?? hasSelectedSource);
-			if (!sourceSelected && !recording) {
+			const openPickerThenRecord = () => {
 				recordAfterSourceSelectionRef.current = true;
 				void openSourceSelector()
 					.then((result) => {
@@ -783,6 +817,26 @@ export function LaunchWindow() {
 					.catch(() => {
 						recordAfterSourceSelectionRef.current = false;
 					});
+			};
+			if (!sourceSelected && !recording) {
+				if (loadUserPreferences().instantRecord) {
+					// Instant recording never detours through the picker: ask main for a
+					// source right now (the current one, or the primary display) and start
+					// as soon as it answers. No source resolved → regular picker fallback.
+					void window.electronAPI
+						.resolveInstantRecordingSource?.()
+						.then((source) => {
+							if (source) {
+								applySelectedSource(source);
+								void startWhenDevicesReady();
+								return;
+							}
+							openPickerThenRecord();
+						})
+						.catch(() => openPickerThenRecord());
+					return;
+				}
+				openPickerThenRecord();
 				return;
 			}
 
@@ -796,6 +850,7 @@ export function LaunchWindow() {
 			saving,
 			startWhenDevicesReady,
 			toggleRecording,
+			applySelectedSource,
 		],
 	);
 	const handleRecordClick = useCallback(() => handleRecordButtonClick(), [handleRecordButtonClick]);
@@ -852,6 +907,18 @@ export function LaunchWindow() {
 			return nextLayout;
 		});
 	}, [closePopovers]);
+
+	/** Persists the post-recording behaviour: false opens the editor, true is minimal mode. */
+	const handleSelectMinimalMode = useCallback((next: boolean) => {
+		saveUserPreferences({ minimalMode: next });
+		setMinimalMode(next);
+	}, []);
+
+	/** Persists the recording start: false is picker + countdown, true is instant record. */
+	const handleSelectInstantRecord = useCallback((next: boolean) => {
+		saveUserPreferences({ instantRecord: next });
+		setInstantRecord(next);
+	}, []);
 
 	/**
 	 * Write a recording preference back to the main-process session store.
@@ -1047,6 +1114,86 @@ export function LaunchWindow() {
 		}
 	}, [isPopoverOpen, setHudMouseEventsEnabled]);
 
+	// ---------------------------------------------------------------------------
+	// Compact pill / expanded bar
+	//
+	// The HUD rests as a small capsule (drag grip + record + expand). Unfolding shows the
+	// full bar; moving the pointer off the bar folds it back, unless a popover is open, a
+	// take is being saved, or the bar is being dragged. The bar itself never unmounts and
+	// is only `visibility: hidden` when folded, so its measured size — and the overlay
+	// window's size — is identical in both states: no native resize on toggle.
+	// ---------------------------------------------------------------------------
+	const pointerInBarRef = useRef(false);
+	const collapseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const hudCollapsedRef = useRef(hudCollapsed);
+	hudCollapsedRef.current = hudCollapsed;
+	const isPopoverOpenRef = useRef(isPopoverOpen);
+	isPopoverOpenRef.current = isPopoverOpen;
+	const savingRef = useRef(saving);
+	savingRef.current = saving;
+
+	const clearHudCollapseTimer = useCallback(() => {
+		if (collapseTimerRef.current) {
+			clearTimeout(collapseTimerRef.current);
+			collapseTimerRef.current = null;
+		}
+	}, []);
+
+	const expandHud = useCallback(() => {
+		clearHudCollapseTimer();
+		setHudCollapsed(false);
+	}, [clearHudCollapseTimer]);
+
+	const collapseHud = useCallback(() => {
+		clearHudCollapseTimer();
+		setIsDeviceSettingsOpen(false);
+		setIsLanguageMenuOpen(false);
+		setHudCollapsed(true);
+	}, [clearHudCollapseTimer]);
+
+	const scheduleHudCollapse = useCallback(() => {
+		clearHudCollapseTimer();
+		collapseTimerRef.current = setTimeout(() => {
+			collapseTimerRef.current = null;
+			if (
+				pointerInBarRef.current ||
+				isDraggingHudRef.current ||
+				isPopoverOpenRef.current ||
+				savingRef.current
+			) {
+				return;
+			}
+			setHudCollapsed(true);
+		}, HUD_AUTO_COLLAPSE_DELAY_MS);
+	}, [clearHudCollapseTimer]);
+
+	useEffect(() => clearHudCollapseTimer, [clearHudCollapseTimer]);
+
+	// A popover (device settings, language menu) or a save keeps the bar open while it is
+	// active — the pointer is up in the popover, not on the bar. Once it closes, fold back
+	// unless the pointer came back to the bar.
+	useEffect(() => {
+		if (isPopoverOpen || saving) return;
+		if (hudCollapsedRef.current || pointerInBarRef.current) return;
+		scheduleHudCollapse();
+	}, [isPopoverOpen, saving, scheduleHudCollapse]);
+
+	const handleBarPointerEnter = useCallback(() => {
+		pointerInBarRef.current = true;
+		enableHudMouseEvents();
+	}, [enableHudMouseEvents]);
+
+	const handleBarPointerMove = useCallback(() => {
+		pointerInBarRef.current = true;
+	}, []);
+
+	const handleBarPointerLeave = useCallback(() => {
+		pointerInBarRef.current = false;
+		handlePointerLeave();
+		if (isPopoverOpen || saving || isDraggingHudRef.current) return;
+		scheduleHudCollapse();
+	}, [handlePointerLeave, isPopoverOpen, saving, scheduleHudCollapse]);
+
 	const dismissSoftwareFallbackForever = useCallback(() => {
 		dismissSoftwareEncoderFallbackNotice(true);
 	}, [dismissSoftwareEncoderFallbackNotice]);
@@ -1103,6 +1250,14 @@ export function LaunchWindow() {
 				t("deviceSettings.noticeOpacityMedium"),
 				t("deviceSettings.noticeOpacityLow"),
 			],
+			afterRecording: t("deviceSettings.afterRecording"),
+			afterRecordingEdit: t("deviceSettings.afterRecordingEdit"),
+			afterRecordingAsk: t("deviceSettings.afterRecordingAsk"),
+			minimalModeHint: t("deviceSettings.minimalModeHint"),
+			recordStart: t("deviceSettings.recordStart"),
+			recordStartStandard: t("deviceSettings.recordStartStandard"),
+			recordStartInstant: t("deviceSettings.recordStartInstant"),
+			instantRecordHint: t("deviceSettings.instantRecordHint"),
 		}),
 		[t, tCommon],
 	);
@@ -1129,195 +1284,220 @@ export function LaunchWindow() {
 			{/* One bottom-anchored stack: the bar, then whatever floats above it.
 			    Everything is laid out by flexbox relative to the bar, so no popover
 			    needs a measured position and none of them can move the window. */}
-			<div ref={hudAnchorRef} className={styles.hudAnchor}>
+			<div ref={hudAnchorRef} data-hud-anchor="true" className={styles.hudAnchor}>
 				<HudLayoutProvider value={isVertical}>
-					<div
-						ref={setHudBarEl}
-						data-hud-interactive="true"
-						data-tray-layout={trayLayout}
-						className={`${styles.hudBar} ${isVertical ? styles.hudBarVertical : styles.hudBarHorizontal}`}
-						onPointerEnter={enableHudMouseEvents}
-						onPointerDown={enableHudMouseEvents}
-						onMouseEnter={enableHudMouseEvents}
-						onMouseLeave={handlePointerLeave}
-					>
-						<HudDragHandle
-							vertical={isVertical}
-							nativeDrag={isLinuxHud}
-							onPointerDown={handleHudDragPointerDown}
-							onPointerMove={handleHudDragPointerMove}
-							onPointerEnd={handleHudDragPointerEnd}
-						/>
+					<div className={styles.hudStage}>
+						<div
+							ref={setHudBarEl}
+							data-hud-interactive="true"
+							data-tray-layout={trayLayout}
+							data-collapsed={hudCollapsed || undefined}
+							className={`${styles.hudBar} ${isVertical ? styles.hudBarVertical : styles.hudBarHorizontal} ${hudCollapsed ? styles.hudBarCollapsed : ""}`}
+							onPointerEnter={handleBarPointerEnter}
+							onPointerMove={handleBarPointerMove}
+							onPointerDown={enableHudMouseEvents}
+							onPointerLeave={handleBarPointerLeave}
+						>
+							<HudDragHandle
+								vertical={isVertical}
+								nativeDrag={isLinuxHud}
+								onPointerDown={handleHudDragPointerDown}
+								onPointerMove={handleHudDragPointerMove}
+								onPointerEnd={handleHudDragPointerEnd}
+							/>
 
-						<HudDivider vertical={isVertical} />
+							<HudDivider vertical={isVertical} />
 
-						<HudTrayLayoutButton
-							vertical={isVertical}
-							label={isVertical ? t("tooltips.useHorizontalTray") : t("tooltips.useVerticalTray")}
-							onClick={toggleTrayLayout}
-						/>
+							<HudTrayLayoutButton
+								vertical={isVertical}
+								label={isVertical ? t("tooltips.useHorizontalTray") : t("tooltips.useVerticalTray")}
+								onClick={toggleTrayLayout}
+							/>
 
-						{/* No source button on Linux: `SelectSources` has no parameter
+							{/* No source button on Linux: `SelectSources` has no parameter
 					    naming a source, so nothing this picker returned could reach
 					    the capture. It raised a second portal dialog of its own —
 					    via `desktopCapturer.getSources()` — whose grant was then
 					    discarded, which is why picking a window here changed
 					    nothing. The compositor's picker is the only one that
 					    decides, and it appears when recording starts. */}
-						{!portalOwnsSource && (
-							<HudSourceButton
-								vertical={isVertical}
-								label={
-									hasSelectedSource ? selectedSource : (rememberedSourceName ?? selectedSource)
-								}
-								tooltip={
-									hasSelectedSource || rememberedSourceName !== null
-										? t("tooltips.changeSource")
-										: t("recording.selectSource")
-								}
-								remembered={!hasSelectedSource && rememberedSourceName !== null}
-								disabled={controlsLocked}
-								onClick={openSourceSelector}
-							/>
-						)}
-
-						<HudDivider vertical={isVertical} />
-
-						{/* System audio / mic / camera / cursor — each its own standalone
-					    transparent icon button (no shared group pill), matching the
-					    design exactly: rest color is muted gray, active/enabled color
-					    is the accent green. */}
-						<HudSystemAudioButton
-							enabled={systemAudioEnabled}
-							locked={controlsLocked}
-							name={t("audio.systemAudio")}
-							tooltip={t("tooltips.systemAudio")}
-							onClick={toggleSystemAudio}
-						/>
-						{/* The gear configures the two toggles beside it, so the three sit
-					    closer together than the bar's normal control spacing — proximity
-					    is the design's own grouping device, no extra furniture needed. */}
-						<div
-							className={`${styles.hudControlGroup} ${isVertical ? styles.hudControlGroupVertical : ""}`}
-						>
-							{microphoneOffered && (
-								<HudMicButton
-									enabled={microphoneEnabled}
-									locked={controlsLocked}
-									name={t("audio.microphone")}
-									tooltip={t("tooltips.microphone")}
-									onClick={toggleMicrophone}
+							{!portalOwnsSource && (
+								<HudSourceButton
+									vertical={isVertical}
+									label={
+										hasSelectedSource ? selectedSource : (rememberedSourceName ?? selectedSource)
+									}
+									tooltip={
+										hasSelectedSource || rememberedSourceName !== null
+											? t("tooltips.changeSource")
+											: t("recording.selectSource")
+									}
+									remembered={!hasSelectedSource && rememberedSourceName !== null}
+									disabled={controlsLocked}
+									onClick={openSourceSelector}
 								/>
 							)}
-							<HudCameraButton
-								enabled={webcamEnabled}
-								locked={controlsLocked}
-								name={t("webcam.camera")}
-								tooltip={t("tooltips.camera")}
-								onClick={toggleWebcam}
-							/>
-							<HudSettingsButton
-								buttonRef={settingsTriggerRef}
-								locked={controlsLocked}
-								expanded={isDeviceSettingsOpen}
-								label={t("deviceSettings.title")}
-								onClick={toggleDeviceSettings}
-							/>
-						</div>
-						{supportsCursorModeToggle && (
-							<HudCursorButton
-								editableOverlay={cursorCaptureMode === "editable-overlay"}
-								locked={controlsLocked}
-								name={t("cursor.name")}
-								tooltip={
-									cursorCaptureMode === "editable-overlay"
-										? t("cursor.editableTip")
-										: t("cursor.systemTip")
-								}
-								onClick={toggleCursorMode}
-							/>
-						)}
-
-						<HudDivider vertical={isVertical} />
-
-						<HudRecordButton
-							recording={recording}
-							paused={paused}
-							saving={saving}
-							elapsedSeconds={elapsedSeconds}
-							label={recordLabel}
-							savingLabel={t("recording.saving")}
-							onClick={handleRecordClick}
-						/>
-
-						{!recording && (
-							<HudStudioButton
-								disabled={saving}
-								label={t("tooltips.openStudio")}
-								onClick={openStudio}
-							/>
-						)}
-
-						{recording && (
-							<HudMarkerButton
-								disabled={saving}
-								label={t("tooltips.addMarker")}
-								count={markerCount}
-								onClick={() => void dropRecordingMarker()}
-							/>
-						)}
-
-						{recording && (
-							<HudRecordingControls
-								vertical={isVertical}
-								paused={paused}
-								saving={saving}
-								canPause={canPauseRecording}
-								pauseLabel={paused ? t("tooltips.resumeRecording") : t("tooltips.pauseRecording")}
-								restartLabel={t("tooltips.restartRecording")}
-								cancelLabel={t("tooltips.cancelRecording")}
-								onTogglePause={togglePaused}
-								onRestart={restartRecording}
-								onCancel={cancelRecording}
-							/>
-						)}
-
-						{!isLinuxHud && (
-							<HudNotesButton
-								disabled={saving}
-								label={t("tooltips.openNotes")}
-								onClick={openNotes}
-							/>
-						)}
-
-						<HudDivider vertical={isVertical} />
-
-						{/* Right sidebar controls */}
-						<div
-							className={`flex items-center gap-[5px] ${isVertical ? "flex-col" : ""} ${styles.electronNoDrag}`}
-						>
-							<HudLanguageButton
-								buttonRef={languageTriggerRef}
-								vertical={isVertical}
-								code={languageCode}
-								label={t("languageWithName", { language: activeLanguageLabel })}
-								disabled={saving}
-								expanded={isLanguageMenuOpen}
-								onClick={toggleLanguageMenu}
-							/>
 
 							<HudDivider vertical={isVertical} />
 
-							<HudWindowControls
-								vertical={isVertical}
-								disabled={saving}
-								hideLabel={t("tooltips.hideHUD")}
-								hideTooltip={t("tooltips.hideHUDTip")}
-								closeLabel={t("tooltips.closeApp")}
-								onHide={sendHudOverlayHide}
-								onClose={sendHudOverlayClose}
+							{/* System audio / mic / camera / cursor — each its own standalone
+					    transparent icon button (no shared group pill), matching the
+					    design exactly: rest color is muted gray, active/enabled color
+					    is the accent green. */}
+							<HudSystemAudioButton
+								enabled={systemAudioEnabled}
+								locked={controlsLocked}
+								name={t("audio.systemAudio")}
+								tooltip={t("tooltips.systemAudio")}
+								onClick={toggleSystemAudio}
 							/>
+							{/* The gear configures the two toggles beside it, so the three sit
+					    closer together than the bar's normal control spacing — proximity
+					    is the design's own grouping device, no extra furniture needed. */}
+							<div
+								className={`${styles.hudControlGroup} ${isVertical ? styles.hudControlGroupVertical : ""}`}
+							>
+								{microphoneOffered && (
+									<HudMicButton
+										enabled={microphoneEnabled}
+										locked={controlsLocked}
+										name={t("audio.microphone")}
+										tooltip={t("tooltips.microphone")}
+										onClick={toggleMicrophone}
+									/>
+								)}
+								<HudCameraButton
+									enabled={webcamEnabled}
+									locked={controlsLocked}
+									name={t("webcam.camera")}
+									tooltip={t("tooltips.camera")}
+									onClick={toggleWebcam}
+								/>
+								<HudSettingsButton
+									buttonRef={settingsTriggerRef}
+									locked={controlsLocked}
+									expanded={isDeviceSettingsOpen}
+									label={t("deviceSettings.title")}
+									onClick={toggleDeviceSettings}
+								/>
+							</div>
+							{supportsCursorModeToggle && (
+								<HudCursorButton
+									editableOverlay={cursorCaptureMode === "editable-overlay"}
+									locked={controlsLocked}
+									name={t("cursor.name")}
+									tooltip={
+										cursorCaptureMode === "editable-overlay"
+											? t("cursor.editableTip")
+											: t("cursor.systemTip")
+									}
+									onClick={toggleCursorMode}
+								/>
+							)}
+
+							<HudDivider vertical={isVertical} />
+
+							<HudRecordButton
+								recording={recording}
+								paused={paused}
+								saving={saving}
+								elapsedSeconds={timerSeconds}
+								label={recordLabel}
+								savingLabel={t("recording.saving")}
+								onClick={handleRecordClick}
+							/>
+
+							{!recording && (
+								<HudStudioButton
+									disabled={saving}
+									label={t("tooltips.openStudio")}
+									onClick={openStudio}
+								/>
+							)}
+
+							{recording && (
+								<HudMarkerButton
+									disabled={saving}
+									label={t("tooltips.addMarker")}
+									count={markerCount}
+									onClick={() => void dropRecordingMarker()}
+								/>
+							)}
+
+							{recording && (
+								<HudRecordingControls
+									vertical={isVertical}
+									paused={paused}
+									saving={saving}
+									canPause={canPauseRecording}
+									pauseLabel={paused ? t("tooltips.resumeRecording") : t("tooltips.pauseRecording")}
+									restartLabel={t("tooltips.restartRecording")}
+									cancelLabel={t("tooltips.cancelRecording")}
+									onTogglePause={togglePaused}
+									onRestart={restartRecording}
+									onCancel={cancelRecording}
+								/>
+							)}
+
+							{!isLinuxHud && (
+								<HudNotesButton
+									disabled={saving}
+									label={t("tooltips.openNotes")}
+									onClick={openNotes}
+								/>
+							)}
+
+							<HudDivider vertical={isVertical} />
+
+							{/* Right sidebar controls */}
+							<div
+								className={`flex items-center gap-[5px] ${isVertical ? "flex-col" : ""} ${styles.electronNoDrag}`}
+							>
+								<HudLanguageButton
+									buttonRef={languageTriggerRef}
+									vertical={isVertical}
+									code={languageCode}
+									label={t("languageWithName", { language: activeLanguageLabel })}
+									disabled={saving}
+									expanded={isLanguageMenuOpen}
+									onClick={toggleLanguageMenu}
+								/>
+
+								<HudDivider vertical={isVertical} />
+
+								<HudWindowControls
+									vertical={isVertical}
+									disabled={saving}
+									collapseLabel={t("tooltips.collapseHUD")}
+									hideLabel={t("tooltips.hideHUD")}
+									hideTooltip={t("tooltips.hideHUDTip")}
+									closeLabel={t("tooltips.closeApp")}
+									onCollapse={collapseHud}
+									onHide={sendHudOverlayHide}
+									onClose={sendHudOverlayClose}
+								/>
+							</div>
 						</div>
+
+						{hudCollapsed && (
+							<HudCompactPill
+								recording={recording}
+								paused={paused}
+								saving={saving}
+								elapsedSeconds={timerSeconds}
+								recordLabel={recordLabel}
+								savingLabel={t("recording.saving")}
+								expandLabel={t("tooltips.expandHUD")}
+								nativeDrag={isLinuxHud}
+								onRecord={handleRecordClick}
+								onExpand={expandHud}
+								onPointerEnter={enableHudMouseEvents}
+								onPointerDown={enableHudMouseEvents}
+								onDragPointerDown={handleHudDragPointerDown}
+								onDragPointerMove={handleHudDragPointerMove}
+								onDragPointerEnd={handleHudDragPointerEnd}
+							/>
+						)}
 					</div>
 				</HudLayoutProvider>
 
@@ -1345,6 +1525,14 @@ export function LaunchWindow() {
 								onSelectCameraQuality={handleSelectCameraQuality}
 								noticeOpacity={markerToastOpacity}
 								onSelectNoticeOpacity={(value) => void setMarkerToastOpacity(value)}
+								minimalMode={minimalMode}
+								onSelectMinimalMode={handleSelectMinimalMode}
+								instantRecord={instantRecord}
+								onSelectInstantRecord={handleSelectInstantRecord}
+								stopAfter={stopAfter}
+								onSetStopAfter={setStopAfter}
+								timerLabel={t("deviceSettings.stopAfter")}
+								timerDisabled={recording || saving}
 								onSelectMic={handleSelectMicDevice}
 								onSelectCamera={handleSelectCameraDevice}
 								onCheckForUpdates={handleCheckForUpdates}

@@ -229,11 +229,15 @@ vi.mock("@/contexts/I18nContext", () => ({
 }));
 
 function renderLaunchWindow() {
-	return render(
+	const utils = render(
 		<TooltipProvider>
 			<LaunchWindow />
 		</TooltipProvider>,
 	);
+	// The HUD now rests as the compact pill; unfold the full bar for the tests that
+	// exercise its controls. Tests of the resting state render <LaunchWindow /> directly.
+	fireEvent.click(screen.getByTestId("hud-pill-expand-button"));
+	return utils;
 }
 
 /**
@@ -286,6 +290,7 @@ function stubElectronAPI(getSelectedSource: Window["electronAPI"]["getSelectedSo
 		setRecordingPrefs: vi.fn(async (prefs) => prefs),
 		openNotes: vi.fn(),
 		switchToEditor: vi.fn(async () => undefined),
+		resolveInstantRecordingSource: vi.fn(async () => null),
 		onSelectedSourceChanged: vi.fn((callback) => {
 			selectedSourceChangedListeners.push(callback);
 			return () => {
@@ -403,6 +408,34 @@ describe("LaunchWindow record button", () => {
 		expect(recorderState.value.toggleRecording).not.toHaveBeenCalled();
 	});
 
+	it("starts instant recording without the picker when no source is selected", async () => {
+		localStorage.setItem("openscreen_user_preferences", JSON.stringify({ instantRecord: true }));
+		window.electronAPI.resolveInstantRecordingSource = vi.fn(async () => displayOneSource);
+		renderLaunchWindow();
+		await waitForSourceSelectionSubscription();
+
+		fireEvent.click(await screen.findByTestId("launch-record-button"));
+
+		await waitFor(() => {
+			expect(recorderState.value.toggleRecording).toHaveBeenCalledTimes(1);
+		});
+		expect(window.electronAPI.openSourceSelector).not.toHaveBeenCalled();
+		expect(window.electronAPI.resolveInstantRecordingSource).toHaveBeenCalled();
+	});
+
+	it("falls back to the source picker in instant mode when no source can be resolved", async () => {
+		localStorage.setItem("openscreen_user_preferences", JSON.stringify({ instantRecord: true }));
+		renderLaunchWindow();
+		await waitForSourceSelectionSubscription();
+
+		fireEvent.click(await screen.findByTestId("launch-record-button"));
+
+		await waitFor(() => {
+			expect(window.electronAPI.openSourceSelector).toHaveBeenCalledTimes(1);
+		});
+		expect(recorderState.value.toggleRecording).not.toHaveBeenCalled();
+	});
+
 	it("does not render an auto-zoom toggle button (auto-zoom is systematic)", () => {
 		renderLaunchWindow();
 		expect(screen.queryByTestId("launch-auto-zoom-button")).toBeNull();
@@ -413,6 +446,7 @@ describe("LaunchWindow record button", () => {
 		await waitForSourceSelectionSubscription();
 
 		fireEvent.click(await screen.findByTestId("launch-record-button"));
+		await waitFor(() => expect(window.electronAPI.openSourceSelector).toHaveBeenCalledTimes(1));
 		emitSelectedSourceChanged(displayOneSource);
 
 		await waitFor(() => {
@@ -1355,7 +1389,7 @@ describe("LaunchWindow overlay sizing", () => {
 		// The anchor wraps the bar and the stack above it: with the menu open it is
 		// taller than the bar, and that whole height must stay inside the work area.
 		const stackHeight = 56 + HUD_POPOVER_GAP + 300;
-		stubBox(bar.parentElement as HTMLElement, 400, stackHeight);
+		stubBox(bar.closest("[data-hud-anchor]") as HTMLElement, 400, stackHeight);
 		await flushResizeObservers();
 
 		// The stub sits at (0, 0), which is not where the stack is in the allocated
@@ -1790,6 +1824,46 @@ describe("LaunchWindow device settings", () => {
 		});
 	});
 
+	it("defaults to minimal mode and persists the editor flow from the settings panel", async () => {
+		renderLaunchWindow();
+
+		fireEvent.click(await screen.findByTestId("launch-device-settings-button"));
+		const panel = await screen.findByTestId("hud-device-settings");
+
+		const editorOption = within(panel).getByTestId("after-recording-editor");
+		const minimalOption = within(panel).getByTestId("after-recording-minimal");
+		expect(minimalOption).toHaveAttribute("aria-checked", "true");
+		expect(editorOption).toHaveAttribute("aria-checked", "false");
+
+		fireEvent.click(editorOption);
+
+		expect(editorOption).toHaveAttribute("aria-checked", "true");
+		expect(minimalOption).toHaveAttribute("aria-checked", "false");
+		expect(JSON.parse(localStorage.getItem("openscreen_user_preferences") ?? "{}")).toMatchObject({
+			minimalMode: false,
+		});
+	});
+
+	it("defaults to instant recording and persists the standard flow from the settings panel", async () => {
+		renderLaunchWindow();
+
+		fireEvent.click(await screen.findByTestId("launch-device-settings-button"));
+		const panel = await screen.findByTestId("hud-device-settings");
+
+		const standardOption = within(panel).getByTestId("record-start-standard");
+		const instantOption = within(panel).getByTestId("record-start-instant");
+		expect(instantOption).toHaveAttribute("aria-checked", "true");
+		expect(standardOption).toHaveAttribute("aria-checked", "false");
+
+		fireEvent.click(standardOption);
+
+		expect(standardOption).toHaveAttribute("aria-checked", "true");
+		expect(instantOption).toHaveAttribute("aria-checked", "false");
+		expect(JSON.parse(localStorage.getItem("openscreen_user_preferences") ?? "{}")).toMatchObject({
+			instantRecord: false,
+		});
+	});
+
 	it("selects a device without switching it on", async () => {
 		micDevicesState.value = [
 			{ deviceId: "mic-a", label: "Mic A", groupId: "g" },
@@ -2098,5 +2172,82 @@ describe("LaunchWindow software encoder fallback notice", () => {
 
 		expect(recorderState.value.dismissSoftwareEncoderFallbackNotice).toHaveBeenCalledTimes(1);
 		expect(recorderState.value.dismissSoftwareEncoderFallbackNotice).toHaveBeenCalledWith(true);
+	});
+});
+
+describe("LaunchWindow compact pill", () => {
+	beforeEach(() => {
+		platformState.value = "darwin";
+		resetLaunchMocks();
+	});
+
+	afterEach(() => {
+		cleanup();
+		vi.unstubAllGlobals();
+	});
+
+	function renderRestingHud() {
+		return render(
+			<TooltipProvider>
+				<LaunchWindow />
+			</TooltipProvider>,
+		);
+	}
+
+	function barElement(): HTMLElement {
+		return screen.getByTestId("hud-drag-handle").closest("[data-tray-layout]") as HTMLElement;
+	}
+
+	it("rests as the compact pill with the full bar folded away", async () => {
+		renderRestingHud();
+
+		expect(await screen.findByTestId("hud-pill")).toBeInTheDocument();
+		expect(screen.getByTestId("hud-pill-record-button")).toBeInTheDocument();
+		expect(screen.getByTestId("hud-pill-expand-button")).toBeInTheDocument();
+		expect(barElement()).toHaveAttribute("data-collapsed", "true");
+	});
+
+	it("unfolds the full bar from the pill and folds it back with the collapse button", async () => {
+		renderRestingHud();
+
+		fireEvent.click(await screen.findByTestId("hud-pill-expand-button"));
+
+		expect(screen.queryByTestId("hud-pill")).not.toBeInTheDocument();
+		expect(barElement()).not.toHaveAttribute("data-collapsed");
+
+		fireEvent.click(screen.getByTestId("launch-hud-collapse-button"));
+
+		expect(screen.getByTestId("hud-pill")).toBeInTheDocument();
+		expect(barElement()).toHaveAttribute("data-collapsed", "true");
+	});
+
+	it("folds back into the pill once the pointer leaves the unfolded bar", async () => {
+		renderRestingHud();
+		fireEvent.click(await screen.findByTestId("hud-pill-expand-button"));
+		const bar = barElement();
+
+		fireEvent.pointerEnter(bar);
+		fireEvent.pointerOut(bar, { relatedTarget: document.body });
+
+		await waitFor(
+			() => {
+				expect(screen.getByTestId("hud-pill")).toBeInTheDocument();
+				expect(barElement()).toHaveAttribute("data-collapsed", "true");
+			},
+			{ timeout: 2000 },
+		);
+	});
+
+	it("shows the elapsed timer on the pill while recording and stops from it", async () => {
+		recorderState.value.recording = true;
+		recorderState.value.elapsedSeconds = 42;
+		recorderState.value.toggleRecording = vi.fn();
+
+		renderRestingHud();
+
+		const recordButton = await screen.findByTestId("hud-pill-record-button");
+		expect(recordButton).toHaveTextContent("00:42");
+		fireEvent.click(recordButton);
+		expect(recorderState.value.toggleRecording).toHaveBeenCalledTimes(1);
 	});
 });

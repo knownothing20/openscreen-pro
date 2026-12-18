@@ -189,6 +189,7 @@ ipcMain.on("hud-overlay-hide", () => {
 // renderer re-derives the answer from scratch on every tick, so no dropped message,
 // dead hook or stale flag can strand it.
 const HUD_CURSOR_POLL_MS = 32;
+let hudWantsCursorPoll = false;
 let hudCursorPoll: ReturnType<typeof setInterval> | null = null;
 let hudLastPoint: { x: number; y: number } | null = null;
 
@@ -198,9 +199,26 @@ function stopHudCursorPoll() {
 	hudLastPoint = null;
 }
 
+function resumeHudCursorPoll() {
+	const win = hudOverlayWindow;
+	if (!hudWantsCursorPoll || hudCursorPoll || !win || win.isDestroyed()) return;
+	if (win.isVisible() && !win.isMinimized()) {
+		hudCursorPoll = setInterval(pollHudCursor, HUD_CURSOR_POLL_MS);
+	}
+}
+
 function pollHudCursor() {
 	const win = hudOverlayWindow;
-	if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) return;
+	if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) {
+		stopHudCursorPoll();
+		return;
+	}
+	const contents = win.webContents;
+	if (contents.isDestroyed() || contents.isCrashed()) {
+		stopHudCursorPoll();
+		return;
+	}
+	if (contents.isLoadingMainFrame()) return;
 
 	// getBounds() and getCursorScreenPoint() are both in DIP, and so is a renderer CSS
 	// pixel (the HUD is frameless, so the client area is the whole window).
@@ -214,29 +232,30 @@ function pollHudCursor() {
 	// re-anchors the window on every content change, so the bar can arrive under a
 	// cursor that never moved — and that changes the answer just as much.
 	if (hudLastPoint && hudLastPoint.x === x && hudLastPoint.y === y) return;
-	hudLastPoint = { x, y };
-
-	win.webContents.send("hud-overlay-cursor", x, y);
+	try {
+		if (contents.mainFrame.detached) return;
+		contents.send("hud-overlay-cursor", x, y);
+		hudLastPoint = { x, y };
+	} catch {
+		// The frame can disappear between the visibility check and delivery.
+		stopHudCursorPoll();
+	}
 }
 
-ipcMain.on("hud-overlay-ignore-mouse-events", (_event, ignore: boolean) => {
-	if (!hudOverlayWindow || hudOverlayWindow.isDestroyed()) {
+ipcMain.on("hud-overlay-ignore-mouse-events", (event, ignore: boolean) => {
+	const win = hudOverlayWindow;
+	if (
+		!win ||
+		win.isDestroyed() ||
+		event.sender !== win.webContents ||
+		typeof ignore !== "boolean"
+	) {
 		return;
 	}
-
-	// No `forward`: the poll above replaces it, and leaving it on would keep the app
-	// depending on a hook it cannot check for a transition it no longer needs.
-	hudOverlayWindow.setIgnoreMouseEvents(ignore);
-
-	if (!ignore) {
-		// Input is live again; the document's own pointer events are cheaper and
-		// finer-grained than anything sampled at 32 ms.
-		stopHudCursorPoll();
-		return;
-	}
-	if (!hudCursorPoll) {
-		hudCursorPoll = setInterval(pollHudCursor, HUD_CURSOR_POLL_MS);
-	}
+	win.setIgnoreMouseEvents(ignore);
+	hudWantsCursorPoll = ignore;
+	if (ignore) resumeHudCursorPoll();
+	else stopHudCursorPoll();
 });
 
 ipcMain.on("hud-overlay-drag-start", () => {
@@ -429,9 +448,25 @@ export function createHudOverlayWindow(): BrowserWindow {
 	watchHudWorkAreaChanges();
 	// Display changes while minimized were skipped; catch up on the way back.
 	win.on("restore", reclampHud);
+	const suspendPoll = () => {
+		if (hudOverlayWindow === win) stopHudCursorPoll();
+	};
+	const resetPoll = () => {
+		if (hudOverlayWindow !== win || win.isDestroyed()) return;
+		hudWantsCursorPoll = false;
+		stopHudCursorPoll();
+		win.setIgnoreMouseEvents(false);
+	};
+	win.on("hide", suspendPoll);
+	win.on("minimize", suspendPoll);
+	win.on("show", resumeHudCursorPoll);
+	win.on("restore", resumeHudCursorPoll);
+	win.webContents.on("did-start-loading", resetPoll);
+	win.webContents.on("render-process-gone", resetPoll);
 
 	win.on("closed", () => {
 		if (hudOverlayWindow === win) {
+			hudWantsCursorPoll = false;
 			hudOverlayWindow = null;
 			hudDragOrigin = null;
 			// The next HUD is a new window: a rect measured in this one would misplace it.
@@ -661,6 +696,54 @@ export function createCountdownOverlayWindow(): BrowserWindow {
 			query: { windowType: "countdown-overlay" },
 		});
 	}
+
+	markSheetless(win);
+	return win;
+}
+
+// Each monitor has its own viewport and scale. A region may never span monitors.
+export function createRegionSelectorWindow(bounds: Electron.Rectangle): BrowserWindow {
+	const win = new BrowserWindow({
+		...bounds,
+		frame: false,
+		resizable: false,
+		movable: false,
+		minimizable: false,
+		maximizable: false,
+		fullscreenable: false,
+		skipTaskbar: true,
+		alwaysOnTop: true,
+		transparent: true,
+		backgroundColor: "#00000000",
+		hasShadow: false,
+		// Shown at once: the window is fully transparent until the renderer paints,
+		// so there is nothing to flash, and `ready-to-show` is not guaranteed to
+		// fire for a transparent window.
+		show: true,
+		enableLargerThanScreen: true,
+		webPreferences: {
+			preload: path.join(__dirname, "preload.mjs"),
+			additionalArguments: [ASSET_BASE_URL_ARG],
+			nodeIntegration: false,
+			contextIsolation: true,
+		},
+	});
+
+	win.setAlwaysOnTop(true, "screen-saver");
+	win.focus();
+
+	followAcrossSpaces(win);
+
+	const load = VITE_DEV_SERVER_URL
+		? win.loadURL(VITE_DEV_SERVER_URL + "?windowType=region-selector")
+		: win.loadFile(path.join(RENDERER_DIST, "index.html"), {
+				query: { windowType: "region-selector" },
+			});
+	const closeFailedOverlay = () => {
+		if (!win.isDestroyed()) win.destroy();
+	};
+	win.webContents.once("render-process-gone", closeFailedOverlay);
+	void load.catch(closeFailedOverlay);
 
 	markSheetless(win);
 	return win;

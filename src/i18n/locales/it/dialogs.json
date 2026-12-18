@@ -88,5 +88,18 @@
 		"audioFiles": "File audio",
 		"openscreenProject": "Progetto OpenScreen",
 		"allFiles": "Tutti i file"
+	},
+	"windowRegionName": "Area finestra {{width}}×{{height}}",
+	"windowChanged": "Ripristina la finestra e seleziona di nuovo.",
+	"windowStopped": "Finestra ridotta, chiusa o ridimensionata. Salvataggio.",
+	"regionName": "Area {{width}}×{{height}}",
+	"regionInvalid": "Seleziona di nuovo l’area su un solo schermo.",
+	"regionUnavailable": "Registrazione dell’area non disponibile. Acquisizione a schermo intero bloccata. Controlla il modulo di acquisizione di Windows.",
+	"postRecording": {
+		"title": "Registrazione completata",
+		"message": "La registrazione è stata salvata.",
+		"detail": "File: {{fileName}}\nSalva: mostra il file nella cartella e resta pronto per un'altra registrazione\nModifica: apri l'editor per continuare",
+		"save": "Salva",
+		"edit": "Modifica"
 	}
 }

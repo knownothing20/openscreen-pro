@@ -88,5 +88,18 @@
 		"audioFiles": "音频文件",
 		"openscreenProject": "OpenScreen 项目",
 		"allFiles": "所有文件"
+	},
+	"windowRegionName": "窗口区域 {{width}}×{{height}}",
+	"windowChanged": "请还原窗口并重新框选。",
+	"windowStopped": "窗口已最小化、关闭或尺寸改变，正在保存。",
+	"regionName": "区域 {{width}}×{{height}}",
+	"regionInvalid": "请在同一块显示器内重新框选录制区域。",
+	"regionUnavailable": "区域录制不可用，已阻止整屏录制。请检查 Windows 录制组件。",
+	"postRecording": {
+		"title": "录制完成",
+		"message": "录制已完成并保存。",
+		"detail": "文件：{{fileName}}\n保存：在文件夹中显示，悬浮条保留可继续录制\n进入编辑：打开编辑器继续剪辑",
+		"save": "保存",
+		"edit": "进入编辑"
 	}
 }

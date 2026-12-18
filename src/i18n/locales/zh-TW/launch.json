@@ -2,7 +2,9 @@
 	"tooltips": {
 		"hideHUD": "隱藏控制面板",
 		"hideHUDTip": "隱藏控制面板。可從系統匣圖示重新顯示。",
-		"closeApp": "關閉應用程式",
+		"closeApp": "最小化至系統匣",
+		"expandHUD": "展開控制列",
+		"collapseHUD": "收合為懸浮按鈕",
 		"restartRecording": "刪除此錄製並重新開始",
 		"cancelRecording": "停止並刪除此錄製",
 		"pauseRecording": "暫停錄製",
@@ -65,7 +67,11 @@
 		"emptyTitle": "找不到螢幕或視窗",
 		"emptyDescription": "如果您剛授予螢幕錄製權限，請重新載入此選擇器。在 macOS 上，您可能需要重新開啟 OpenScreen。",
 		"loadFailedDescription": "OpenScreen 無法載入擷取來源。請重新載入此選擇器並再試一次。",
-		"defaultSourceName": "螢幕"
+		"defaultSourceName": "螢幕",
+		"windowCrop": "框選視窗區域",
+		"windowHint": "在預覽中拖曳框選。可移動或遮住視窗，最小化、關閉或調整大小會結束並儲存。",
+		"windowAudio": "啟用系統音訊時，只錄製此應用程式及其子程序",
+		"selectRegion": "自訂區域"
 	},
 	"recording": {
 		"selectSource": "請選擇要錄製的來源",
@@ -102,7 +108,16 @@
 		"previewUnavailable": "預覽無法使用",
 		"about": "關於",
 		"version": "版本 {{version}}",
-		"checkingForUpdates": "檢查中…"
+		"checkingForUpdates": "檢查中…",
+		"afterRecording": "錄製結束後",
+		"afterRecordingEdit": "直接進入編輯器",
+		"afterRecordingAsk": "極簡模式：彈窗選擇儲存或編輯",
+		"minimalModeHint": "極簡模式不開啟編輯器：選擇儲存後，錄製檔案會在資料夾中顯示，懸浮列繼續保留，可直接再錄一段；不需要時自己點關閉即可。",
+		"stopAfter": "本次定時儲存 · 時 / 分 / 秒（全零關閉）",
+		"recordStart": "開始錄製",
+		"recordStartStandard": "先選視窗，再 3-2-1 倒數",
+		"recordStartInstant": "極速錄影：點一下立即開始",
+		"instantRecordHint": "極速錄影跳過選擇視窗和倒數：直接錄製目前選取的畫面（未選取時使用主顯示器）並立即開始。"
 	},
 	"permissions": {
 		"title": "OpenScreen 需要一些權限",
@@ -158,5 +173,10 @@
 			"screenRequired": "錄製需要螢幕錄製權限。",
 			"ready": "一切就緒。"
 		}
+	},
+	"regionSelector": {
+		"hint": "按住滑鼠拖曳，框選要錄製的區域；放開後可確認，Esc 取消",
+		"confirm": "錄製該區域",
+		"cancel": "取消"
 	}
 }

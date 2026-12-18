@@ -88,5 +88,18 @@
 		"audioFiles": "Audiodateien",
 		"openscreenProject": "OpenScreen-Projekt",
 		"allFiles": "Alle Dateien"
+	},
+	"windowRegionName": "Fensterbereich {{width}}×{{height}}",
+	"windowChanged": "Fenster wiederherstellen und neu auswählen.",
+	"windowStopped": "Fenster minimiert, geschlossen oder Größe geändert. Wird gespeichert.",
+	"regionName": "Bereich {{width}}×{{height}}",
+	"regionInvalid": "Wähle den Bereich erneut auf einem einzelnen Bildschirm aus.",
+	"regionUnavailable": "Bereichsaufnahme nicht verfügbar. Die Vollbildaufnahme wurde blockiert. Prüfe das Windows-Aufnahmemodul.",
+	"postRecording": {
+		"title": "Aufnahme abgeschlossen",
+		"message": "Deine Aufnahme wurde gespeichert.",
+		"detail": "Datei: {{fileName}}\nSpeichern: Datei im Ordner anzeigen und für eine weitere Aufnahme bereit bleiben\nBearbeiten: Editor öffnen und weiterbearbeiten",
+		"save": "Speichern",
+		"edit": "Bearbeiten"
 	}
 }

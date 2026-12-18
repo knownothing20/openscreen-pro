@@ -2,7 +2,9 @@
 	"tooltips": {
 		"hideHUD": "Nascondi",
 		"hideHUDTip": "Nascondi la barra. Puoi mostrarla di nuovo dall'icona nell'area di notifica.",
-		"closeApp": "Chiudi app",
+		"closeApp": "Riduci a icona nella barra di sistema",
+		"expandHUD": "Espandi i controlli",
+		"collapseHUD": "Comprimi in pulsante flottante",
 		"restartRecording": "Elimina questa registrazione e iniziane una nuova",
 		"cancelRecording": "Interrompi ed elimina questa registrazione",
 		"pauseRecording": "Metti in pausa registrazione",
@@ -65,7 +67,11 @@
 		"emptyTitle": "Nessuno schermo o finestra trovati",
 		"emptyDescription": "Se hai appena concesso il permesso di registrazione dello schermo, ricarica questo selettore. Su macOS potrebbe essere necessario riaprire OpenScreen.",
 		"loadFailedDescription": "OpenScreen non è riuscito a caricare le sorgenti di cattura. Ricarica questo selettore e riprova.",
-		"defaultSourceName": "Schermo"
+		"defaultSourceName": "Schermo",
+		"windowCrop": "Ritaglia finestra",
+		"windowHint": "Trascina per selezionare. Ridurre a icona, chiudere o ridimensionare interrompe e salva la registrazione.",
+		"windowAudio": "Con audio di sistema, solo questa app e i processi figli",
+		"selectRegion": "Area personalizzata"
 	},
 	"recording": {
 		"selectSource": "Seleziona una sorgente da registrare",
@@ -102,7 +108,16 @@
 		"previewUnavailable": "Anteprima non disponibile",
 		"about": "Info",
 		"version": "Versione {{version}}",
-		"checkingForUpdates": "Controllo…"
+		"checkingForUpdates": "Controllo…",
+		"afterRecording": "Dopo la registrazione",
+		"afterRecordingEdit": "Apri l'editor",
+		"afterRecordingAsk": "Modalità minimale: chiedi se salvare o modificare",
+		"minimalModeHint": "La modalità minimale non apre l'editor. Scegliendo Salva, il file viene mostrato nella sua cartella e la barra fluttuante resta pronta per un'altra registrazione; chiudila tu quando hai finito.",
+		"stopAfter": "Salva dopo · HH / MM / SS (0 disattiva)",
+		"recordStart": "Avvio registrazione",
+		"recordStartStandard": "Scegli una sorgente, poi conto alla rovescia 3-2-1",
+		"recordStartInstant": "Istantaneo: un clic e parte subito",
+		"instantRecordHint": "La registrazione istantanea salta la scelta della sorgente e il conto alla rovescia: registra la selezione corrente (o lo schermo principale se non ne hai scelta una) e parte subito."
 	},
 	"permissions": {
 		"title": "OpenScreen ha bisogno di alcuni permessi",
@@ -158,5 +173,10 @@
 			"screenRequired": "Per registrare serve la registrazione dello schermo.",
 			"ready": "È tutto pronto."
 		}
+	},
+	"regionSelector": {
+		"hint": "Trascina per selezionare l'area da registrare, rilascia e conferma. Esc annulla.",
+		"confirm": "Registra quest'area",
+		"cancel": "Annulla"
 	}
 }

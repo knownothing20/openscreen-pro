@@ -49,6 +49,17 @@ import {
 	type RecordingSession,
 	type StoreRecordedSessionInput,
 } from "../../src/lib/recordingSession";
+import {
+	buildRegionSourceId,
+	isRegionSourceId,
+	parseRegionSourceId,
+} from "../../src/lib/regionSource";
+import {
+	isWindowRegion,
+	parseWindowRegion,
+	type WindowFrame,
+	windowRegionId,
+} from "../../src/lib/windowRegion";
 import type {
 	CursorRecordingData,
 	CursorRecordingSample,
@@ -102,7 +113,7 @@ import {
 import { findMediaLinksByFingerprint, registerMediaLinks } from "../media/mediaLinksRegistry";
 import { relinkProjectMedia } from "../media/projectMediaRelinker";
 import { mixVoiceoverToFile, VoiceoverMixCancelled } from "../media/voiceoverMixer";
-import { showOpenDialogOver, showSaveDialogOver } from "../messageBox";
+import { showMessageBoxOver, showOpenDialogOver, showSaveDialogOver } from "../messageBox";
 import { inspectMp4 } from "../mp4Inspect";
 import {
 	type LinuxCaptureSourceKind,
@@ -144,13 +155,23 @@ import {
 	readMicrophoneDefaulted,
 	readMicrophoneUnavailable,
 	readSecondaryWindowsApplied,
+	readSystemAudioUnavailable,
 	readWebcamFormat,
 	readWebcamUnavailable,
 	terminateNativeWindowsCapture,
 	waitForNativeWindowsCaptureStop,
 } from "../recording/nativeWindowsCaptureStop";
+import {
+	containsRegion,
+	cropConfirmed,
+	physicalRegionCrop,
+	regionDisplayKey,
+	resolveRegionDisplay,
+	supportsRegionCapture,
+} from "../recording/regionCapture";
 import { patchWebmDurationOnDisk } from "../recording/webm-duration";
 import { reindexRecordingOnDisk } from "../recording/webm-seek-index";
+import { readWindowFrame } from "../recording/windowPreview";
 import {
 	describeMacPickerSource,
 	describeRecordingSource,
@@ -758,6 +779,10 @@ const MAX_CURSOR_SAMPLES = 60 * 60 * 30; // 1 hour @ 30Hz
 
 let cursorRecordingSession: CursorRecordingSession | null = null;
 let pendingCursorRecordingData: CursorRecordingData | null = null;
+let windowsStartPending = false;
+export function isWindowsCaptureStarting() {
+	return windowsStartPending;
+}
 let nativeWindowsCaptureProcess: ChildProcessWithoutNullStreams | null = null;
 let nativeWindowsCaptureOutput = "";
 let nativeWindowsCaptureTargetPath: string | null = null;
@@ -1118,6 +1143,18 @@ function selectedSourceFromPick(
 }
 
 function getSelectedSourceBounds() {
+	// A custom region is its own frame: the cursor normalizes against the region
+	// rectangle rather than the whole display it was cut from.
+	const region = parseRegionSourceId(selectedSource?.id);
+	if (region) {
+		return {
+			x: region.rect.x,
+			y: region.rect.y,
+			width: region.rect.width,
+			height: region.rect.height,
+		};
+	}
+
 	// A pick from Apple's picker carries its own frame; there is no desktopCapturer
 	// display to look up for it.
 	if (isMacPickerSourceId(selectedSource?.id)) {
@@ -1310,7 +1347,7 @@ async function resolveDirectShowWebcamClsid(deviceName?: string) {
 	return best.clsid;
 }
 
-async function startCursorRecording(recordingId?: number) {
+async function startCursorRecording(recordingId?: number, physicalRegion?: Rectangle) {
 	// On Linux the native capture helper already produces cursor samples, from
 	// the SAME portal session that produces the pixels. Spawning the cursor-only
 	// helper alongside it would open a SECOND portal session — and since
@@ -1329,6 +1366,7 @@ async function startCursorRecording(recordingId?: number) {
 	pendingCursorRecordingData = null;
 	cursorRecordingSession = createCursorRecordingSession({
 		getDisplayBounds: getSelectedSourceBounds,
+		physicalRegion,
 		maxSamples: MAX_CURSOR_SAMPLES,
 		platform: process.platform,
 		sampleIntervalMs: CURSOR_SAMPLE_INTERVAL_MS,
@@ -2024,8 +2062,31 @@ export function registerIpcHandlers(
 	getCountdownOverlayWindow?: () => BrowserWindow | null,
 	onRecordingStateChange?: (recording: boolean, sourceName: string) => void,
 	_switchToHud?: () => void,
+	createRegionSelectorWindow?: (bounds: Rectangle) => BrowserWindow,
 ) {
 	const appSettings = new AppSettingsStore(app.getPath("userData"));
+	// A region never owns a DesktopCapturerSource. Only the verified WGC path
+	// may record it, including immediately after a cold start.
+	const currentRegion = () => {
+		const stored = appSettings.getSnapshot().lastSource;
+		const id = selectedSource?.id ?? stored?.id;
+		if (isWindowRegion(id)) {
+			if (process.platform !== "win32" || !parseWindowRegion(id) || !stored || stored.id !== id)
+				return null;
+			return { id: stored.id, name: stored.name, display_id: "" };
+		}
+		if (!id || !isRegionSourceId(id)) return undefined;
+		if (process.platform !== "win32" || stored?.platform !== "win32" || stored.id !== id)
+			return null;
+		const match = resolveRegionDisplay(
+			id,
+			stored.displayId,
+			stored.regionDisplayKey,
+			screen.getAllDisplays(),
+		);
+		if (!match) return null;
+		return { id, name: stored.name, display_id: String(match.display.id) };
+	};
 	const broadcastSelectedSource = (source: SelectedSource | null) => {
 		for (const window of BrowserWindow.getAllWindows()) {
 			if (!window.isDestroyed()) {
@@ -2104,6 +2165,9 @@ export function registerIpcHandlers(
 				display_id: currentLive.display_id,
 			};
 			selectedDesktopSource = currentLive;
+		} else if (isRegionSourceId(selectedSource?.id) || isWindowRegion(selectedSource?.id)) {
+			// A region is a virtual source cut out of a display; desktopCapturer
+			// never lists it, so an enumeration cannot prove it is gone.
 		} else if (enumerationIncludesSourceKind(opts?.types, selectedSource?.id)) {
 			selectedSource = null;
 			selectedDesktopSource = null;
@@ -2279,6 +2343,13 @@ export function registerIpcHandlers(
 			}
 			return selectedSource;
 		}
+		const region = currentRegion();
+		if (region !== undefined) {
+			selectedDesktopSource = null;
+			selectedSource = region;
+			if (!sameSelectedSource(previousSelectedSource, region)) broadcastSelectedSource(region);
+			return region;
+		}
 		const lastSource = appSettings.getSnapshot().lastSource;
 		const liveSelected =
 			selectedSource?.id != null
@@ -2328,6 +2399,53 @@ export function registerIpcHandlers(
 			broadcastSelectedSource(selectedSource);
 		}
 		return selectedSource;
+	});
+
+	// Instant recording: a Record click must not wait on a picker. When nothing is selected
+	// (or the remembered window is gone), fall back to the primary display's screen source
+	// and persist it like a normal pick. Answers null where another authority owns the
+	// choice (Wayland portal, Apple's picker) or when no screen could be enumerated, so the
+	// caller can fall back to the regular picker flow.
+	ipcMain.handle("resolve-instant-recording-source", async () => {
+		try {
+			if (macPickerOwnsSources()) return null;
+			if (process.platform === "linux" && findPipeWireCursorHelperPath()) return null;
+			const selected = currentRegion();
+			if (selected !== undefined) return selected;
+			if (selectedSource?.id) return selectedSource;
+			const generation = selectSourceGeneration.value;
+			const sources = await withDeadline(
+				desktopCapturer.getSources({
+					types: ["screen"],
+					thumbnailSize: { width: 0, height: 0 },
+					fetchWindowIcons: false,
+				}),
+				GET_SOURCES_TIMEOUT_MS,
+				"Instant source selection timed out",
+			);
+			// A newer pick, including a region, always owns the selection.
+			const latest = currentRegion();
+			if (latest !== undefined) return latest;
+			if (generation !== selectSourceGeneration.value || selectedSource?.id) return selectedSource;
+			const primaryDisplayId = String(screen.getPrimaryDisplay().id);
+			const primary =
+				sources.find((source) => source.display_id === primaryDisplayId) ?? sources[0] ?? null;
+			if (!primary) return null;
+			const live = { id: primary.id, name: primary.name, display_id: primary.display_id };
+			lastEnumeratedSources = mergeEnumeratedSources(lastEnumeratedSources, sources, ["screen"]);
+			selectedDesktopSource = primary;
+			selectedSource = live;
+			try {
+				appSettings.setLastSource(describeRecordingSource(process.platform, live));
+			} catch (error) {
+				console.warn("Failed to persist the instant recording source:", error);
+			}
+			broadcastSelectedSource(selectedSource);
+			return { ...live, thumbnail: null, appIcon: null };
+		} catch (error) {
+			console.error("Failed to resolve the instant recording source:", error);
+			return null;
+		}
 	});
 
 	registerEncoderPrefsHandlers();
@@ -2465,6 +2583,170 @@ export function registerIpcHandlers(
 		return { opened: true };
 	});
 
+	// One viewport per monitor keeps CSS pixels in that display's own DIP
+	// space. Only the renderer that owns a viewport can commit a rectangle.
+	const previews = new WeakMap<Electron.WebContents, { frame: WindowFrame; generation: number }>();
+	ipcMain.handle("preview-window-region", async (event, id: string) => {
+		const sender = event.sender;
+		if (
+			process.platform !== "win32" ||
+			sender !== getSourceSelectorWindow()?.webContents ||
+			typeof id !== "string" ||
+			!lastEnumeratedSources.has(id)
+		)
+			return null;
+		const handle = /^window:([1-9]\d*):\d+$/.exec(id)?.[1];
+		if (!handle) return null;
+		const generation = selectSourceGeneration.value;
+		previews.delete(sender);
+		try {
+			const helper = await findNativeWindowsCaptureHelperPath();
+			if (!helper) return null;
+			const preview = await readWindowFrame(helper, handle, true);
+			if (sender.isDestroyed() || generation !== selectSourceGeneration.value) return null;
+			const { pid, width, height } = preview;
+			previews.set(sender, { frame: { pid, width, height, handle }, generation });
+			return preview;
+		} catch {
+			return null;
+		}
+	});
+	ipcMain.handle("select-window-region", async (event, id: string) => {
+		const sender = event.sender;
+		const owner = getSourceSelectorWindow();
+		const pending = previews.get(sender);
+		const crop = typeof id === "string" ? parseWindowRegion(id) : null;
+		if (
+			!owner ||
+			owner.webContents !== sender ||
+			!crop ||
+			!pending ||
+			windowRegionId(pending.frame, crop.rect, crop.audio) !== id
+		)
+			return false;
+		try {
+			const helper = await findNativeWindowsCaptureHelperPath();
+			if (!helper) return false;
+			const live = await readWindowFrame(helper, crop.handle);
+			if (
+				owner.isDestroyed() ||
+				previews.get(sender) !== pending ||
+				pending.generation !== selectSourceGeneration.value ||
+				windowRegionId(live, crop.rect, crop.audio) !== id
+			)
+				return false;
+			const name = mainT("dialogs", "windowRegionName", {
+				width: crop.rect.width,
+				height: crop.rect.height,
+			});
+			const source = { id, name, display_id: "" };
+			appSettings.setLastSource({
+				...describeRecordingSource(process.platform, source),
+				kind: "window",
+			});
+			previews.delete(sender);
+			selectSourceGeneration.value++;
+			selectedSource = source;
+			selectedDesktopSource = null;
+			broadcastSelectedSource(source);
+			owner.close();
+			return true;
+		} catch {
+			return false;
+		}
+	});
+
+	const regionWindows = new Map<BrowserWindow, string>();
+	const finishRegionPick = (committed: boolean) => {
+		const windows = [...regionWindows.keys()];
+		regionWindows.clear();
+		for (const win of windows) {
+			if (!win.isDestroyed()) win.destroy();
+		}
+		const selector = getSourceSelectorWindow?.();
+		if (!selector || selector.isDestroyed()) return;
+		if (committed) selector.close();
+		else {
+			selector.show();
+			selector.focus();
+		}
+	};
+	ipcMain.handle("open-region-selector", (event) => {
+		const selector = getSourceSelectorWindow?.();
+		if (
+			process.platform !== "win32" ||
+			!createRegionSelectorWindow ||
+			!selector ||
+			selector.isDestroyed() ||
+			selector.webContents !== event.sender
+		) {
+			return { opened: false };
+		}
+		if (regionWindows.size > 0) return { opened: true };
+		const displays = screen.getAllDisplays();
+		if (!displays.length) return { opened: false };
+		selector.hide();
+		try {
+			for (const display of displays) {
+				const win = createRegionSelectorWindow(display.bounds);
+				regionWindows.set(win, regionDisplayKey(display));
+				win.once("closed", () => {
+					if (regionWindows.delete(win)) finishRegionPick(false);
+				});
+			}
+			return { opened: true };
+		} catch (error) {
+			console.warn("Could not open the region picker", error);
+			finishRegionPick(false);
+			return { opened: false };
+		}
+	});
+
+	ipcMain.handle("confirm-region-selection", (event, rect: Rectangle) => {
+		const win = BrowserWindow.fromWebContents(event.sender);
+		if (!win || win.isDestroyed() || !regionWindows.has(win) || !rect) return { success: false };
+		const display = screen
+			.getAllDisplays()
+			.find((d) => regionDisplayKey(d) === regionWindows.get(win));
+		const bounds = win.getContentBounds();
+		if (
+			!display ||
+			bounds.x !== display.bounds.x ||
+			bounds.y !== display.bounds.y ||
+			win.webContents.getZoomFactor() !== 1 ||
+			!containsRegion({ ...bounds, x: 0, y: 0 }, rect)
+		)
+			return { success: false };
+		const absolute = {
+			x: bounds.x + rect.x,
+			y: bounds.y + rect.y,
+			width: rect.width,
+			height: rect.height,
+		};
+		if (!containsRegion(display.bounds, absolute)) return { success: false };
+		const displayId = String(display.id);
+		const id = buildRegionSourceId(displayId, absolute);
+		const name = mainT("dialogs", "regionName", { width: rect.width, height: rect.height });
+		const source = { id, name, display_id: displayId };
+		try {
+			appSettings.setLastSource({
+				...describeRecordingSource(process.platform, source),
+				regionDisplayKey: regionDisplayKey(display),
+			});
+		} catch (error) {
+			console.warn("Failed to persist the region recording source:", error);
+			return { success: false };
+		}
+		selectSourceGeneration.value++;
+		selectedSource = source;
+		selectedDesktopSource = null;
+		// Hide all overlays before the HUD's auto-start listener can run.
+		for (const overlay of regionWindows.keys()) if (!overlay.isDestroyed()) overlay.hide();
+		broadcastSelectedSource(source);
+		finishRegionPick(true);
+		return { success: true, source: { ...source, thumbnail: null, appIcon: null } };
+	});
+
 	ipcMain.handle("open-notes", async () => {
 		const notesSelectorWin = getNotesWindow();
 		if (notesSelectorWin) {
@@ -2481,6 +2763,40 @@ export function registerIpcHandlers(
 		// opening the editor. Closing it here too double-closes, leaving ghost
 		// transparent windows and compounding the HUD shadow each cycle.
 		createEditorWindow();
+	});
+
+	// Minimal mode: a finished recording asks what to do next with a plain native message
+	// box (no extra renderer, no editor window). "Save" reveals the file in its folder and
+	// the renderer then sends the HUD back to the tray; "Edit" opens the editor through
+	// the regular switch-to-editor path. Closing the box counts as Save — the recording is
+	// already on disk, so the safe default never loses it.
+	ipcMain.handle("show-post-recording-choice", async (event, filePath?: string) => {
+		const parent = BrowserWindow.fromWebContents(event.sender);
+		const fileName = typeof filePath === "string" && filePath ? path.basename(filePath) : "";
+		const options: Electron.MessageBoxOptions = {
+			type: "question",
+			title: mainT("dialogs", "postRecording.title"),
+			message: mainT("dialogs", "postRecording.message"),
+			buttons: [mainT("dialogs", "postRecording.save"), mainT("dialogs", "postRecording.edit")],
+			defaultId: 0,
+			cancelId: 0,
+			noLink: true,
+		};
+		if (fileName) {
+			options.detail = mainT("dialogs", "postRecording.detail", { fileName });
+		}
+		const { response } = await showMessageBoxOver(parent, options);
+		if (response === 1) {
+			return { action: "edit" as const };
+		}
+		if (typeof filePath === "string" && filePath.length > 0) {
+			try {
+				shell.showItemInFolder(filePath);
+			} catch (error) {
+				console.error("Failed to reveal recorded file:", error);
+			}
+		}
+		return { action: "save" as const };
 	});
 
 	ipcMain.handle("switch-to-hud", () => {
@@ -2850,16 +3166,17 @@ export function registerIpcHandlers(
 
 	ipcMain.handle(
 		"start-native-windows-recording",
-		async (_, request: NativeWindowsRecordingRequest) => {
+		async (event, request: NativeWindowsRecordingRequest) => {
+			if (nativeWindowsCaptureProcess || windowsStartPending) {
+				return { success: false, error: "Native Windows capture is already running." };
+			}
+			windowsStartPending = true;
 			try {
 				if (!isWindowsGraphicsCaptureOsSupported()) {
 					return {
 						success: false,
 						error: "Windows Graphics Capture requires Windows 10 build 19041 or newer.",
 					};
-				}
-				if (nativeWindowsCaptureProcess) {
-					return { success: false, error: "Native Windows capture is already running." };
 				}
 
 				const helperPath = await findNativeWindowsCaptureHelperPath();
@@ -2894,6 +3211,40 @@ export function registerIpcHandlers(
 				// `getSelectedSourceBounds` — the cursor session shares that getter and
 				// converts on its own side.
 				const helperBounds = toHelperRect(bounds);
+				let cropRect: Rectangle | null = null;
+				const windowCrop = parseWindowRegion(request.source.sourceId);
+				if (isWindowRegion(request.source.sourceId) || isWindowRegion(selectedSource?.id)) {
+					if (
+						!windowCrop ||
+						request.source.type !== "window" ||
+						request.source.windowHandle !== windowCrop.handle ||
+						currentRegion()?.id !== request.source.sourceId
+					)
+						return { success: false, error: mainT("dialogs", "windowChanged") };
+					const live = await readWindowFrame(helperPath, windowCrop.handle).catch(() => null);
+					if (
+						!live ||
+						windowRegionId(live, windowCrop.rect, windowCrop.audio) !== request.source.sourceId
+					)
+						return { success: false, error: mainT("dialogs", "windowChanged") };
+					cropRect = windowCrop.rect;
+				} else if (isRegionSourceId(request.source.sourceId) || request.source.region) {
+					const region = parseRegionSourceId(request.source.sourceId);
+					if (
+						!sourceDisplay ||
+						request.source.type !== "display" ||
+						!region ||
+						region.displayId !== String(sourceDisplay.id) ||
+						currentRegion()?.id !== request.source.sourceId
+					) {
+						return { success: false, error: mainT("dialogs", "regionInvalid") };
+					}
+					cropRect = physicalRegionCrop(sourceDisplay, region.rect, helperBounds);
+					if (!cropRect) return { success: false, error: mainT("dialogs", "regionInvalid") };
+					if (!(await supportsRegionCapture(helperPath))) {
+						return { success: false, error: mainT("dialogs", "regionUnavailable") };
+					}
+				}
 				const displayId =
 					typeof request.source.displayId === "number" && Number.isFinite(request.source.displayId)
 						? request.source.displayId
@@ -2901,8 +3252,9 @@ export function registerIpcHandlers(
 				const webcamDirectShowClsid = request.webcam.enabled
 					? await resolveDirectShowWebcamClsid(request.webcam.deviceName)
 					: null;
-				const cursorCaptureMode =
-					normalizeCursorCaptureMode(request.cursor?.mode) ?? "editable-overlay";
+				const cursorCaptureMode = windowCrop
+					? "system"
+					: (normalizeCursorCaptureMode(request.cursor?.mode) ?? "editable-overlay");
 				const envPreferSoftwareEncoder = (process.env.OPENSCREEN_WGC_PREFER_SOFTWARE_ENCODER ?? "")
 					.trim()
 					.toLowerCase();
@@ -2919,6 +3271,14 @@ export function registerIpcHandlers(
 					sourceId: request.source.sourceId,
 					displayId: Number.isFinite(displayId) ? displayId : 0,
 					windowHandle: request.source.windowHandle ?? null,
+					...(windowCrop
+						? {
+								windowWidth: windowCrop.width,
+								windowHeight: windowCrop.height,
+								windowPid: windowCrop.pid,
+								windowAudio: windowCrop.audio,
+							}
+						: {}),
 					fps: request.video.fps,
 					videoWidth: request.video.width,
 					videoHeight: request.video.height,
@@ -2927,6 +3287,14 @@ export function registerIpcHandlers(
 					displayW: helperBounds.width,
 					displayH: helperBounds.height,
 					hasDisplayBounds: true,
+					...(cropRect
+						? {
+								cropX: cropRect.x,
+								cropY: cropRect.y,
+								cropWidth: cropRect.width,
+								cropHeight: cropRect.height,
+							}
+						: {}),
 					captureSystemAudio: request.audio.system.enabled,
 					captureMic: request.audio.microphone.enabled,
 					microphoneDeviceId: request.audio.microphone.deviceId ?? null,
@@ -2939,7 +3307,7 @@ export function registerIpcHandlers(
 					webcamWidth: request.webcam.width,
 					webcamHeight: request.webcam.height,
 					webcamFps: request.webcam.fps,
-					captureCursor: cursorCaptureMode === "system",
+					captureCursor: !windowCrop && cursorCaptureMode === "system",
 					cursorCaptureMode,
 					hideDesktopIcons:
 						request.source.type === "display" &&
@@ -2974,6 +3342,7 @@ export function registerIpcHandlers(
 					// rect, and a report that only carried the DIP one would be read against
 					// numbers it never saw (getopenscreen/openscreen#346).
 					bounds: { dip: bounds, helper: helperBounds },
+					crop: cropRect,
 					sourceId: selectedSource?.id ?? null,
 					usedDisplayMatch: Boolean(sourceDisplay),
 					outputPath,
@@ -2994,7 +3363,16 @@ export function registerIpcHandlers(
 				const cursorStartTimeMs = Date.now();
 				if (cursorCaptureMode === "editable-overlay") {
 					nativeWindowsCursorRecordingStartMs = cursorStartTimeMs;
-					await startCursorRecording(cursorStartTimeMs);
+					await startCursorRecording(
+						cursorStartTimeMs,
+						cropRect
+							? {
+									...cropRect,
+									x: helperBounds.x + cropRect.x,
+									y: helperBounds.y + cropRect.y,
+								}
+							: undefined,
+					);
 					console.info("[native-wgc] cursor sampler ready", {
 						cursorStartTimeMs,
 						warmupMs: Date.now() - cursorStartTimeMs,
@@ -3003,6 +3381,9 @@ export function registerIpcHandlers(
 					pendingCursorRecordingData = null;
 				}
 
+				if (cropRect && currentRegion()?.id !== request.source.sourceId) {
+					throw new Error(mainT("dialogs", "regionInvalid"));
+				}
 				const proc = spawn(helperPath, [JSON.stringify(config)], {
 					cwd: RECORDINGS_DIR,
 					stdio: ["pipe", "pipe", "pipe"],
@@ -3010,9 +3391,31 @@ export function registerIpcHandlers(
 				});
 				nativeWindowsCaptureProcess = proc;
 				nativeWindowsCaptureDrainCleanup = attachNativeWindowsCaptureOutputDrain(proc);
+				if (windowCrop) {
+					const onGuard = () => {
+						if (
+							nativeWindowsCaptureProcess !== proc ||
+							!nativeWindowsCaptureOutput.includes('"event":"window-invalid"')
+						)
+							return;
+						proc.stdout.off("data", onGuard);
+						if (!event.sender.isDestroyed())
+							event.sender.send("window-region-invalid", recordingId);
+					};
+					proc.stdout.on("data", onGuard);
+					proc.once("close", () => proc.stdout.off("data", onGuard));
+				}
 				console.info("[native-wgc] helper spawned", { pid: proc.pid });
 
 				await waitForNativeWindowsCaptureStart(proc);
+				if (cropRect && !cropConfirmed(nativeWindowsCaptureOutput, cropRect)) {
+					await terminateNativeWindowsCapture(proc);
+					await removeNativeWindowsCaptureOutputs(
+						outputPath,
+						request.webcam.enabled ? webcamOutputPath : null,
+					);
+					throw new Error(mainT("dialogs", "regionUnavailable"));
+				}
 				const captureStartedAtMs = Date.now();
 				nativeWindowsCursorOffsetMs =
 					cursorCaptureMode === "editable-overlay"
@@ -3053,6 +3456,24 @@ export function registerIpcHandlers(
 				// almost certainly the wrong microphone.
 				const microphoneDefaulted =
 					request.audio.microphone.enabled && readMicrophoneDefaulted(nativeWindowsCaptureOutput);
+				const systemAudioUnavailable =
+					request.audio.system.enabled && readSystemAudioUnavailable(nativeWindowsCaptureOutput);
+				const microphoneUnavailable =
+					request.audio.microphone.enabled && readMicrophoneUnavailable(nativeWindowsCaptureOutput);
+				if (systemAudioUnavailable) {
+					console.warn(
+						"[native-wgc] recording without system audio; the helper could not open the endpoint",
+					);
+				}
+				if (microphoneUnavailable) {
+					console.warn(
+						"[native-wgc] recording without a microphone; the helper could not open it",
+						{
+							deviceId: request.audio.microphone.deviceId,
+							deviceName: request.audio.microphone.deviceName,
+						},
+					);
+				}
 				if (microphoneDefaulted) {
 					console.warn("[native-wgc] recording the default input; the microphone was not named", {
 						deviceId: request.audio.microphone.deviceId,
@@ -3075,6 +3496,8 @@ export function registerIpcHandlers(
 					videoEncoderRuntime: encoderSelection?.videoEncoderRuntime ?? null,
 					webcamUnavailable,
 					microphoneDefaulted,
+					systemAudioUnavailable,
+					microphoneUnavailable,
 				};
 			} catch (error) {
 				console.error("Failed to start native Windows recording:", error);
@@ -3083,6 +3506,8 @@ export function registerIpcHandlers(
 				resetNativeWindowsCaptureState();
 				await stopCursorRecording();
 				return { success: false, error: String(error) };
+			} finally {
+				windowsStartPending = false;
 			}
 		},
 	);

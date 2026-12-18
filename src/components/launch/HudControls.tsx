@@ -1,4 +1,12 @@
-import { Check, Flag, Languages, NotepadText, Settings } from "lucide-react";
+import {
+	Check,
+	ChevronDown,
+	ChevronUp,
+	Flag,
+	Languages,
+	NotepadText,
+	Settings,
+} from "lucide-react";
 import { createContext, memo, type ReactElement, useContext, useRef, useState } from "react";
 import { formatTimePadded } from "../../utils/timeUtils";
 import { Button } from "../ui/button";
@@ -117,6 +125,8 @@ export const HudDivider = memo(function HudDivider({ vertical }: { vertical: boo
 export const HudDragHandle = memo(function HudDragHandle({
 	vertical,
 	nativeDrag,
+	compact = false,
+	testId = "hud-drag-handle",
 	onPointerDown,
 	onPointerMove,
 	onPointerEnd,
@@ -136,14 +146,17 @@ export const HudDragHandle = memo(function HudDragHandle({
 	 * finer control and lets the HUD suppress resizes mid-gesture.
 	 */
 	nativeDrag: boolean;
+	/** Narrower grip for the compact pill, where every pixel of width counts. */
+	compact?: boolean;
+	testId?: string;
 	onPointerDown: (event: React.PointerEvent<HTMLDivElement>) => void;
 	onPointerMove: (event: React.PointerEvent<HTMLDivElement>) => void;
 	onPointerEnd: (event: React.PointerEvent<HTMLDivElement>) => void;
 }) {
 	return (
 		<div
-			data-testid="hud-drag-handle"
-			className={`flex ${vertical ? "h-6 w-8" : "h-8 w-7"} shrink-0 cursor-grab items-center justify-center active:cursor-grabbing ${
+			data-testid={testId}
+			className={`flex ${vertical ? "h-6 w-8" : compact ? "h-8 w-5" : "h-8 w-7"} shrink-0 cursor-grab items-center justify-center active:cursor-grabbing ${
 				nativeDrag ? styles.electronDrag : styles.electronNoDrag
 			}`}
 			onPointerDown={onPointerDown}
@@ -395,6 +408,7 @@ export const HudRecordButton = memo(function HudRecordButton({
 	label,
 	savingLabel,
 	onClick,
+	testId = "launch-record-button",
 }: {
 	recording: boolean;
 	paused: boolean;
@@ -403,13 +417,14 @@ export const HudRecordButton = memo(function HudRecordButton({
 	label: string;
 	savingLabel: string;
 	onClick: () => void;
+	testId?: string;
 }) {
 	return (
 		// The tooltip is the only one: it carries the name, and a native `title` beside it
 		// stacked a second, OS-drawn tooltip on the same button.
 		<HudTooltip content={label}>
 			<button
-				data-testid="launch-record-button"
+				data-testid={testId}
 				disabled={saving}
 				// A soft red wash at rest, so the main action reads as one from across the bar.
 				className={`flex h-[34px] shrink-0 items-center justify-center rounded-[17px] border-0 transition-all duration-150 ${recording || saving ? "min-w-[78px] px-3" : "w-[34px]"} ${hudFocusClasses} ${styles.electronNoDrag} ${
@@ -445,6 +460,89 @@ export const HudRecordButton = memo(function HudRecordButton({
 				</div>
 			</button>
 		</HudTooltip>
+	);
+});
+
+/**
+ * The resting state of the HUD: a small floating capsule instead of the full bar.
+ *
+ * It carries only what is needed to start or stop a take — the drag grip, the record/stop
+ * button (which already grows into the elapsed timer while recording) and a chevron that
+ * unfolds the full control bar. The bar itself stays laid out (hidden) behind this capsule,
+ * so unfolding costs no native window resize and the pill never jumps.
+ */
+export const HudCompactPill = memo(function HudCompactPill({
+	recording,
+	paused,
+	saving,
+	elapsedSeconds,
+	recordLabel,
+	savingLabel,
+	expandLabel,
+	nativeDrag,
+	onRecord,
+	onExpand,
+	onPointerEnter,
+	onPointerDown,
+	onDragPointerDown,
+	onDragPointerMove,
+	onDragPointerEnd,
+}: {
+	recording: boolean;
+	paused: boolean;
+	saving: boolean;
+	elapsedSeconds: number;
+	recordLabel: string;
+	savingLabel: string;
+	expandLabel: string;
+	nativeDrag: boolean;
+	onRecord: () => void;
+	onExpand: () => void;
+	onPointerEnter: () => void;
+	onPointerDown: () => void;
+	onDragPointerDown: (event: React.PointerEvent<HTMLDivElement>) => void;
+	onDragPointerMove: (event: React.PointerEvent<HTMLDivElement>) => void;
+	onDragPointerEnd: (event: React.PointerEvent<HTMLDivElement>) => void;
+}) {
+	return (
+		<div
+			data-testid="hud-pill"
+			data-hud-interactive="true"
+			className={`${styles.hudPill} ${styles.electronNoDrag}`}
+			onPointerEnter={onPointerEnter}
+			onPointerDown={onPointerDown}
+		>
+			<HudDragHandle
+				vertical={false}
+				compact
+				testId="hud-pill-drag-handle"
+				nativeDrag={nativeDrag}
+				onPointerDown={onDragPointerDown}
+				onPointerMove={onDragPointerMove}
+				onPointerEnd={onDragPointerEnd}
+			/>
+			<HudRecordButton
+				recording={recording}
+				paused={paused}
+				saving={saving}
+				elapsedSeconds={elapsedSeconds}
+				label={recordLabel}
+				savingLabel={savingLabel}
+				onClick={onRecord}
+				testId="hud-pill-record-button"
+			/>
+			<HudTooltip content={expandLabel}>
+				<button
+					data-testid="hud-pill-expand-button"
+					type="button"
+					aria-label={expandLabel}
+					className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer text-[#828c99] transition-all duration-150 hover:bg-white/[0.08] hover:text-[#f5f7fa] active:scale-95 ${hudFocusClasses} ${styles.electronNoDrag}`}
+					onClick={onExpand}
+				>
+					<ChevronUp size={16} />
+				</button>
+			</HudTooltip>
+		</div>
 	);
 });
 
@@ -651,23 +749,40 @@ export const HudLanguageButton = memo(function HudLanguageButton({
 export const HudWindowControls = memo(function HudWindowControls({
 	vertical,
 	disabled,
+	collapseLabel,
 	hideLabel,
 	hideTooltip,
 	closeLabel,
+	onCollapse,
 	onHide,
 	onClose,
 }: {
 	vertical: boolean;
 	disabled: boolean;
+	/** Folds the full bar back into the compact pill. */
+	collapseLabel: string;
 	/** The accessible name; the tooltip goes on to say how to get the bar back. */
 	hideLabel: string;
 	hideTooltip: string;
 	closeLabel: string;
+	onCollapse: () => void;
 	onHide: () => void;
 	onClose: () => void;
 }) {
 	return (
 		<div className={`flex items-center gap-[5px] ${vertical ? "flex-col" : ""}`}>
+			<HudTooltip content={collapseLabel}>
+				<button
+					type="button"
+					data-testid="launch-hud-collapse-button"
+					className={windowBtnClasses}
+					aria-label={collapseLabel}
+					onClick={onCollapse}
+					disabled={disabled}
+				>
+					<ChevronDown size={16} />
+				</button>
+			</HudTooltip>
 			<HudTooltip content={hideTooltip}>
 				<button
 					type="button"

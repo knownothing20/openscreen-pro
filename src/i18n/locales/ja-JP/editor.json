@@ -53,7 +53,8 @@
 		"microphoneUnavailable": "このバージョンの macOS ではマイクを録音できません。マイクなしで録画します。",
 		"accessibilityAllowAndRetry": "OpenScreenにアクセシビリティアクセスを許可してから、もう一度録画を押してカウントダウンを開始してください。",
 		"cursorAccessibilityUnavailable": "アクセシビリティが許可されていません。録画は続行されますが、カーソル効果が制限される場合があります。すべてのカーソル効果を使うには、システム設定で許可してください。",
-		"selectSource": "録画するソースを選択してください"
+		"selectSource": "録画するソースを選択してください",
+		"microphoneCaptureUnavailable": "マイクを開けませんでした。マイクなしで録画します。"
 	},
 	"emptyState": {
 		"title": "プロジェクトが開かれていません",

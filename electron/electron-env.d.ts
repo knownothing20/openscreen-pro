@@ -48,11 +48,35 @@ interface Window {
 		) => () => void;
 		getSources: (opts: Electron.SourcesOptions) => Promise<ProcessedDesktopSource[]>;
 		switchToEditor: () => Promise<void>;
+		/**
+		 * Minimal mode's post-recording choice. Shows a native dialog and resolves with
+		 * what the user picked: "save" (file revealed in its folder; caller returns the
+		 * HUD to the tray) or "edit" (caller opens the editor).
+		 */
+		showPostRecordingChoice?: (filePath?: string) => Promise<{ action: "save" | "edit" }>;
 		switchToHud: () => Promise<void>;
 		startNewRecording: () => Promise<{ success: boolean; error?: string }>;
 		openSourceSelector: () => Promise<{
 			opened: boolean;
 			reason?: string;
+		}>;
+		/** Opens the fullscreen overlay where the user drags out a custom recording region. */
+		previewWindowRegion?: (
+			id: string,
+		) => Promise<import("../src/lib/windowRegion").WindowPreview | null>;
+		selectWindowRegion?: (id: string) => Promise<boolean>;
+		onWindowRegionInvalid?: (callback: (id: number) => void) => () => void;
+		openRegionSelector?: () => Promise<{ opened: boolean }>;
+		/** Confirms the region drawn in that overlay; resolves once it is the selected source. */
+		confirmRegionSelection?: (rect: {
+			x: number;
+			y: number;
+			width: number;
+			height: number;
+		}) => Promise<{
+			success: boolean;
+			source?: ProcessedDesktopSource;
+			error?: string;
 		}>;
 		/** Sources are picked in Apple's system picker (macOS 15.2+), not in an app list. */
 		usesSystemSourcePicker?: () => Promise<boolean>;
@@ -67,6 +91,12 @@ interface Window {
 			options?: { persist?: boolean },
 		) => Promise<ProcessedDesktopSource | null>;
 		getSelectedSource: () => Promise<ProcessedDesktopSource | null>;
+		/**
+		 * Instant recording: resolves a source without showing the picker — the current
+		 * selection, or the primary display when none is selected. Optional: absent in
+		 * older bridges and tests.
+		 */
+		resolveInstantRecordingSource?: () => Promise<ProcessedDesktopSource | null>;
 		onSelectedSourceChanged: (
 			callback: (source: ProcessedDesktopSource | null) => void,
 		) => () => void;
@@ -143,6 +173,7 @@ interface Window {
 			message?: string;
 			error?: string;
 		}>;
+		setRecordingSaving?: (busy: boolean) => void;
 		setRecordingState: (
 			recording: boolean,
 			recordingId?: number,

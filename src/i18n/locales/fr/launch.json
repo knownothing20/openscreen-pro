@@ -2,7 +2,9 @@
 	"tooltips": {
 		"hideHUD": "Masquer le HUD",
 		"hideHUDTip": "Masquer la barre. Réaffichez-la depuis l'icône de la zone de notification.",
-		"closeApp": "Fermer l'application",
+		"closeApp": "Réduire dans la barre d'état",
+		"expandHUD": "Développer les contrôles",
+		"collapseHUD": "Réduire en bouton flottant",
 		"restartRecording": "Supprimer cet enregistrement et en démarrer un nouveau",
 		"cancelRecording": "Arrêter et supprimer cet enregistrement",
 		"pauseRecording": "Mettre en pause l'enregistrement",
@@ -65,7 +67,11 @@
 		"emptyTitle": "Aucun écran ni fenêtre trouvé",
 		"emptyDescription": "Si vous venez d'accorder l'autorisation d'enregistrement d'écran, rechargez ce sélecteur. Sur macOS, il peut être nécessaire de rouvrir OpenScreen.",
 		"loadFailedDescription": "OpenScreen n'a pas pu charger les sources de capture. Rechargez ce sélecteur et réessayez.",
-		"defaultSourceName": "Écran"
+		"defaultSourceName": "Écran",
+		"windowCrop": "Zone de fenêtre",
+		"windowHint": "Tracez la zone. Réduire, fermer ou redimensionner la fenêtre arrête et enregistre la capture.",
+		"windowAudio": "Si le son système est activé, limiter à cette appli et ses sous-processus",
+		"selectRegion": "Zone personnalisée"
 	},
 	"recording": {
 		"selectSource": "Veuillez sélectionner une source à enregistrer",
@@ -102,7 +108,16 @@
 		"previewUnavailable": "Aperçu indisponible",
 		"about": "À propos",
 		"version": "Version {{version}}",
-		"checkingForUpdates": "Recherche…"
+		"checkingForUpdates": "Recherche…",
+		"afterRecording": "Après l'enregistrement",
+		"afterRecordingEdit": "Ouvrir l'éditeur",
+		"afterRecordingAsk": "Mode minimal : demander d'enregistrer ou de modifier",
+		"minimalModeHint": "Le mode minimal n'ouvre pas l'éditeur. En choisissant Enregistrer, le fichier s'affiche dans son dossier et la barre flottante reste prête pour une nouvelle prise ; fermez-la vous-même quand vous avez terminé.",
+		"stopAfter": "Arrêt et sauvegarde · HH / MM / SS (0 désactive)",
+		"recordStart": "Démarrage de l’enregistrement",
+		"recordStartStandard": "Choisir une source, puis compte à rebours 3-2-1",
+		"recordStartInstant": "Instantané : un clic et ça démarre",
+		"instantRecordHint": "L’enregistrement instantané ignore le sélecteur de source et le compte à rebours : il enregistre la sélection actuelle (ou l’écran principal si rien n’est sélectionné) et démarre immédiatement."
 	},
 	"permissions": {
 		"title": "OpenScreen a besoin de quelques autorisations",
@@ -158,5 +173,10 @@
 			"screenRequired": "L'enregistrement de l'écran est nécessaire pour enregistrer.",
 			"ready": "Tout est prêt."
 		}
+	},
+	"regionSelector": {
+		"hint": "Faites glisser pour sélectionner la zone à enregistrer, relâchez puis confirmez. Échap annule.",
+		"confirm": "Enregistrer cette zone",
+		"cancel": "Annuler"
 	}
 }

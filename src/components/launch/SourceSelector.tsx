@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { useScopedT } from "@/contexts/I18nContext";
+import type { WindowPreview } from "@/lib/windowRegion";
 import { Button } from "../ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
 import styles from "./SourceSelector.module.css";
+import { WindowCropPicker } from "./WindowCropPicker";
 
 interface DesktopSource {
 	id: string;
@@ -15,6 +17,20 @@ interface DesktopSource {
 export function SourceSelector() {
 	const t = useScopedT("launch");
 	const tc = useScopedT("common");
+	const td = useScopedT("dialogs");
+	const [preview, setPreview] = useState<WindowPreview | null>(null);
+	const [preparing, setPreparing] = useState(false);
+	const [regionFailed, setRegionFailed] = useState(false);
+	const canPickRegion =
+		window.electronAPI.getPlatform?.() === "win32" && !!window.electronAPI.openRegionSelector;
+	const pickRegion = async () => {
+		try {
+			const result = await window.electronAPI.openRegionSelector?.();
+			setRegionFailed(!result?.opened);
+		} catch {
+			setRegionFailed(true);
+		}
+	};
 	const [sources, setSources] = useState<DesktopSource[]>([]);
 	const [selectedSource, setSelectedSource] = useState<DesktopSource | null>(null);
 	const [loading, setLoading] = useState(true);
@@ -67,6 +83,26 @@ export function SourceSelector() {
 		if (selectedSource) await window.electronAPI.selectSource(selectedSource);
 	};
 
+	if (preview) return <WindowCropPicker frame={preview} cancel={() => setPreview(null)} />;
+	const canCropWindow =
+		canPickRegion &&
+		selectedSource?.id.startsWith("window:") &&
+		!!window.electronAPI.previewWindowRegion;
+	const previewWindow = async () => {
+		if (preparing || !selectedSource) return;
+		setPreparing(true);
+		setRegionFailed(false);
+		try {
+			const result = await window.electronAPI.previewWindowRegion?.(selectedSource.id);
+			if (result) setPreview(result);
+			else setRegionFailed(true);
+		} catch {
+			setRegionFailed(true);
+		} finally {
+			setPreparing(false);
+		}
+	};
+
 	if (loading) {
 		return (
 			<div
@@ -115,7 +151,11 @@ export function SourceSelector() {
 				data-testid="source-selector-card"
 				data-source-kind={sourceKind}
 				className={`${styles.sourceCard} ${isSelected ? styles.selected : ""} flex flex-col text-left`}
-				onClick={() => handleSourceSelect(source)}
+				disabled={preparing}
+				onClick={() => {
+					setRegionFailed(false);
+					handleSourceSelect(source);
+				}}
 			>
 				<div className={styles.thumb}>
 					<img
@@ -143,6 +183,10 @@ export function SourceSelector() {
 	return (
 		<div className={`h-screen flex flex-col ${styles.glassContainer}`}>
 			<Tabs
+				onValueChange={() => {
+					setSelectedSource(null);
+					setRegionFailed(false);
+				}}
 				defaultValue={screenSources.length === 0 ? "windows" : "screens"}
 				className="flex-1 flex flex-col min-h-0"
 			>
@@ -177,23 +221,45 @@ export function SourceSelector() {
 					</TabsContent>
 				</div>
 			</Tabs>
-			<div className="flex justify-end gap-2.5 border-t border-[#191d24] px-[18px] py-4">
-				<Button
-					data-testid="source-selector-cancel-button"
-					variant="ghost"
-					onClick={() => window.close()}
-					className="h-9 rounded-[9px] border border-[#333a45] px-4 text-[13px] font-medium text-[#f5f7fa] transition-colors duration-150 hover:bg-white/[0.08] hover:text-[#f5f7fa]"
-				>
-					{tc("actions.cancel")}
-				</Button>
-				<Button
-					data-testid="source-selector-share-button"
-					onClick={handleShare}
-					disabled={!selectedSource}
-					className="h-9 rounded-[9px] bg-[#10b981] px-5 text-[13px] font-semibold text-[#08090d] transition-transform duration-150 hover:bg-[#10b981]/85 active:scale-95 disabled:bg-[#232830] disabled:border disabled:border-[#242932] disabled:text-[#565f6b] disabled:opacity-100"
-				>
-					{tc("actions.share")}
-				</Button>
+			<div className="flex items-center justify-between gap-2.5 border-t border-[#191d24] px-[18px] py-4">
+				{canPickRegion ? (
+					<Button
+						data-testid="source-selector-region-button"
+						variant="ghost"
+						disabled={preparing}
+						onClick={() => void (canCropWindow ? previewWindow() : pickRegion())}
+						className="h-9 rounded-[9px] border border-[#10b981]/45 px-4 text-[13px] font-medium text-[#10b981] transition-colors duration-150 hover:bg-[#10b981]/10 hover:text-[#10b981]"
+					>
+						{preparing
+							? "…"
+							: canCropWindow
+								? t("sourceSelector.windowCrop")
+								: t("sourceSelector.selectRegion")}
+					</Button>
+				) : (
+					<span />
+				)}
+				{regionFailed && (
+					<span role="alert">{canCropWindow ? td("windowChanged") : td("regionUnavailable")}</span>
+				)}
+				<div className="flex gap-2.5">
+					<Button
+						data-testid="source-selector-cancel-button"
+						variant="ghost"
+						onClick={() => window.close()}
+						className="h-9 rounded-[9px] border border-[#333a45] px-4 text-[13px] font-medium text-[#f5f7fa] transition-colors duration-150 hover:bg-white/[0.08] hover:text-[#f5f7fa]"
+					>
+						{tc("actions.cancel")}
+					</Button>
+					<Button
+						data-testid="source-selector-share-button"
+						onClick={handleShare}
+						disabled={!selectedSource || preparing}
+						className="h-9 rounded-[9px] bg-[#10b981] px-5 text-[13px] font-semibold text-[#08090d] transition-transform duration-150 hover:bg-[#10b981]/85 active:scale-95 disabled:bg-[#232830] disabled:border disabled:border-[#242932] disabled:text-[#565f6b] disabled:opacity-100"
+					>
+						{tc("actions.share")}
+					</Button>
+				</div>
 			</div>
 		</div>
 	);

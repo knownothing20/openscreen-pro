@@ -18,8 +18,10 @@ import {
 	parseWindowHandleFromSourceId,
 } from "@/lib/nativeWindowsRecording";
 import type { CursorCaptureMode, RecordedVideoAssetInput } from "@/lib/recordingSession";
+import { isRegionSourceId, parseRegionSourceId } from "@/lib/regionSource";
 import { requestCameraAccess } from "@/lib/requestCameraAccess";
 import { loadUserPreferences, saveUserPreferences } from "@/lib/userPreferences";
+import { isWindowRegion, parseWindowRegion } from "@/lib/windowRegion";
 import { canRecordMicrophone } from "@/utils/platformUtils";
 import { createRecorderHandle, type RecorderHandle } from "./recorderHandle";
 import {
@@ -33,7 +35,9 @@ import {
 } from "./webcamCaptureTarget";
 import { webcamDeviceIdentityFrom } from "./webcamDeviceIdentity";
 
-const TARGET_FRAME_RATE = 60;
+// 30 fps is plenty for screen content (video feeds are 30 fps anyway) and halves
+// both the encoder load and the bytes on disk compared with 60 fps.
+const TARGET_FRAME_RATE = 30;
 const MIN_FRAME_RATE = 30;
 const TARGET_WIDTH = 3840;
 const TARGET_HEIGHT = 2160;
@@ -41,10 +45,21 @@ const FOUR_K_PIXELS = TARGET_WIDTH * TARGET_HEIGHT;
 const QHD_WIDTH = 2560;
 const QHD_HEIGHT = 1440;
 const QHD_PIXELS = QHD_WIDTH * QHD_HEIGHT;
+const FHD_WIDTH = 1920;
+const FHD_HEIGHT = 1080;
+const FHD_PIXELS = FHD_WIDTH * FHD_HEIGHT;
+const HD_WIDTH = 1280;
+const HD_HEIGHT = 720;
+const HD_PIXELS = HD_WIDTH * HD_HEIGHT;
 
-const BITRATE_4K = 45_000_000;
-const BITRATE_QHD = 28_000_000;
-const BITRATE_BASE = 18_000_000;
+// Screen-content bitrates. The old 18–45 Mbit/s ceiling produced ~600 MB for a
+// two-minute 4K take; these tiers are sized for text and video playback at
+// 30 fps, which is where H.264 looks clean without burning disk space.
+const BITRATE_4K = 12_000_000;
+const BITRATE_QHD = 7_000_000;
+const BITRATE_FHD = 4_500_000;
+const BITRATE_HD = 2_500_000;
+const BITRATE_BASE = 1_500_000;
 const HIGH_FRAME_RATE_THRESHOLD = 60;
 const HIGH_FRAME_RATE_BOOST = 1.7;
 
@@ -257,9 +272,12 @@ export async function finalizeWebcamAsset(
 	}
 }
 
-export function useScreenRecorder(): UseScreenRecorderReturn {
+export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn {
+	const autoSave = useRef(false);
+	const invalidatedTake = useRef<number | null>(null);
 	const t = useScopedT("editor");
 	const tLaunch = useScopedT("launch");
+	const tDialogs = useScopedT("dialogs");
 	/**
 	 * `t` through a ref, for the callbacks that must not be rebuilt when it
 	 * changes identity.
@@ -284,7 +302,13 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 	}, []);
 	const [recording, setRecording] = useState(false);
 	const [paused, setPaused] = useState(false);
-	const [saving, setSaving] = useState(false);
+	const [saving, setSavingState] = useState(false);
+	const setSaving = useCallback((busy: boolean) => {
+		// Tell main before stopping the recorder. Closing the HUD while a save
+		// is pending must not tear down its renderer or disk streams.
+		window.electronAPI?.setRecordingSaving?.(busy);
+		setSavingState(busy);
+	}, []);
 	const [elapsedSeconds, setElapsedSeconds] = useState(0);
 	/** How many markers the take in progress has. The count comes back from the write that
 	 *  stores each one, so it is main's list being counted, not a second tally here. */
@@ -453,6 +477,14 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 			return Math.round(BITRATE_QHD * highFrameRateBoost);
 		}
 
+		if (pixels >= FHD_PIXELS) {
+			return Math.round(BITRATE_FHD * highFrameRateBoost);
+		}
+
+		if (pixels >= HD_PIXELS) {
+			return Math.round(BITRATE_HD * highFrameRateBoost);
+		}
+
 		return Math.round(BITRATE_BASE * highFrameRateBoost);
 	};
 
@@ -614,6 +646,32 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 		};
 	}, [webcamEnabled, webcamDeviceId, webcamDeviceName, webcamQuality, t]);
 
+	// What happens once a take is safely on disk. Regular mode opens the editor straight
+	// away; minimal mode asks first with a lightweight native dialog so the heavy editor
+	// renderer is only ever created when the user actually wants it. Choosing "save" leaves
+	// the file in the recordings folder and reveals it in the file manager; the HUD stays up
+	// in its idle state so another take can be started right away. Closing the HUD is only
+	// ever done by the user's own close button.
+	const finishRecordingFlow = useCallback(async (savedPath?: string) => {
+		if (autoSave.current) {
+			autoSave.current = false;
+			if (savedPath) toast.success(savedPath);
+			return;
+		}
+		// The hidden CLI runner waits for saving=false and handles its own output.
+		if (new URLSearchParams(window.location.search).get("windowType") === "cli-record") return;
+		const api = window.electronAPI;
+		if (loadUserPreferences().minimalMode && typeof api.showPostRecordingChoice === "function") {
+			try {
+				const choice = await api.showPostRecordingChoice(savedPath);
+				if (choice.action !== "edit") return;
+			} catch (error) {
+				console.error("Failed to show post-recording choice:", error);
+			}
+		}
+		await api.switchToEditor();
+	}, []);
+
 	const finalizeRecording = useCallback(
 		(
 			activeScreenRecorder: RecorderHandle,
@@ -717,13 +775,16 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 					// store-recorded-session has flushed and closed the saved streams.
 					storeSucceeded = true;
 
+					let savedPath: string | undefined;
 					if (result.session) {
 						await window.electronAPI.setCurrentRecordingSession(result.session);
+						savedPath = result.session.screenVideoPath;
 					} else if (result.path) {
 						await window.electronAPI.setCurrentVideoPath(result.path);
+						savedPath = result.path;
 					}
 
-					await window.electronAPI.switchToEditor();
+					await finishRecordingFlow(savedPath);
 				} catch (error) {
 					console.error("Error saving recording:", error);
 				} finally {
@@ -746,83 +807,89 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 				}
 			})();
 		},
-		[cursorCaptureMode, teardownMedia],
+		[cursorCaptureMode, teardownMedia, finishRecordingFlow, setSaving],
 	);
 
-	const finalizeNativeWindowsRecording = useCallback(async (discard = false) => {
-		const activeNativeRecording = nativeWindowsRecording.current;
-		if (!activeNativeRecording || activeNativeRecording.finalizing) {
-			return false;
-		}
+	const finalizeNativeWindowsRecording = useCallback(
+		async (discard = false) => {
+			const activeNativeRecording = nativeWindowsRecording.current;
+			if (!activeNativeRecording || activeNativeRecording.finalizing) {
+				return false;
+			}
 
-		activeNativeRecording.finalizing = true;
-		if (!discard) {
-			setSaving(true);
-		}
+			activeNativeRecording.finalizing = true;
+			if (!discard) {
+				setSaving(true);
+			}
 
-		const clearNativeRecordingState = () => {
-			nativeWindowsRecording.current = null;
-			setRecording(false);
-			setPaused(false);
-			setElapsedSeconds(0);
-			accumulatedDurationMs.current = 0;
-			segmentStartedAt.current = null;
-		};
+			const clearNativeRecordingState = () => {
+				nativeWindowsRecording.current = null;
+				setRecording(false);
+				setPaused(false);
+				setElapsedSeconds(0);
+				accumulatedDurationMs.current = 0;
+				segmentStartedAt.current = null;
+			};
 
-		try {
-			const result = await window.electronAPI.stopNativeWindowsRecording(discard);
-			if (discard || result.discarded) {
+			try {
+				const result = await window.electronAPI.stopNativeWindowsRecording(discard);
+				if (discard || result.discarded) {
+					clearNativeRecordingState();
+					return true;
+				}
+				if (!result.success) {
+					console.error("Failed to stop native Windows recording:", result.error);
+					toast.error(result.error ?? "Failed to stop native Windows recording");
+					// Clear anyway. The main process releases its helper handle
+					// unconditionally, so holding on here left the two sides
+					// disagreeing about whether anything was recording: the HUD kept
+					// showing a stop button, and pressing it sent a second stop that
+					// came back "Native Windows capture is not running." (issue #252).
+					// Reaching here now means the take really is unreadable -- a failed
+					// stop that left a playable fragmented file comes back `success`
+					// with a session and takes the editor path below, so this branch no
+					// longer decides the fate of a recoverable recording.
+					clearNativeRecordingState();
+					return true;
+				}
+
+				clearNativeRecordingState();
+				// The other way a camera goes missing, and the quieter one: the device
+				// opened, so nothing warned at start, but it never produced a frame and
+				// the file it left behind was empty. Say so before the editor opens
+				// without a camera and leaves the user to work out why. Through `tRef`
+				// because this callback has to stay referentially stable — see the ref's
+				// own comment.
+				if (result.webcamDropped) {
+					toast.error(tRef.current("recording.cameraCaptureUnavailable"));
+				}
+				let savedPath: string | undefined;
+				if (result.session) {
+					await window.electronAPI.setCurrentRecordingSession(result.session);
+					savedPath = result.session.screenVideoPath;
+				} else if (result.path) {
+					await window.electronAPI.setCurrentVideoPath(result.path);
+					savedPath = result.path;
+				}
+
+				await finishRecordingFlow(savedPath);
+				return true;
+			} catch (error) {
+				console.error("Error saving native Windows recording:", error);
+				toast.error(
+					error instanceof Error ? error.message : "Failed to save native Windows recording",
+				);
 				clearNativeRecordingState();
 				return true;
+			} finally {
+				if (discardRecordingId.current === activeNativeRecording.recordingId) {
+					discardRecordingId.current = null;
+				}
+				setSaving(false);
 			}
-			if (!result.success) {
-				console.error("Failed to stop native Windows recording:", result.error);
-				toast.error(result.error ?? "Failed to stop native Windows recording");
-				// Clear anyway. The main process releases its helper handle
-				// unconditionally, so holding on here left the two sides
-				// disagreeing about whether anything was recording: the HUD kept
-				// showing a stop button, and pressing it sent a second stop that
-				// came back "Native Windows capture is not running." (issue #252).
-				// Reaching here now means the take really is unreadable -- a failed
-				// stop that left a playable fragmented file comes back `success`
-				// with a session and takes the editor path below, so this branch no
-				// longer decides the fate of a recoverable recording.
-				clearNativeRecordingState();
-				return true;
-			}
-
-			clearNativeRecordingState();
-			// The other way a camera goes missing, and the quieter one: the device
-			// opened, so nothing warned at start, but it never produced a frame and
-			// the file it left behind was empty. Say so before the editor opens
-			// without a camera and leaves the user to work out why. Through `tRef`
-			// because this callback has to stay referentially stable — see the ref's
-			// own comment.
-			if (result.webcamDropped) {
-				toast.error(tRef.current("recording.cameraCaptureUnavailable"));
-			}
-			if (result.session) {
-				await window.electronAPI.setCurrentRecordingSession(result.session);
-			} else if (result.path) {
-				await window.electronAPI.setCurrentVideoPath(result.path);
-			}
-
-			await window.electronAPI.switchToEditor();
-			return true;
-		} catch (error) {
-			console.error("Error saving native Windows recording:", error);
-			toast.error(
-				error instanceof Error ? error.message : "Failed to save native Windows recording",
-			);
-			clearNativeRecordingState();
-			return true;
-		} finally {
-			if (discardRecordingId.current === activeNativeRecording.recordingId) {
-				discardRecordingId.current = null;
-			}
-			setSaving(false);
-		}
-	}, []);
+		},
+		[finishRecordingFlow, setSaving],
+	);
 
 	const finalizeNativeMacRecording = useCallback(
 		async (discard = false) => {
@@ -911,13 +978,16 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 				}
 
 				clearNativeRecordingState();
+				let savedPath: string | undefined;
 				if (result.session) {
 					await window.electronAPI.setCurrentRecordingSession(result.session);
+					savedPath = result.session.screenVideoPath;
 				} else if (result.path) {
 					await window.electronAPI.setCurrentVideoPath(result.path);
+					savedPath = result.path;
 				}
 
-				await window.electronAPI.switchToEditor();
+				await finishRecordingFlow(savedPath);
 				return true;
 			} catch (error) {
 				console.error("Error saving native macOS recording:", error);
@@ -939,7 +1009,7 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 				setSaving(false);
 			}
 		},
-		[cursorCaptureMode, getRecordingDurationMs],
+		[cursorCaptureMode, getRecordingDurationMs, finishRecordingFlow, setSaving],
 	);
 
 	/**
@@ -1029,13 +1099,16 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 				}
 
 				clearNativeRecordingState();
+				let savedPath: string | undefined;
 				if (result.session) {
 					await window.electronAPI.setCurrentRecordingSession(result.session);
+					savedPath = result.session.screenVideoPath;
 				} else if (result.path) {
 					await window.electronAPI.setCurrentVideoPath(result.path);
+					savedPath = result.path;
 				}
 
-				await window.electronAPI.switchToEditor();
+				await finishRecordingFlow(savedPath);
 				return true;
 			} catch (error) {
 				console.error("Error saving native Linux recording:", error);
@@ -1057,7 +1130,7 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 				setSaving(false);
 			}
 		},
-		[cursorCaptureMode, getRecordingDurationMs],
+		[cursorCaptureMode, getRecordingDurationMs, finishRecordingFlow, setSaving],
 	);
 
 	const stopRecording = useRef(() => {
@@ -1240,6 +1313,8 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 
 			const availability = await window.electronAPI.isNativeWindowsCaptureAvailable();
 			if (!availability.success || !availability.available) {
+				if (isWindowRegion(selectedSource.id) || isRegionSourceId(selectedSource.id))
+					throw new Error(tDialogs("regionUnavailable"));
 				if (availability.reason === "unsupported-os") {
 					return false;
 				}
@@ -1257,8 +1332,11 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 
 			const activeRecordingId = Date.now();
 			const displayId = Number(selectedSource.display_id);
-			const sourceType = selectedSource.id.startsWith("window:") ? "window" : "display";
-			const windowHandle = parseWindowHandleFromSourceId(selectedSource.id);
+			const windowCrop = parseWindowRegion(selectedSource.id);
+			const sourceType =
+				windowCrop || selectedSource.id.startsWith("window:") ? "window" : "display";
+			const windowHandle = windowCrop?.handle ?? parseWindowHandleFromSourceId(selectedSource.id);
+			const regionSelection = parseRegionSourceId(selectedSource.id);
 			let webcamIdentity = { deviceId: webcamDeviceId, deviceName: webcamDeviceName };
 			if (webcamEnabled) {
 				await waitForWebcamReady();
@@ -1285,6 +1363,7 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 					sourceId: selectedSource.id,
 					...(Number.isFinite(displayId) ? { displayId } : {}),
 					...(windowHandle ? { windowHandle } : {}),
+					...(regionSelection ? { region: regionSelection.rect } : {}),
 				},
 				video: {
 					fps: TARGET_FRAME_RATE,
@@ -1312,12 +1391,17 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 					fps: WEBCAM_TARGET_FRAME_RATE,
 				},
 				cursor: {
-					mode: cursorCaptureMode,
+					mode: windowCrop ? "system" : cursorCaptureMode,
 				},
 			};
 			const result = await window.electronAPI.startNativeWindowsRecording(request);
 			if (!result.success || !result.recordingId) {
 				throw new Error(result.error ?? "Native Windows capture failed.");
+			}
+
+			if (!isCountdownRunActive(countdownRunToken)) {
+				await window.electronAPI.stopNativeWindowsRecording(true);
+				return true;
 			}
 
 			// The take goes on without the camera rather than failing, so this is the
@@ -1329,6 +1413,12 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 			}
 			if (result.microphoneDefaulted) {
 				toast.error(t("recording.microphoneDefaulted"));
+			}
+			if (result.systemAudioUnavailable) {
+				toast.warning(t("recording.systemAudioUnavailable"));
+			}
+			if (result.microphoneUnavailable) {
+				toast.error(t("recording.microphoneCaptureUnavailable"));
 			}
 
 			// Tell the user when the helper silently switched away from the default
@@ -1674,6 +1764,8 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 			return;
 		}
 
+		autoSave.current = false;
+		invalidatedTake.current = null;
 		const runId = countdownRunId.current + 1;
 		countdownRunId.current = runId;
 
@@ -1772,6 +1864,21 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 
 		let overlayHiddenBeforeStart = false;
 		try {
+			if (loadUserPreferences().instantRecord) {
+				// Instant mode: no overlay and no 3-2-1 wait — start on the same tick the
+				// button was pressed. `countdownActive` still marks the start as in flight
+				// so a second click cancels it the same way it cancels a countdown.
+				overlayHiddenBeforeStart = true;
+				try {
+					await startRecording(runId, preparedRecordingId);
+				} finally {
+					if (countdownRunId.current === runId) {
+						setCountdownActive(false);
+					}
+				}
+				return;
+			}
+
 			const values = [3, 2, 1];
 			const overlayShown = await safeShowCountdownOverlay(values[0], runId);
 
@@ -1854,9 +1961,25 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 				return;
 			}
 
+			if (
+				isWindowRegion(selectedSource.id) &&
+				(!parseWindowRegion(selectedSource.id) || platform !== "win32")
+			) {
+				throw new Error(tDialogs("windowChanged"));
+			}
+			if (isRegionSourceId(selectedSource.id)) {
+				const region = parseRegionSourceId(selectedSource.id);
+				if (!region || region.displayId !== selectedSource.display_id)
+					throw new Error(tDialogs("regionInvalid"));
+				if (platform !== "win32") throw new Error(tDialogs("regionUnavailable"));
+			}
 			if (await startNativeWindowsRecordingIfAvailable(selectedSource, countdownRunToken)) {
 				return;
 			}
+			// Never let a region reach getDisplayMedia, even if a future native
+			// availability branch starts returning false.
+			if (isWindowRegion(selectedSource.id) || isRegionSourceId(selectedSource.id))
+				throw new Error(tDialogs("regionUnavailable"));
 			if (await startNativeMacRecordingIfAvailable(selectedSource, countdownRunToken)) {
 				return;
 			}
@@ -2291,6 +2414,50 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 		}
 	};
 
+	useEffect(() => {
+		return window.electronAPI?.onWindowRegionInvalid?.((id) => {
+			invalidatedTake.current = id;
+			if (
+				nativeWindowsRecording.current?.recordingId === id &&
+				!nativeWindowsRecording.current.finalizing
+			) {
+				autoSave.current = true;
+				toast.warning(tDialogs("windowStopped"));
+				stopRecording.current();
+			}
+		});
+	}, [tDialogs]);
+
+	// Use the pause-aware recorder clock. A take that was stopped by the user
+	// must never leave an armed timer for its successor.
+	useEffect(() => {
+		if (!recording || saving) return;
+		if (
+			nativeWindowsRecording.current?.recordingId === invalidatedTake.current &&
+			invalidatedTake.current !== null
+		) {
+			autoSave.current = true;
+			toast.warning(tDialogs("windowStopped"));
+			stopRecording.current();
+			return;
+		}
+		if (paused || !Number.isSafeInteger(stopAfterSeconds) || stopAfterSeconds <= 0) return;
+		const deadline = stopAfterSeconds * 1000;
+		let timer: ReturnType<typeof setTimeout>;
+		const check = () => {
+			if (segmentStartedAt.current === null) return;
+			const remaining = deadline - getRecordingDurationMs();
+			if (remaining > 0) {
+				timer = setTimeout(check, remaining);
+				return;
+			}
+			autoSave.current = true;
+			stopRecording.current();
+		};
+		check();
+		return () => clearTimeout(timer);
+	}, [recording, paused, saving, stopAfterSeconds, getRecordingDurationMs, tDialogs]);
+
 	const toggleRecording = () => {
 		if (recording) {
 			stopRecording.current();
@@ -2488,7 +2655,7 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 	 *  way in (see `set-recording-state`), so the badge has to clear with it or the next
 	 *  take opens on the last one's number. */
 	useEffect(() => {
-		setMarkerCount(0);
+		if (!recording) setMarkerCount(0);
 	}, [recording]);
 
 	/** Persisted immediately rather than at the end of the take: the point of the control

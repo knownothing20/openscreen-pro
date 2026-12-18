@@ -11,6 +11,7 @@ vi.mock("sonner", () => ({
 }));
 
 import { toast } from "sonner";
+import { saveUserPreferences } from "../lib/userPreferences";
 import { useScreenRecorder } from "./useScreenRecorder";
 
 type ElectronAPI = Window["electronAPI"];
@@ -73,6 +74,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	localStorage.clear();
 	vi.useRealTimers();
 	vi.restoreAllMocks();
 });
@@ -210,6 +212,8 @@ describe("useScreenRecorder native macOS start warnings", () => {
 	});
 
 	it("shows the Accessibility warning once across repeated recording attempts", async () => {
+		// This exercises the cancel-while-counting-down path, so pin the standard flow.
+		saveUserPreferences({ instantRecord: false });
 		api.getRecordingPrefs.mockResolvedValue({
 			micEnabled: false,
 			micDeviceId: null,

@@ -58,6 +58,7 @@ import {
 import {
 	exportDiagnosticFile,
 	getSelectedDesktopSource,
+	isWindowsCaptureStarting,
 	registerIpcHandlers,
 } from "./ipc/handlers";
 import { isOnlyLingeringOverlay } from "./lingeringOverlay";
@@ -78,6 +79,7 @@ import {
 	createEditorWindow,
 	createHudOverlayWindow,
 	createNotesWindow,
+	createRegionSelectorWindow,
 	createSourceSelectorWindow,
 } from "./windows";
 
@@ -157,6 +159,12 @@ let selectedSourceName = "";
 const isMac = process.platform === "darwin";
 const trayIconSize = isMac ? 16 : 24;
 
+// Close-to-tray mode: the window's X button and the HUD's quit button only put the app
+// back in the tray. A real quit goes through `app.quit()` (tray "Quit", Cmd+Q), which
+// sets this flag in `before-quit` so the close interception stands down.
+let isQuitting = false;
+const savingHuds = new WeakSet<BrowserWindow>();
+
 // Tray Icons
 const defaultTrayIcon = getTrayIcon("openscreen.png", trayIconSize);
 const recordingTrayIcon = getTrayIcon("rec-button.png", trayIconSize);
@@ -166,7 +174,42 @@ function createWindow() {
 		return;
 	}
 
-	mainWindow = createHudOverlayWindow();
+	const hud = createHudOverlayWindow();
+	mainWindow = hud;
+	hud.webContents.ipc.on("recording-saving", (event, busy: boolean) => {
+		if (event.senderFrame !== hud.webContents.mainFrame) return;
+		if (busy === true) savingHuds.add(hud);
+		else savingHuds.delete(hud);
+	});
+	hud.webContents.on("render-process-gone", () => savingHuds.delete(hud));
+	hud.webContents.on("did-start-loading", () => savingHuds.delete(hud));
+	// Alt+F4 / taskkill-style close on the HUD goes to the tray as well, not out of the app.
+	mainWindow.on("close", (event) => {
+		if (isQuitting) return;
+		event.preventDefault();
+		hideToTray();
+	});
+}
+
+/**
+ * Close-to-tray. Outside a take every window is DESTROYED rather than hidden: a hidden
+ * Electron renderer keeps its whole process resident (React app, media pipelines, timers),
+ * which is the opposite of "idle in the tray". Reopening from the tray rebuilds the HUD
+ * through `showMainWindow` — a few hundred ms, paid only when the user asks for it.
+ *
+ * Mid-take the renderer IS the recorder, so its window is only hidden; the take keeps
+ * running, the tray switches to "Stop Recording", and stopping brings the HUD back.
+ */
+function hideToTray() {
+	if (isRecording || isWindowsCaptureStarting() || (mainWindow && savingHuds.has(mainWindow))) {
+		for (const win of BrowserWindow.getAllWindows()) {
+			if (!win.isDestroyed()) win.hide();
+		}
+		return;
+	}
+	for (const win of BrowserWindow.getAllWindows()) {
+		if (!win.isDestroyed()) win.destroy();
+	}
 }
 
 function showMainWindow() {
@@ -1007,7 +1050,7 @@ function forceCloseEditorWindow(windowToClose: BrowserWindow | null) {
 }
 
 function createEditorWindowWrapper() {
-	if (mainWindow) {
+	if (mainWindow && !mainWindow.isDestroyed()) {
 		isForceClosing = true;
 		mainWindow.close();
 		isForceClosing = false;
@@ -1085,12 +1128,12 @@ function createCountdownOverlayWindowWrapper() {
 	return countdownOverlayWindow;
 }
 
-// Closing every window quits the app (tray goes too). The in-app "Return to Recorder"
-// button covers the editor-to-HUD round-trip, so closing the last window means "I'm done".
+// Close-to-tray: closing every window leaves the app resident in the tray with no renderer
+// alive. A real quit is the tray's Quit item (or Cmd+Q), which goes through `app.quit()`.
 // CLI mode owns its own lifecycle (see electron/cli/cliMain.ts).
 if (!cliCommand) {
 	app.on("window-all-closed", () => {
-		app.quit();
+		// Intentionally empty: keep the tray (and the global shortcut) alive.
 	});
 	// The countdown overlay hides between takes instead of closing, so it would keep
 	// `window-all-closed` from ever firing (#961). Close it with the last other window. Every
@@ -1131,6 +1174,9 @@ let sttShutdownFinished = false;
 // this, a normal Cmd+Q orphaned the helper under launchd with the model and GPU
 // resources still resident after every OpenScreen window had gone away.
 app.on("before-quit", (event) => {
+	// Set before the STT deferral below: the first quit is still a quit, and the window
+	// close handlers must let it through on the second pass.
+	isQuitting = true;
 	// A check started seconds ago must not settle after the app is gone and try to open a
 	// dialog on a quitting app. Aborting on the FIRST quit is deliberate even though that
 	// quit is deferred below: the user asked to leave, and a check they can re-run from the
@@ -1241,7 +1287,8 @@ appReady?.then(async () => {
 	registerPermissionsIpc();
 
 	ipcMain.on("hud-overlay-close", () => {
-		app.quit();
+		// The HUD's quit button now minimizes to the tray instead of leaving the app.
+		hideToTray();
 	});
 	ipcMain.handle("set-locale", (_, locale: string) => {
 		setMainLocale(locale);
@@ -1366,7 +1413,7 @@ appReady?.then(async () => {
 	await ensureRecordingsDir();
 
 	function switchToHudWrapper() {
-		if (mainWindow) {
+		if (mainWindow && !mainWindow.isDestroyed()) {
 			isForceClosing = true;
 			mainWindow.close();
 			isForceClosing = false;
@@ -1408,10 +1455,13 @@ appReady?.then(async () => {
 				unregisterRecordingMarkerShortcut();
 			}
 			if (!recording) {
-				showMainWindow();
+				// Let the user keep typing in another app when a timer expires.
+				if (mainWindow && !mainWindow.isDestroyed()) mainWindow.showInactive();
+				else showMainWindow();
 			}
 		},
 		switchToHudWrapper,
+		createRegionSelectorWindow,
 	);
 
 	// Native STT (whisper.cpp + forced alignment) — single instance per app.

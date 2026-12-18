@@ -88,5 +88,18 @@
 		"audioFiles": "Zvukové soubory",
 		"openscreenProject": "Projekt OpenScreen",
 		"allFiles": "Všechny soubory"
+	},
+	"windowRegionName": "Výřez okna {{width}}×{{height}}",
+	"windowChanged": "Obnovte okno a vyberte znovu.",
+	"windowStopped": "Okno bylo minimalizováno, zavřeno nebo změnilo velikost. Ukládání.",
+	"regionName": "Oblast {{width}}×{{height}}",
+	"regionInvalid": "Vyberte oblast znovu na jedné obrazovce.",
+	"regionUnavailable": "Záznam oblasti není dostupný. Záznam celé obrazovky byl zablokován. Zkontrolujte nahrávací modul pro Windows.",
+	"postRecording": {
+		"title": "Nahrávání dokončeno",
+		"message": "Nahrávka byla uložena.",
+		"detail": "Soubor: {{fileName}}\nUložit: zobrazit soubor ve složce a zůstat připraven k dalšímu nahrávání\nUpravit: otevřít editor a pokračovat",
+		"save": "Uložit",
+		"edit": "Upravit"
 	}
 }

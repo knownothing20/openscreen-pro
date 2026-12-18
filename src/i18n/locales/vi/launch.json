@@ -2,7 +2,9 @@
 	"tooltips": {
 		"hideHUD": "Ẩn HUD",
 		"hideHUDTip": "Ẩn thanh ghi hình. Hiện lại từ biểu tượng ở khay hệ thống.",
-		"closeApp": "Đóng ứng dụng",
+		"closeApp": "Thu nhỏ xuống khay hệ thống",
+		"expandHUD": "Mở rộng điều khiển",
+		"collapseHUD": "Thu gọn thành nút nổi",
 		"restartRecording": "Xóa bản ghi hình này và bắt đầu bản mới",
 		"cancelRecording": "Dừng và xóa bản ghi hình này",
 		"pauseRecording": "Tạm dừng ghi hình",
@@ -60,7 +62,11 @@
 		"emptyTitle": "Không tìm thấy màn hình hoặc cửa sổ nào",
 		"emptyDescription": "Nếu bạn vừa cấp quyền ghi màn hình, hãy tải lại bộ chọn này. Trên macOS, bạn có thể cần mở lại OpenScreen.",
 		"loadFailedDescription": "OpenScreen không thể tải các nguồn ghi hình. Hãy tải lại bộ chọn này và thử lại.",
-		"defaultSourceName": "Màn hình"
+		"defaultSourceName": "Màn hình",
+		"windowCrop": "Cắt cửa sổ",
+		"windowHint": "Kéo để chọn. Thu nhỏ, đóng hoặc đổi kích thước sẽ dừng và lưu bản ghi.",
+		"windowAudio": "Khi bật âm thanh hệ thống, chỉ ghi ứng dụng này và tiến trình con",
+		"selectRegion": "Vùng tùy chỉnh"
 	},
 	"recording": {
 		"selectSource": "Vui lòng chọn một nguồn để ghi",
@@ -102,7 +108,16 @@
 		"previewUnavailable": "Không thể xem trước",
 		"about": "Giới thiệu",
 		"version": "Phiên bản {{version}}",
-		"checkingForUpdates": "Đang kiểm tra…"
+		"checkingForUpdates": "Đang kiểm tra…",
+		"afterRecording": "Sau khi ghi",
+		"afterRecordingEdit": "Mở trình chỉnh sửa",
+		"afterRecordingAsk": "Chế độ tối giản: hỏi lưu hoặc chỉnh sửa",
+		"minimalModeHint": "Chế độ tối giản không mở trình chỉnh sửa. Khi chọn Lưu, tệp sẽ hiện trong thư mục và thanh nổi vẫn sẵn sàng cho lần quay tiếp theo; hãy tự đóng khi xong.",
+		"stopAfter": "Tự lưu · Giờ / Phút / Giây (0 để tắt)",
+		"recordStart": "Bắt đầu ghi",
+		"recordStartStandard": "Chọn nguồn rồi đếm ngược 3-2-1",
+		"recordStartInstant": "Tức thì: một cú nhấp là bắt đầu",
+		"instantRecordHint": "Ghi tức thì bỏ qua bộ chọn nguồn và đếm ngược: ghi ngay lựa chọn hiện tại (hoặc màn hình chính khi chưa chọn gì)."
 	},
 	"permissions": {
 		"title": "OpenScreen cần một vài quyền",
@@ -158,5 +173,10 @@
 			"screenRequired": "Cần quyền ghi màn hình để ghi.",
 			"ready": "Mọi thứ đã sẵn sàng."
 		}
+	},
+	"regionSelector": {
+		"hint": "Kéo để chọn vùng cần quay, thả ra rồi xác nhận. Esc để hủy.",
+		"confirm": "Quay vùng này",
+		"cancel": "Hủy"
 	}
 }

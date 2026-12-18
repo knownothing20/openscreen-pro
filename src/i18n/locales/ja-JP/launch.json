@@ -2,7 +2,9 @@
 	"tooltips": {
 		"hideHUD": "HUDを隠す",
 		"hideHUDTip": "録画バーを隠します。通知領域のアイコンから再表示できます。",
-		"closeApp": "アプリを閉じる",
+		"closeApp": "タスクトレイに最小化",
+		"expandHUD": "コントロールを展開",
+		"collapseHUD": "フローティングボタンに折りたたむ",
 		"restartRecording": "この録画を削除して、新しく録画を開始",
 		"cancelRecording": "停止してこの録画を削除",
 		"pauseRecording": "録画を一時停止",
@@ -65,7 +67,11 @@
 		"emptyTitle": "画面またはウィンドウが見つかりません",
 		"emptyDescription": "画面収録の権限を許可したばかりの場合は、このピッカーを再読み込みしてください。macOSではOpenScreenの再起動が必要な場合があります。",
 		"loadFailedDescription": "OpenScreenはキャプチャソースを読み込めませんでした。このピッカーを再読み込みしてもう一度お試しください。",
-		"defaultSourceName": "画面"
+		"defaultSourceName": "画面",
+		"windowCrop": "ウィンドウ範囲",
+		"windowHint": "プレビューでドラッグ。最小化、終了、サイズ変更で停止して保存します。",
+		"windowAudio": "システム音声がオンのとき、このアプリと子プロセスのみ録音",
+		"selectRegion": "カスタム領域"
 	},
 	"recording": {
 		"selectSource": "録画するソースを選択してください",
@@ -102,7 +108,16 @@
 		"previewUnavailable": "プレビューを利用できません",
 		"about": "情報",
 		"version": "バージョン {{version}}",
-		"checkingForUpdates": "確認中…"
+		"checkingForUpdates": "確認中…",
+		"afterRecording": "録画終了後",
+		"afterRecordingEdit": "エディターを開く",
+		"afterRecordingAsk": "シンプルモード：保存か編集を選ぶ",
+		"minimalModeHint": "シンプルモードではエディターを開きません。[保存] を選ぶとファイルがフォルダーに表示され、フローティングバーは次の録画に備えて残ります。終わったらご自身で閉じてください。",
+		"stopAfter": "自動保存 · 時 / 分 / 秒（すべて0で無効）",
+		"recordStart": "録画の開始",
+		"recordStartStandard": "ソースを選んで 3-2-1 カウントダウン",
+		"recordStartInstant": "インスタント：ワンクリックですぐ開始",
+		"instantRecordHint": "インスタント録画はソース選択とカウントダウンを省略し、現在の選択（未選択時はメインディスプレイ）をすぐに録画します。"
 	},
 	"permissions": {
 		"title": "OpenScreen にはいくつかの許可が必要です",
@@ -158,5 +173,10 @@
 			"screenRequired": "録画には画面収録が必要です。",
 			"ready": "準備が整いました。"
 		}
+	},
+	"regionSelector": {
+		"hint": "ドラッグして録画する範囲を選択し、離してから確定します。Esc でキャンセル。",
+		"confirm": "この範囲を録画",
+		"cancel": "キャンセル"
 	}
 }

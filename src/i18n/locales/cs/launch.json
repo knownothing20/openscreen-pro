@@ -2,7 +2,9 @@
 	"tooltips": {
 		"hideHUD": "Skrýt HUD",
 		"hideHUDTip": "Skrýt panel. Znovu ho zobrazíte z ikony v oznamovací oblasti.",
-		"closeApp": "Zavřít aplikaci",
+		"closeApp": "Minimalizovat do systémové lišty",
+		"expandHUD": "Rozbalit ovládací prvky",
+		"collapseHUD": "Sbalit na plovoucí tlačítko",
 		"restartRecording": "Smazat tuto nahrávku a začít novou",
 		"cancelRecording": "Zastavit a smazat tuto nahrávku",
 		"pauseRecording": "Pozastavit nahrávání",
@@ -65,7 +67,11 @@
 		"emptyTitle": "Žádné obrazovky ani okna nenalezena",
 		"emptyDescription": "Pokud jste právě udělili oprávnění pro záznam obrazovky, znovu načtěte tento výběr. Na macOS může být nutné znovu otevřít OpenScreen.",
 		"loadFailedDescription": "OpenScreen nemohl načíst zdroje záznamu. Znovu načtěte tento výběr a zkuste to znovu.",
-		"defaultSourceName": "Obrazovka"
+		"defaultSourceName": "Obrazovka",
+		"windowCrop": "Výřez okna",
+		"windowHint": "Táhnutím vyberte oblast. Minimalizace, zavření nebo změna velikosti ukončí a uloží záznam.",
+		"windowAudio": "Při zapnutém zvuku systému jen tato aplikace a podřízené procesy",
+		"selectRegion": "Vlastní oblast"
 	},
 	"recording": {
 		"selectSource": "Vyberte prosím zdroj pro nahrávání",
@@ -102,7 +108,16 @@
 		"previewUnavailable": "Náhled nedostupný",
 		"about": "O aplikaci",
 		"version": "Verze {{version}}",
-		"checkingForUpdates": "Kontrola…"
+		"checkingForUpdates": "Kontrola…",
+		"afterRecording": "Po nahrávání",
+		"afterRecordingEdit": "Otevřít editor",
+		"afterRecordingAsk": "Minimalistický režim: zeptat se, uložit nebo upravit",
+		"minimalModeHint": "Minimalistický režim neotevírá editor. Po výběru Uložit se soubor zobrazí ve složce a plovoucí panel zůstane připravený k dalšímu nahrávání; zavřete ho sami, až skončíte.",
+		"stopAfter": "Uložit po · HH / MM / SS (0 vypne)",
+		"recordStart": "Spuštění nahrávání",
+		"recordStartStandard": "Vybrat zdroj a pak odpočet 3-2-1",
+		"recordStartInstant": "Okamžitě: jedno kliknutí a běží",
+		"instantRecordHint": "Okamžité nahrávání přeskočí výběr zdroje i odpočet: nahraje aktuální výběr (nebo hlavní displej, pokud nic vybráno není) a spustí se hned."
 	},
 	"permissions": {
 		"title": "OpenScreen potřebuje několik oprávnění",
@@ -158,5 +173,10 @@
 			"screenRequired": "K nahrávání je potřeba nahrávání obrazovky.",
 			"ready": "Vše je připraveno."
 		}
+	},
+	"regionSelector": {
+		"hint": "Tažením vyberte oblast k nahrávání, pusťte a potvrďte. Esc zruší.",
+		"confirm": "Nahrát tuto oblast",
+		"cancel": "Zrušit"
 	}
 }

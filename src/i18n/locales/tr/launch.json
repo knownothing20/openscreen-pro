@@ -2,7 +2,9 @@
 	"tooltips": {
 		"hideHUD": "Kontrol panelini gizle",
 		"hideHUDTip": "Araç çubuğunu gizle. Bildirim alanındaki simgeden yeniden gösterebilirsiniz.",
-		"closeApp": "Uygulamayı kapat",
+		"closeApp": "Sistem tepsisine küçült",
+		"expandHUD": "Kontrolleri genişlet",
+		"collapseHUD": "Yüzen düğmeye daralt",
 		"restartRecording": "Bu kaydı sil ve yenisini başlat",
 		"cancelRecording": "Durdur ve bu kaydı sil",
 		"pauseRecording": "Kaydı duraklat",
@@ -65,7 +67,11 @@
 		"emptyTitle": "Ekran veya pencere bulunamadı",
 		"emptyDescription": "Ekran kaydı iznini az önce verdiyseniz bu seçiciyi yeniden yükleyin. macOS'ta OpenScreen'i yeniden açmanız gerekebilir.",
 		"loadFailedDescription": "OpenScreen yakalama kaynaklarını yükleyemedi. Bu seçiciyi yeniden yükleyip tekrar deneyin.",
-		"defaultSourceName": "Ekran"
+		"defaultSourceName": "Ekran",
+		"windowCrop": "Pencereyi kırp",
+		"windowHint": "Seçmek için sürükleyin. Küçültme, kapatma veya boyut değiştirme kaydı durdurur ve kaydeder.",
+		"windowAudio": "Sistem sesi açıksa yalnızca bu uygulama ve alt işlemleri",
+		"selectRegion": "Özel bölge"
 	},
 	"recording": {
 		"selectSource": "Lütfen kayıt için bir kaynak seçin",
@@ -102,7 +108,16 @@
 		"previewUnavailable": "Önizleme kullanılamıyor",
 		"about": "Hakkında",
 		"version": "Sürüm {{version}}",
-		"checkingForUpdates": "Denetleniyor…"
+		"checkingForUpdates": "Denetleniyor…",
+		"afterRecording": "Kayıttan sonra",
+		"afterRecordingEdit": "Düzenleyiciyi aç",
+		"afterRecordingAsk": "Minimal mod: kaydet veya düzenle diye sor",
+		"minimalModeHint": "Minimal mod düzenleyiciyi açmaz. Kaydet seçildiğinde dosya klasöründe gösterilir ve yüzen çubuk yeni bir kayıt için hazır kalır; işiniz bitince kendiniz kapatın.",
+		"stopAfter": "Otomatik kaydet · SS / DD / sn (0 kapalı)",
+		"recordStart": "Kayıt başlangıcı",
+		"recordStartStandard": "Kaynak seç, sonra 3-2-1 geri sayım",
+		"recordStartInstant": "Anında: tek tıkla hemen başlar",
+		"instantRecordHint": "Anında kayıt kaynak seçiciyi ve geri sayımı atlar: geçerli seçimi (seçim yoksa ana ekranı) kaydeder ve hemen başlar."
 	},
 	"permissions": {
 		"title": "OpenScreen'in birkaç izne ihtiyacı var",
@@ -158,5 +173,10 @@
 			"screenRequired": "Kayıt için ekran kaydı gereklidir.",
 			"ready": "Her şey hazır."
 		}
+	},
+	"regionSelector": {
+		"hint": "Kaydedilecek alanı seçmek için sürükleyin, bırakıp onaylayın. Esc iptal eder.",
+		"confirm": "Bu alanı kaydet",
+		"cancel": "İptal"
 	}
 }

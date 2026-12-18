@@ -88,5 +88,18 @@
 		"audioFiles": "オーディオファイル",
 		"openscreenProject": "OpenScreen プロジェクト",
 		"allFiles": "すべてのファイル"
+	},
+	"windowRegionName": "ウィンドウ範囲 {{width}}×{{height}}",
+	"windowChanged": "ウィンドウを復元して再選択してください。",
+	"windowStopped": "最小化、終了またはサイズ変更のため保存中です。",
+	"regionName": "範囲 {{width}}×{{height}}",
+	"regionInvalid": "1 台の画面内で録画範囲を選び直してください。",
+	"regionUnavailable": "範囲録画が利用できないため、全画面録画をブロックしました。Windows 録画ヘルパーを確認してください。",
+	"postRecording": {
+		"title": "録画が完了しました",
+		"message": "録画は保存されました。",
+		"detail": "ファイル：{{fileName}}\n保存：フォルダーに表示し、次の録画に備えて待機\n編集：エディターを開いて編集を続ける",
+		"save": "保存",
+		"edit": "編集"
 	}
 }

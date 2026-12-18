@@ -88,5 +88,18 @@
 		"audioFiles": "ملفات الصوت",
 		"openscreenProject": "مشروع OpenScreen",
 		"allFiles": "جميع الملفات"
+	},
+	"windowRegionName": "منطقة النافذة {{width}}×{{height}}",
+	"windowChanged": "استعد النافذة وأعد التحديد.",
+	"windowStopped": "تم تصغير النافذة أو إغلاقها أو تغيير حجمها. جارٍ الحفظ.",
+	"regionName": "منطقة {{width}}×{{height}}",
+	"regionInvalid": "حدّد المنطقة من جديد ضمن شاشة واحدة.",
+	"regionUnavailable": "تسجيل المنطقة غير متاح. تم منع تسجيل الشاشة بأكملها. تحقق من أداة التسجيل في Windows.",
+	"postRecording": {
+		"title": "اكتمل التسجيل",
+		"message": "تم حفظ التسجيل.",
+		"detail": "الملف: {{fileName}}\nحفظ: إظهار الملف في مجلده والبقاء جاهزًا لتسجيل جديد\nتحرير: فتح المحرر لمتابعة العمل",
+		"save": "حفظ",
+		"edit": "تحرير"
 	}
 }

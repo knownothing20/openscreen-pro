@@ -26,6 +26,7 @@ vi.mock("@/contexts/I18nContext", () => ({
 			}
 			if (key === "sourceSelector.screens") return `Screens (${vars?.count ?? "0"})`;
 			if (key === "sourceSelector.windows") return `Windows (${vars?.count ?? "0"})`;
+			if (key === "sourceSelector.selectRegion") return "Custom region";
 			return key;
 		};
 	},
@@ -75,5 +76,33 @@ describe("SourceSelector", () => {
 			expect(screen.getByText("Display 1")).toBeInTheDocument();
 		});
 		expect(getSources).toHaveBeenCalledTimes(2);
+	});
+
+	it("opens the region overlay from the custom region button", async () => {
+		const openRegionSelector = vi.fn().mockResolvedValue({ opened: true });
+		window.electronAPI = {
+			...window.electronAPI,
+			getSources: vi.fn().mockResolvedValue([
+				{
+					id: "screen:1:0",
+					name: "Display 1",
+					thumbnail: "data:image/png;base64,abc",
+					display_id: "1",
+					appIcon: null,
+				},
+			]),
+			selectSource: vi.fn(),
+			getPlatform: () => "win32",
+			openRegionSelector,
+		} as typeof window.electronAPI;
+
+		render(<SourceSelector />);
+
+		await screen.findByText("Display 1");
+		fireEvent.click(screen.getByTestId("source-selector-region-button"));
+
+		await waitFor(() => {
+			expect(openRegionSelector).toHaveBeenCalledTimes(1);
+		});
 	});
 });

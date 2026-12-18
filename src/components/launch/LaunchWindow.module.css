@@ -50,6 +50,62 @@
 	background: #14171c;
 	box-shadow: 0 2px 6px -2px rgba(0, 0, 0, 0.35);
 	backdrop-filter: blur(24px) saturate(140%);
+	transition: opacity 150ms ease, visibility 0s linear 0s;
+}
+
+/*
+ * Stage: holds the full bar in layout at all times and overlays the compact pill when the
+ * HUD is folded. The bar is hidden with `visibility` (not `display`), so its measured size
+ * — and therefore the overlay window's size — stays identical in both states: unfolding
+ * never resizes the native window. No transform here either: a transform on the measured
+ * bar would change its bounding rect and feed a bogus size into hudGeometry.
+ */
+.hudStage {
+	position: relative;
+	display: flex;
+	align-items: flex-end;
+	justify-content: center;
+	pointer-events: none;
+}
+
+.hudBarCollapsed {
+	visibility: hidden;
+	opacity: 0;
+	pointer-events: none;
+	/* Delay the visibility flip until the fade has finished; showing is immediate. */
+	transition: opacity 120ms ease, visibility 0s linear 120ms;
+}
+
+/* The resting state: a small floating capsule (drag grip + record/stop + expand). */
+.hudPill {
+	position: absolute;
+	bottom: 1px;
+	left: 50%;
+	transform: translateX(-50%);
+	pointer-events: auto;
+	display: flex;
+	align-items: center;
+	gap: 3px;
+	box-sizing: border-box;
+	height: 48px;
+	padding: 0 7px 0 4px;
+	border-radius: 999px;
+	border: 1px solid #242932;
+	background: #14171c;
+	box-shadow: 0 2px 6px -2px rgba(0, 0, 0, 0.35), 0 10px 28px -10px rgba(0, 0, 0, 0.55);
+	backdrop-filter: blur(24px) saturate(140%);
+	animation: hudPillIn 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes hudPillIn {
+	from {
+		opacity: 0;
+		transform: translateX(-50%) scale(0.9);
+	}
+	to {
+		opacity: 1;
+		transform: translateX(-50%) scale(1);
+	}
 }
 
 .hudBarHorizontal {

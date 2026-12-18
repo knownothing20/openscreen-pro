@@ -88,5 +88,18 @@
 		"audioFiles": "Audio files",
 		"openscreenProject": "OpenScreen project",
 		"allFiles": "All files"
+	},
+	"windowRegionName": "Window crop {{width}}×{{height}}",
+	"windowChanged": "Restore the window and select again.",
+	"windowStopped": "Window minimized, closed or resized. Saving.",
+	"regionName": "Region {{width}}×{{height}}",
+	"regionInvalid": "Select the area again within a single display.",
+	"regionUnavailable": "Region recording unavailable. Full screen capture was blocked. Check the Windows capture helper.",
+	"postRecording": {
+		"title": "Recording complete",
+		"message": "Your recording has been saved.",
+		"detail": "File: {{fileName}}\nSave: show the file in its folder and stay ready for another take\nEdit: open the editor to keep working on it",
+		"save": "Save",
+		"edit": "Edit"
 	}
 }

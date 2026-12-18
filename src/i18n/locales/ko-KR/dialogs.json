@@ -88,5 +88,18 @@
 		"audioFiles": "오디오 파일",
 		"openscreenProject": "OpenScreen 프로젝트",
 		"allFiles": "모든 파일"
+	},
+	"windowRegionName": "창 영역 {{width}}×{{height}}",
+	"windowChanged": "창을 복원하고 다시 선택하세요.",
+	"windowStopped": "창이 최소화되거나 닫히거나 크기가 바뀌어 저장 중입니다.",
+	"regionName": "영역 {{width}}×{{height}}",
+	"regionInvalid": "한 화면 안에서 녹화 영역을 다시 선택하세요.",
+	"regionUnavailable": "영역 녹화를 사용할 수 없어 전체 화면 녹화를 차단했습니다. Windows 녹화 도우미를 확인하세요.",
+	"postRecording": {
+		"title": "녹화 완료",
+		"message": "녹화가 저장되었습니다.",
+		"detail": "파일: {{fileName}}\n저장: 폴더에서 파일을 표시하고 다음 녹화를 위해 대기\n편집: 편집기를 열어 계속 편집",
+		"save": "저장",
+		"edit": "편집"
 	}
 }

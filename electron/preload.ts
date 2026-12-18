@@ -153,6 +153,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	switchToEditor: () => {
 		return ipcRenderer.invoke("switch-to-editor");
 	},
+	resolveInstantRecordingSource: () => {
+		return ipcRenderer.invoke("resolve-instant-recording-source");
+	},
+	showPostRecordingChoice: (filePath?: string) => {
+		return ipcRenderer.invoke("show-post-recording-choice", filePath);
+	},
 	switchToHud: () => {
 		return ipcRenderer.invoke("switch-to-hud");
 	},
@@ -161,6 +167,19 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	},
 	openSourceSelector: () => {
 		return ipcRenderer.invoke("open-source-selector");
+	},
+	previewWindowRegion: (id: string) => ipcRenderer.invoke("preview-window-region", id),
+	selectWindowRegion: (id: string) => ipcRenderer.invoke("select-window-region", id),
+	onWindowRegionInvalid: (callback: (id: number) => void) => {
+		const listener = (_: Electron.IpcRendererEvent, id: number) => callback(id);
+		ipcRenderer.on("window-region-invalid", listener);
+		return () => ipcRenderer.removeListener("window-region-invalid", listener);
+	},
+	openRegionSelector: () => {
+		return ipcRenderer.invoke("open-region-selector");
+	},
+	confirmRegionSelection: (rect: { x: number; y: number; width: number; height: number }) => {
+		return ipcRenderer.invoke("confirm-region-selection", rect);
 	},
 	usesSystemSourcePicker: (): Promise<boolean> => {
 		return ipcRenderer.invoke("uses-system-source-picker");
@@ -235,6 +254,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	getRecordedVideoPath: () => {
 		return ipcRenderer.invoke("get-recorded-video-path");
 	},
+	setRecordingSaving: (busy: boolean) => ipcRenderer.send("recording-saving", busy),
 	setRecordingState: (
 		recording: boolean,
 		recordingId?: number,

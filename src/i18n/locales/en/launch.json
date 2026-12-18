@@ -2,7 +2,9 @@
 	"tooltips": {
 		"hideHUD": "Hide recording bar",
 		"hideHUDTip": "Hide the recording bar. Show it again from the tray icon.",
-		"closeApp": "Quit OpenScreen",
+		"closeApp": "Minimize to tray",
+		"expandHUD": "Expand controls",
+		"collapseHUD": "Collapse to floating button",
 		"restartRecording": "Delete this recording and start a new one",
 		"cancelRecording": "Stop and delete this recording",
 		"pauseRecording": "Pause recording",
@@ -65,7 +67,11 @@
 		"emptyTitle": "No screens or windows found",
 		"emptyDescription": "If you just granted screen recording permission, reload this picker. On macOS you may need to reopen OpenScreen.",
 		"loadFailedDescription": "OpenScreen couldn't load your screens and windows. Reload this picker and try again.",
-		"defaultSourceName": "Screen"
+		"defaultSourceName": "Screen",
+		"windowCrop": "Crop window",
+		"windowHint": "Drag in the preview. Moving or covering is fine. Minimizing, closing or resizing stops and saves.",
+		"windowAudio": "When system audio is on, capture only this app and its child processes",
+		"selectRegion": "Custom region"
 	},
 	"recording": {
 		"selectSource": "Choose a screen or window to record",
@@ -102,7 +108,16 @@
 		"previewUnavailable": "Preview unavailable",
 		"about": "About",
 		"version": "Version {{version}}",
-		"checkingForUpdates": "Checking…"
+		"checkingForUpdates": "Checking…",
+		"afterRecording": "After recording",
+		"afterRecordingEdit": "Open the editor",
+		"afterRecordingAsk": "Minimal mode: ask to save or edit",
+		"minimalModeHint": "Minimal mode skips the editor. Choosing Save shows the file in its folder and keeps the floating HUD ready for another take; close it yourself when you are done.",
+		"stopAfter": "Auto-save this take · HH / MM / SS (zero disables)",
+		"recordStart": "Start recording",
+		"recordStartStandard": "Pick a source, then 3-2-1 countdown",
+		"recordStartInstant": "Instant: one click starts right away",
+		"instantRecordHint": "Instant recording skips the source picker and the countdown: it records the current selection (or the primary display when nothing is selected) and starts immediately."
 	},
 	"permissions": {
 		"title": "OpenScreen needs a few permissions",
@@ -158,5 +173,10 @@
 			"screenRequired": "Screen recording is needed to record.",
 			"ready": "You're all set."
 		}
+	},
+	"regionSelector": {
+		"hint": "Drag to select the area to record. Release, then confirm. Esc cancels.",
+		"confirm": "Record this area",
+		"cancel": "Cancel"
 	}
 }

@@ -88,5 +88,18 @@
 		"audioFiles": "Tệp âm thanh",
 		"openscreenProject": "Dự án OpenScreen",
 		"allFiles": "Tất cả các tệp"
+	},
+	"windowRegionName": "Vùng cửa sổ {{width}}×{{height}}",
+	"windowChanged": "Khôi phục cửa sổ và chọn lại.",
+	"windowStopped": "Cửa sổ bị thu nhỏ, đóng hoặc đổi kích thước. Đang lưu.",
+	"regionName": "Vùng {{width}}×{{height}}",
+	"regionInvalid": "Chọn lại vùng trong phạm vi một màn hình.",
+	"regionUnavailable": "Không thể ghi vùng. Đã chặn ghi toàn màn hình. Hãy kiểm tra trình hỗ trợ ghi hình Windows.",
+	"postRecording": {
+		"title": "Đã ghi xong",
+		"message": "Bản ghi đã được lưu.",
+		"detail": "Tệp: {{fileName}}\nLưu: hiển thị tệp trong thư mục và sẵn sàng cho lần quay tiếp theo\nChỉnh sửa: mở trình chỉnh sửa để tiếp tục",
+		"save": "Lưu",
+		"edit": "Chỉnh sửa"
 	}
 }

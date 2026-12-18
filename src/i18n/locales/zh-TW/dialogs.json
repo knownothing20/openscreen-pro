@@ -88,5 +88,18 @@
 		"audioFiles": "音訊檔案",
 		"openscreenProject": "OpenScreen 專案",
 		"allFiles": "所有檔案"
+	},
+	"windowRegionName": "視窗區域 {{width}}×{{height}}",
+	"windowChanged": "請還原視窗並重新框選。",
+	"windowStopped": "視窗已最小化、關閉或大小改變，正在儲存。",
+	"regionName": "區域 {{width}}×{{height}}",
+	"regionInvalid": "請在同一台顯示器內重新框選錄製區域。",
+	"regionUnavailable": "區域錄製無法使用，已阻止全螢幕錄製。請檢查 Windows 錄製元件。",
+	"postRecording": {
+		"title": "錄製完成",
+		"message": "錄製已完成並儲存。",
+		"detail": "檔案：{{fileName}}\n儲存：在資料夾中顯示，懸浮列保留可繼續錄製\n進入編輯：開啟編輯器繼續剪輯",
+		"save": "儲存",
+		"edit": "進入編輯"
 	}
 }

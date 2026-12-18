@@ -14,6 +14,14 @@ vi.mock("../../hooks/useCameraPreviewStream", () => ({
 
 const labels: HudDeviceSettingsLabels = {
 	title: "Device settings",
+	afterRecording: "After recording",
+	afterRecordingEdit: "Open editor",
+	afterRecordingAsk: "Ask",
+	minimalModeHint: "Ask after recording",
+	recordStart: "Start recording",
+	recordStartStandard: "Standard",
+	recordStartInstant: "Instant",
+	instantRecordHint: "Skip countdown",
 	close: "Close",
 	microphone: "Microphone",
 	camera: "Camera",
@@ -44,6 +52,10 @@ function renderPanel(overrides: Partial<Parameters<typeof HudDeviceSettings>[0]>
 		// The close button's tooltip needs the provider the app mounts around every window.
 		<TooltipProvider>
 			<HudDeviceSettings
+				minimalMode
+				instantRecord
+				onSelectMinimalMode={vi.fn()}
+				onSelectInstantRecord={vi.fn()}
 				showMicrophone
 				micDevices={[]}
 				cameraDevices={[{ deviceId: "cam-1", label: "Logitech BRIO", groupId: "group-1" }]}

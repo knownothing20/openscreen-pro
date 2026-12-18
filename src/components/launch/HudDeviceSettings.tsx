@@ -35,6 +35,16 @@ export interface HudDeviceSettingsLabels {
 	 *  `MARKER_TOAST_OPACITY_LEVELS`, most opaque first. */
 	noticeOpacity: string;
 	noticeOpacityOptions: string[];
+	/** Post-recording behaviour: minimal mode asks save-or-edit instead of opening the editor. */
+	afterRecording: string;
+	afterRecordingEdit: string;
+	afterRecordingAsk: string;
+	minimalModeHint: string;
+	/** Recording start behaviour: instant mode skips the picker and the 3-2-1 countdown. */
+	recordStart: string;
+	recordStartStandard: string;
+	recordStartInstant: string;
+	instantRecordHint: string;
 }
 
 /** Segmented input-level bar, driven by the live analyser. */
@@ -110,6 +120,14 @@ export const HudDeviceSettings = memo(function HudDeviceSettings({
 	onSelectCameraQuality,
 	noticeOpacity,
 	onSelectNoticeOpacity,
+	minimalMode,
+	onSelectMinimalMode,
+	instantRecord,
+	onSelectInstantRecord,
+	stopAfter = 0,
+	onSetStopAfter,
+	timerLabel,
+	timerDisabled,
 	onSelectMic,
 	onSelectCamera,
 	onCheckForUpdates,
@@ -135,6 +153,16 @@ export const HudDeviceSettings = memo(function HudDeviceSettings({
 	/** Current notice opacity (0.2–1), one of `MARKER_TOAST_OPACITY_LEVELS`. */
 	noticeOpacity: number;
 	onSelectNoticeOpacity: (value: number) => void;
+	/** When true, a finished recording asks save-or-edit instead of opening the editor. */
+	minimalMode: boolean;
+	onSelectMinimalMode: (minimalMode: boolean) => void;
+	/** When true, pressing Record starts right away without the picker or countdown. */
+	instantRecord: boolean;
+	onSelectInstantRecord: (instantRecord: boolean) => void;
+	stopAfter?: number;
+	onSetStopAfter?: (seconds: number) => void;
+	timerLabel?: string;
+	timerDisabled?: boolean;
 	onSelectMic: (device: MicrophoneDevice) => void;
 	onSelectCamera: (device: CameraDevice) => void;
 	onCheckForUpdates: () => void;
@@ -177,6 +205,74 @@ export const HudDeviceSettings = memo(function HudDeviceSettings({
 					</button>
 				</Tooltip>
 			</div>
+
+			{onSetStopAfter && (
+				<fieldset className="flex flex-col gap-1 px-1 pb-2" disabled={timerDisabled}>
+					<legend className={styles.hudMenuSectionLabel}>{timerLabel}</legend>
+					<div className="flex items-center gap-1.5 text-sm tabular-nums">
+						{[3600, 60, 1].map((unit, i) => {
+							const value = Math.floor(stopAfter / unit) % (i === 0 ? 24 : 60);
+							const max = i === 0 ? 23 : 59;
+							return (
+								<label className="flex items-center gap-1" key={unit}>
+									<input
+										aria-label={timerLabel + " " + ["HH", "MM", "SS"][i]}
+										type="number"
+										min={0}
+										max={max}
+										value={value || ""}
+										placeholder="00"
+										className="w-14 rounded-md border border-white/15 bg-black/25 p-1.5 text-center text-white"
+										onChange={(e) =>
+											onSetStopAfter(
+												stopAfter +
+													(Math.min(max, Math.max(0, Math.floor(Number(e.target.value) || 0))) -
+														value) *
+														unit,
+											)
+										}
+									/>
+									{i < 2 ? ":" : ""}
+								</label>
+							);
+						})}
+						<button
+							type="button"
+							className="ml-auto rounded-md px-2 py-1 text-[#34d399] hover:bg-white/10"
+							onClick={() => onSetStopAfter(0)}
+						>
+							↺
+						</button>
+					</div>
+				</fieldset>
+			)}
+			{/* Recording start behaviour, first because it is the setting a new user
+			    is most likely to look for: instant mode is "start recording what I
+			    am looking at right now" — no source picker, no 3-2-1. */}
+			<div className={styles.hudMenuSectionLabel}>{labels.recordStart}</div>
+			<button
+				type="button"
+				role="menuitemradio"
+				aria-checked={!instantRecord}
+				data-testid="record-start-standard"
+				onClick={() => onSelectInstantRecord(false)}
+				className={`${styles.languageMenuItem} ${!instantRecord ? styles.languageMenuItemActive : ""}`}
+			>
+				<span className="truncate">{labels.recordStartStandard}</span>
+				{!instantRecord ? <Check size={11} className="text-white/85" /> : null}
+			</button>
+			<button
+				type="button"
+				role="menuitemradio"
+				aria-checked={instantRecord}
+				data-testid="record-start-instant"
+				onClick={() => onSelectInstantRecord(true)}
+				className={`${styles.languageMenuItem} ${instantRecord ? styles.languageMenuItemActive : ""}`}
+			>
+				<span className="truncate">{labels.recordStartInstant}</span>
+				{instantRecord ? <Check size={11} className="text-white/85" /> : null}
+			</button>
+			<div className={styles.hudModalHint}>{labels.instantRecordHint}</div>
 
 			{showMicrophone ? (
 				<>
@@ -269,6 +365,34 @@ export const HudDeviceSettings = memo(function HudDeviceSettings({
 					/>
 				</>
 			) : null}
+
+			{/* Post-recording behaviour. The editor is the heaviest renderer the app has, so
+			    minimal mode keeps a quick take from ever starting it: the finished recording
+			    opens a native save-or-edit dialog instead, and "save" returns to the tray. */}
+			<div className={styles.hudMenuSectionLabel}>{labels.afterRecording}</div>
+			<button
+				type="button"
+				role="menuitemradio"
+				aria-checked={!minimalMode}
+				data-testid="after-recording-editor"
+				onClick={() => onSelectMinimalMode(false)}
+				className={`${styles.languageMenuItem} ${!minimalMode ? styles.languageMenuItemActive : ""}`}
+			>
+				<span className="truncate">{labels.afterRecordingEdit}</span>
+				{!minimalMode ? <Check size={11} className="text-white/85" /> : null}
+			</button>
+			<button
+				type="button"
+				role="menuitemradio"
+				aria-checked={minimalMode}
+				data-testid="after-recording-minimal"
+				onClick={() => onSelectMinimalMode(true)}
+				className={`${styles.languageMenuItem} ${minimalMode ? styles.languageMenuItemActive : ""}`}
+			>
+				<span className="truncate">{labels.afterRecordingAsk}</span>
+				{minimalMode ? <Check size={11} className="text-white/85" /> : null}
+			</button>
+			<div className={styles.hudModalHint}>{labels.minimalModeHint}</div>
 
 			{/* The HUD has no other settings surface, and an app the user cannot ask "which
 			    version am I running?" is an app whose bug reports arrive without one. The

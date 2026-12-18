@@ -53,7 +53,8 @@
 		"permissionDenied": "Aufnahmeberechtigung verweigert. Bitte erlaube die Bildschirmaufnahme.",
 		"accessibilityAllowAndRetry": "Erlaube OpenScreen den Zugriff auf die Bedienungshilfen und drücke dann erneut auf Aufnehmen, um den Countdown zu starten.",
 		"cursorAccessibilityUnavailable": "Der Bedienungshilfen-Zugriff ist deaktiviert. Die Aufnahme wird fortgesetzt, aber Cursoreffekte können eingeschränkt sein. Aktiviere ihn in den Systemeinstellungen für alle Cursoreffekte.",
-		"selectSource": "Bitte wähle eine Quelle für die Aufnahme"
+		"selectSource": "Bitte wähle eine Quelle für die Aufnahme",
+		"microphoneCaptureUnavailable": "Das Mikrofon konnte nicht geöffnet werden. Aufnahme ohne Mikrofon."
 	},
 	"emptyState": {
 		"title": "Kein Projekt geöffnet",
