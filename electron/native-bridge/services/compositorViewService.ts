@@ -2,7 +2,8 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, sharedTexture, type WebFrameMain } from "electron";
+import * as electronRuntime from "electron";
+import { app, type WebFrameMain } from "electron";
 import {
 	type CursorKind,
 	readCursorAsArrow,
@@ -644,8 +645,15 @@ export class CompositorViewService {
 	}
 
 	private sharedTextureApi(): SharedTextureApi | null {
+		// Read the API off the runtime module object instead of a static named import: the main
+		// process is ESM, and `import { sharedTexture } from "electron"` fails the whole app at
+		// load time with "does not provide an export named 'sharedTexture'" on runtimes (Windows
+		// Electron 41.2.1) where that export is absent.
+		const runtime = electronRuntime as unknown as {
+			sharedTexture?: SharedTextureApi | null;
+		};
 		const api =
-			this.options.sharedTexture === undefined ? sharedTexture : this.options.sharedTexture;
+			this.options.sharedTexture === undefined ? runtime.sharedTexture : this.options.sharedTexture;
 		return typeof api?.importSharedTexture === "function" ? api : null;
 	}
 

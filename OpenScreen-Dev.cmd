@@ -1,11 +1,12 @@
 @echo off
-REM OpenScreen - launch the dev build, rebuilding first when the source has moved.
+REM OpenScreen - launch the dev build from the files already in dist\ + dist-electron\.
 REM
 REM Wraps OpenScreen-Dev.ps1 so it can be double-clicked or used as a shortcut target.
-REM The desktop shortcut currently points straight at electron.exe, which runs whatever
-REM dist\ + dist-electron\ hold from the last build - silently stale after any code change.
+REM Launching does NOT compile. Pass an argument to rebuild first:
 REM
-REM Point the shortcut here instead, or copy this file to the desktop.
+REM   OpenScreen-Dev.cmd -BuildOnly    rebuild if the source moved, do not launch
+REM   OpenScreen-Dev.cmd -Force        always rebuild, then launch
+REM   OpenScreen-Dev.cmd -Check        report staleness only
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0OpenScreen-Dev.ps1" %*
 
