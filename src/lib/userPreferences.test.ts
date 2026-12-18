@@ -3,6 +3,7 @@ import {
 	DEFAULT_PREFS,
 	getProjectFolder,
 	loadUserPreferences,
+	migrateRecordingPreferences,
 	parentDirectoryOf,
 	saveUserPreferences,
 } from "./userPreferences";
@@ -55,6 +56,24 @@ describe("projectFolder preference", () => {
 			value: stub,
 			configurable: true,
 		});
+	});
+
+	it("persists legacy recording defaults once and honors later opt-outs", () => {
+		const key = "openscreen_user_preferences";
+		localStorage.setItem(
+			key,
+			JSON.stringify({ minimalMode: false, instantRecord: false, padding: 4 }),
+		);
+		migrateRecordingPreferences();
+		expect(JSON.parse(localStorage.getItem(key) ?? "{}")).toMatchObject({
+			minimalMode: true,
+			instantRecord: true,
+			prefsVersion: 2,
+			padding: 4,
+		});
+		saveUserPreferences({ minimalMode: false, instantRecord: false });
+		migrateRecordingPreferences();
+		expect(loadUserPreferences()).toMatchObject({ minimalMode: false, instantRecord: false });
 	});
 
 	it("defaults to null when nothing is persisted", () => {
@@ -132,5 +151,24 @@ describe("user preferences", () => {
 		);
 
 		expect(loadUserPreferences().hideSoftwareEncoderFallbackNotice).toBe(false);
+	});
+
+	it("upgrades legacy minimal-mode and instant-record defaults once", () => {
+		localStorage.setItem(
+			"openscreen_user_preferences",
+			JSON.stringify({ minimalMode: false, instantRecord: false, padding: 40 }),
+		);
+
+		const prefs = loadUserPreferences();
+		expect(prefs.minimalMode).toBe(true);
+		expect(prefs.instantRecord).toBe(true);
+		expect(prefs.padding).toBe(40);
+		expect(prefs.prefsVersion).toBe(DEFAULT_PREFS.prefsVersion);
+	});
+
+	it("respects a deliberate instant-record opt-out saved after migration", () => {
+		saveUserPreferences({ instantRecord: false });
+
+		expect(loadUserPreferences().instantRecord).toBe(false);
 	});
 });

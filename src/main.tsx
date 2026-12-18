@@ -3,10 +3,13 @@ import ReactDOM from "react-dom/client";
 import App from "./App.tsx";
 import { I18nProvider } from "./contexts/I18nContext";
 import { clearStaleSourceCache } from "./lib/exporter/localSourceFile";
+import { migrateRecordingPreferences } from "./lib/userPreferences";
 import "./hooks/rendererConsoleForwarder";
 import "./index.css";
 
 const windowType = new URLSearchParams(window.location.search).get("windowType") || "";
+
+if (windowType === "hud-overlay") migrateRecordingPreferences();
 
 // Reclaim multi-GB OPFS source copies left behind by a previous session (they
 // are only pruned opportunistically during the next large-file load otherwise).

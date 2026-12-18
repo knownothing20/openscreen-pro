@@ -7,6 +7,14 @@ import { type AspectRatio, isAspectRatio } from "@/utils/aspectRatioUtils";
 
 const PREFS_KEY = "openscreen_user_preferences";
 
+/**
+ * Stored preferences schema version. Version 1 records were written before
+ * `minimalMode` / `instantRecord` were on by default, so an old saved `false`
+ * there is the old default, not a deliberate choice — the first load upgrades
+ * it to `true`. Later toggles are saved with the current version and win.
+ */
+const PREFS_VERSION = 2;
+
 export interface UserPreferences {
 	/** Default padding % */
 	padding: number;
@@ -26,6 +34,22 @@ export interface UserPreferences {
 	preferSoftwareEncoder: boolean;
 	/** Stop showing the notice that recording fell back to software encoding */
 	hideSoftwareEncoderFallbackNotice: boolean;
+	/**
+	 * Minimal mode: after a recording is saved, ask with a lightweight native dialog
+	 * whether to just keep the file (reveal it and return to the tray) or open the
+	 * editor — instead of always spawning the editor window. On by default; the
+	 * editor-directly flow stays available from the HUD's settings panel.
+	 */
+	minimalMode: boolean;
+	/**
+	 * Instant recording: one click on Record starts right away — no source picker
+	 * (the current source is used, or the primary display when none is selected) and
+	 * no 3-2-1 countdown overlay. On by default; the standard flow stays available
+	 * from the HUD's settings panel.
+	 */
+	instantRecord: boolean;
+	/** Stored schema version, used to migrate old default values once. */
+	prefsVersion: number;
 }
 
 export const DEFAULT_PREFS: UserPreferences = {
@@ -38,6 +62,9 @@ export const DEFAULT_PREFS: UserPreferences = {
 	trayLayout: "horizontal",
 	preferSoftwareEncoder: false,
 	hideSoftwareEncoderFallbackNotice: false,
+	minimalMode: true,
+	instantRecord: true,
+	prefsVersion: PREFS_VERSION,
 };
 
 /** Parses stored preferences without throwing on malformed JSON. */
@@ -50,6 +77,26 @@ function safeJsonParse(text: string | null): Record<string, unknown> | null {
 	}
 }
 
+/** Run once at HUD startup, outside React render. Keep unrelated fields intact. */
+export function migrateRecordingPreferences(): void {
+	try {
+		const raw = safeJsonParse(localStorage.getItem(PREFS_KEY));
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+		if (typeof raw.prefsVersion === "number" && raw.prefsVersion >= PREFS_VERSION) return;
+		localStorage.setItem(
+			PREFS_KEY,
+			JSON.stringify({
+				...raw,
+				minimalMode: true,
+				instantRecord: true,
+				prefsVersion: PREFS_VERSION,
+			}),
+		);
+	} catch {
+		// Read-only storage still uses the migrated values in memory.
+	}
+}
+
 /** Load preferences from localStorage, falling back to defaults for missing or invalid fields. */
 export function loadUserPreferences(): UserPreferences {
 	let raw: Record<string, unknown> | null = null;
@@ -59,6 +106,8 @@ export function loadUserPreferences(): UserPreferences {
 		return { ...DEFAULT_PREFS };
 	}
 	if (!raw || typeof raw !== "object") return { ...DEFAULT_PREFS };
+	const storedVersion = typeof raw.prefsVersion === "number" ? raw.prefsVersion : 1;
+	const legacy = storedVersion < PREFS_VERSION;
 
 	return {
 		padding:
@@ -99,6 +148,17 @@ export function loadUserPreferences(): UserPreferences {
 			typeof raw.hideSoftwareEncoderFallbackNotice === "boolean"
 				? raw.hideSoftwareEncoderFallbackNotice
 				: DEFAULT_PREFS.hideSoftwareEncoderFallbackNotice,
+		minimalMode: legacy
+			? true
+			: typeof raw.minimalMode === "boolean"
+				? raw.minimalMode
+				: DEFAULT_PREFS.minimalMode,
+		instantRecord: legacy
+			? true
+			: typeof raw.instantRecord === "boolean"
+				? raw.instantRecord
+				: DEFAULT_PREFS.instantRecord,
+		prefsVersion: PREFS_VERSION,
 	};
 }
 
