@@ -1,6 +1,7 @@
 #include "audio_sample_utils.h"
 #include "desktop_icon_cover.h"
 #include "dpi_awareness.h"
+#include "frame_slot_clock.h"
 #include "realtime_scheduling.h"
 #include "mf_encoder.h"
 #include "monitor_utils.h"
@@ -13,6 +14,8 @@
 
 #include <winrt/Windows.Foundation.h>
 
+#include <fcntl.h>
+#include <io.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -43,6 +46,19 @@ struct CaptureConfig {
     int height = 0;
     MonitorBounds bounds{};
     bool hasDisplayBounds = false;
+    // Optional region capture: a rectangle in physical pixels relative to the
+    // captured display's top-left. WGC still captures the whole monitor and the
+    // encoder crops to this rectangle, so region recording needs no extra
+    // capture session.
+    int cropX = 0;
+    int cropY = 0;
+    int cropWidth = 0;
+    int cropHeight = 0;
+    bool hasCrop = false;
+    int windowWidth = 0;
+    int windowHeight = 0;
+    int64_t windowPid = 0;
+    bool windowAudio = false;
     bool captureSystemAudio = false;
     bool captureMic = false;
     bool captureCursor = false;
@@ -573,6 +589,15 @@ bool parseConfig(const std::string& json, CaptureConfig& config) {
     config.bounds.width = findInt(json, "displayW", 0);
     config.bounds.height = findInt(json, "displayH", 0);
     config.hasDisplayBounds = findBool(json, "hasDisplayBounds", false);
+    config.windowWidth = findInt(json, "windowWidth", 0);
+    config.windowHeight = findInt(json, "windowHeight", 0);
+    config.windowPid = findInt64(json, "windowPid", 0);
+    config.windowAudio = findBool(json, "windowAudio", false);
+    config.cropX = findInt(json, "cropX", 0);
+    config.cropY = findInt(json, "cropY", 0);
+    config.cropWidth = findInt(json, "cropWidth", 0);
+    config.cropHeight = findInt(json, "cropHeight", 0);
+    config.hasCrop = config.cropWidth > 0 && config.cropHeight > 0;
     config.captureSystemAudio = findBool(json, "captureSystemAudio", false);
     config.captureMic = findBool(json, "captureMic", false);
     config.captureCursor = findBool(json, "captureCursor", false);
@@ -631,6 +656,56 @@ void readCaptureCommands(CaptureControl& control, const std::function<void(bool)
     control.requestStop();
 }
 
+bool validWindow(HWND window, int64_t pid, RECT* bounds) {
+    DWORD current = 0;
+    return window && GetWindowThreadProcessId(window, &current) && current == pid &&
+           !IsIconic(window) && IsWindowVisible(window) && GetWindowRect(window, bounds);
+}
+
+// Same capture item and pixels as recording. No desktop fallback, no thumbnail
+// aspect-ratio assumptions and no screenshots left on disk by the GUI.
+int previewWindow(HWND window, bool pixels) {
+    DWORD pid = 0;
+    RECT bounds{};
+    if (!window || !GetWindowThreadProcessId(window, &pid) || !validWindow(window, pid, &bounds)) return 1;
+    std::cout.setstate(std::ios::failbit);
+    WgcSession preview;
+    if (!preview.initialize(window, 30, false, false)) return 1;
+    const int w = preview.contentWidth(), h = preview.contentHeight();
+    if (w < 2 || h < 2 || int64_t(w) * h > 32'000'000) return 1;
+    _setmode(_fileno(stdout), _O_BINARY);
+    const auto header = std::to_string(pid) + " " + std::to_string(w) + " " + std::to_string(h) + "\n";
+    if (!pixels) return fwrite(header.data(), 1, header.size(), stdout) == header.size() ? 0 : 1;
+    if (!preview.start()) return 1;
+    ID3D11Texture2D* frame = nullptr;
+    int64_t stamp = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (!preview.tryGetNextFrame(&frame, &stamp)) {
+        if (std::chrono::steady_clock::now() > deadline) return 1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+    }
+    if (preview.contentWidth() != w || preview.contentHeight() != h || !validWindow(window, pid, &bounds)) return 1;
+    D3D11_TEXTURE2D_DESC desc{};
+    frame->GetDesc(&desc);
+    if (int(desc.Width) < w || int(desc.Height) < h || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) return 1;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = desc.MiscFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(preview.device()->CreateTexture2D(&desc, nullptr, &staging))) return 1;
+    preview.context()->CopyResource(staging.Get(), frame);
+    preview.releaseFrame();
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(preview.context()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 1;
+    bool ok = fwrite(header.data(), 1, header.size(), stdout) == header.size();
+    for (int row = 0; row < h && ok; ++row) {
+        const auto* bytes = static_cast<const BYTE*>(mapped.pData) + size_t(row) * mapped.RowPitch;
+        ok = fwrite(bytes, 4, w, stdout) == size_t(w);
+    }
+    preview.context()->Unmap(staging.Get(), 0);
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 // `wmain`, not `main`: the config JSON arrives on the command line, and a narrow
@@ -640,6 +715,12 @@ void readCaptureCommands(CaptureControl& control, const std::function<void(bool)
 // handed a directory that does not exist and failed with ERROR_PATH_NOT_FOUND
 // (0x80070003) before any encoder was involved (getopenscreen/openscreen#483).
 int wmain(int argc, wchar_t* argv[]) {
+    // This probe must never create a session or a file. Older helpers reject
+    // the argument because it contains no output path.
+    if (argc == 2 && std::wstring(argv[1]) == L"--region-capabilities") {
+        std::cout << "region-physical-v1" << std::endl;
+        return 0;
+    }
     // Before anything reads a coordinate. `findMonitorForCapture` matches the
     // config's display bounds against the rects `EnumDisplayMonitors` reports,
     // and the caller sends those bounds in physical pixels; a DPI-unaware
@@ -660,6 +741,10 @@ int wmain(int argc, wchar_t* argv[]) {
 
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
 
+    if (argc == 3 && (std::wstring(argv[1]) == L"--window-preview" ||
+                      std::wstring(argv[1]) == L"--window-info")) {
+        return previewWindow(parseWindowHandle(wideToUtf8(argv[2])), std::wstring(argv[1]) == L"--window-preview");
+    }
     CaptureConfig config;
     if (!parseConfig(wideToUtf8(argv[1]), config)) {
         std::cerr << "ERROR: Failed to parse config JSON" << std::endl;
@@ -700,6 +785,24 @@ int wmain(int argc, wchar_t* argv[]) {
 
     std::cout << "{\"event\":\"ready\",\"schemaVersion\":2}" << std::endl;
 
+    const bool regionRequested = config.sourceId.rfind("region:", 0) == 0 || config.hasCrop;
+    const bool windowCrop = config.sourceType == "window" && config.hasCrop;
+    HWND cropTarget = windowCrop ? parseWindowHandle(config.windowHandle) : nullptr;
+    RECT initialWindow{};
+    if (windowCrop && (!validWindow(cropTarget, config.windowPid, &initialWindow) ||
+        config.windowWidth < 2 || config.windowHeight < 2)) {
+        std::cerr << "ERROR: Window no longer available" << std::endl;
+        return 1;
+    }
+    if ((config.sourceId.rfind("window-region:", 0) == 0 && !windowCrop) ||
+        (config.windowAudio && !windowCrop)) return 1;
+    if (regionRequested && ((!windowCrop && (config.sourceType != "display" || !config.hasDisplayBounds)) ||
+        !config.hasCrop || config.cropX < 0 || config.cropY < 0 ||
+        config.cropWidth < 2 || config.cropHeight < 2)) {
+        std::cerr << "ERROR: Missing or invalid region bounds" << std::endl;
+        return 1;
+    }
+
     // Declared before the session so it outlives it: the icons come back only
     // once nothing is recording any more.
     DesktopIconCover desktopIconCover;
@@ -738,7 +841,7 @@ int wmain(int argc, wchar_t* argv[]) {
         // WINDOWS=1 restores the window-only capture. Never for a monitor source,
         // which already contains everything on that screen.
         const bool includeSecondaryWindows =
-            readEnvInt("OPENSCREEN_WGC_DISABLE_SECONDARY_WINDOWS", 0) != 1;
+            !windowCrop && readEnvInt("OPENSCREEN_WGC_DISABLE_SECONDARY_WINDOWS", 0) != 1;
         if (!session.initialize(window, config.fps, config.captureCursor, includeSecondaryWindows)) {
             std::cerr << "ERROR: Failed to initialize WGC window session" << std::endl;
             return 1;
@@ -753,13 +856,59 @@ int wmain(int argc, wchar_t* argv[]) {
     // WGC owns the captured texture size. Encoding must use that exact size
     // until a dedicated GPU scaling pass is introduced; CopyResource requires
     // matching resource dimensions.
-    int width = session.captureWidth();
-    int height = session.captureHeight();
-    width = (std::max(2, width) / 2) * 2;
-    height = (std::max(2, height) / 2) * 2;
+    const int frameWidth = session.captureWidth();
+    const int frameHeight = session.captureHeight();
+    int width = (std::max(2, frameWidth) / 2) * 2;
+    int height = (std::max(2, frameHeight) / 2) * 2;
 
+    // The IPC coordinates are already physical pixels. DIP conversion can
+    // round the display's far edge outwards and WGC pads odd sizes up to even.
+    // Neither changes the scale of the pixels. Never stretch or shift a crop.
+    int cropX = 0;
+    int cropY = 0;
+    const bool cropApplied = regionRequested;
+    if (cropApplied) {
+        cropX = config.cropX;
+        cropY = config.cropY;
+        width = config.cropWidth & ~1;
+        height = config.cropHeight & ~1;
+        int contentWidth = session.contentWidth();
+        int contentHeight = session.contentHeight();
+        if (windowCrop) {
+            if (config.windowWidth != contentWidth || config.windowHeight != contentHeight) {
+                std::cerr << "ERROR: Window size changed since selection" << std::endl;
+                return 1;
+            }
+        } else {
+            MONITORINFO info{};
+            info.cbSize = sizeof(info);
+            if (!GetMonitorInfoW(capturedMonitor, &info)) return 1;
+            const RECT& rect = info.rcMonitor;
+            contentWidth = rect.right - rect.left;
+            contentHeight = rect.bottom - rect.top;
+            if (rect.left != config.bounds.x || rect.top != config.bounds.y) return 1;
+        }
+        if (frameWidth != contentWidth + (contentWidth & 1) ||
+            frameHeight != contentHeight + (contentHeight & 1) ||
+            cropX > contentWidth - width || cropY > contentHeight - height) {
+            std::cerr << "ERROR: Region is outside the current capture frame" << std::endl;
+            return 1;
+        }
+        std::cout << "{\"event\":\"capture-crop\",\"schemaVersion\":2,\"frameWidth\":" << frameWidth
+                  << ",\"frameHeight\":" << frameHeight << ",\"x\":" << cropX << ",\"y\":" << cropY
+                  << ",\"width\":" << width << ",\"height\":" << height << "}" << std::endl;
+    }
+
+    // Screen-content bitrates at 30 fps. The old 18–45 Mbit/s ceiling produced
+    // ~600 MB for a two-minute 4K take; these tiers keep text and video clean
+    // while shrinking the file several times over. A small captured window falls
+    // into the lowest tier, so recording just one app costs almost nothing.
     const int pixels = width * height;
-    const int bitrate = pixels >= 3840 * 2160 ? 45'000'000 : pixels >= 2560 * 1440 ? 28'000'000 : 18'000'000;
+    const int bitrate = pixels >= 3840 * 2160   ? 12'000'000
+                        : pixels >= 2560 * 1440 ? 7'000'000
+                        : pixels >= 1920 * 1080 ? 4'500'000
+                        : pixels >= 1280 * 720  ? 2'500'000
+                                                : 1'500'000;
 
     WebcamCapture webcamCapture;
     bool webcamActive = false;
@@ -798,6 +947,11 @@ int wmain(int argc, wchar_t* argv[]) {
         }
     }
 
+    // Start each endpoint before committing the encoder's track layout. Drop
+    // pre-roll until the recording timeline starts. Both captures join their
+    // threads before the mixer and the pointer below go out of scope.
+    std::unique_ptr<AudioMixer> audioMixer;
+    std::atomic<AudioMixer*> activeMixer{nullptr};
     WasapiLoopbackCapture loopbackCapture;
     WasapiLoopbackCapture microphoneCapture;
     // getopenscreen/openscreen#724, diagnostic only: logs render/capture endpoint
@@ -822,8 +976,6 @@ int wmain(int argc, wchar_t* argv[]) {
     // into the recording's system-audio track, which mic-only never touches.
     // Non-fatal: a recording with no output device to keep alive, or one where
     // another app holds it exclusively, is unaffected either way.
-    const bool renderKeepAliveEnabled =
-        !config.captureSystemAudio && readEnvInt("OPENSCREEN_WGC_DISABLE_AUDIO_KEEPALIVE", 0) != 1;
     WasapiRenderKeepAlive renderKeepAlive;
     bool renderKeepAliveActive = false;
     const auto stopRenderKeepAliveIfActive = [&]() {
@@ -837,23 +989,54 @@ int wmain(int argc, wchar_t* argv[]) {
     AudioInputFormat systemAudioFormat{};
     AudioInputFormat microphoneAudioFormat{};
     if (config.captureSystemAudio) {
-        if (!loopbackCapture.initializeSystemLoopback()) {
-            std::cerr << "ERROR: Failed to initialize WASAPI loopback capture" << std::endl;
-            return 1;
+        const bool opened = config.windowAudio
+            ? loopbackCapture.initializeProcessLoopback(static_cast<DWORD>(config.windowPid))
+            : loopbackCapture.initializeSystemLoopback();
+        if (!opened ||
+            !loopbackCapture.start([&activeMixer](const BYTE* data, DWORD bytes, int64_t, int64_t) {
+                if (auto* mixer = activeMixer.load()) {
+                    mixer->pushSystem(data, bytes);
+                }
+            })) {
+            // Non-fatal: a screen recording the user can still use is far better
+            // than losing the whole take because Windows has no default output
+            // endpoint (a remote session, or a machine with no speakers). Report
+            // it so the renderer can tell the user, and continue without audio.
+            std::cerr << "WARNING: Failed to open WASAPI loopback capture; continuing without system audio"
+                      << std::endl;
+            std::cout << "{\"event\":\"warning\",\"code\":\"system-audio-unavailable\","
+                         "\"message\":\"Failed to open WASAPI loopback capture\"}"
+                      << std::endl;
+            // Never broaden an app-only request to the whole desktop mix.
+            if (config.windowAudio) return 1;
+            config.captureSystemAudio = false;
+        } else {
+            systemAudioFormat = loopbackCapture.inputFormat();
+            audioFormat = &loopbackCapture.inputFormat();
         }
-        systemAudioFormat = loopbackCapture.inputFormat();
-        audioFormat = &loopbackCapture.inputFormat();
     }
     if (config.captureMic) {
         if (!microphoneCapture.initializeMicrophone(
                 utf8ToWide(config.microphoneDeviceId),
-                utf8ToWide(config.microphoneDeviceName))) {
-            std::cerr << "ERROR: Failed to initialize WASAPI microphone capture" << std::endl;
-            return 1;
-        }
-        microphoneAudioFormat = microphoneCapture.inputFormat();
-        if (!audioFormat) {
-            audioFormat = &microphoneCapture.inputFormat();
+                utf8ToWide(config.microphoneDeviceName)) ||
+            !microphoneCapture.start([&activeMixer](const BYTE* data, DWORD bytes, int64_t, int64_t) {
+                if (auto* mixer = activeMixer.load()) {
+                    mixer->pushMicrophone(data, bytes);
+                }
+            })) {
+            // Same reasoning as system audio above: a microphone that cannot be
+            // opened must not fail the take. Continue without it and say so.
+            std::cerr << "WARNING: Failed to open WASAPI microphone capture; continuing without microphone"
+                      << std::endl;
+            std::cout << "{\"event\":\"warning\",\"code\":\"microphone-unavailable\","
+                         "\"message\":\"Failed to open WASAPI microphone capture\"}"
+                      << std::endl;
+            config.captureMic = false;
+        } else {
+            microphoneAudioFormat = microphoneCapture.inputFormat();
+            if (!audioFormat) {
+                audioFormat = &microphoneCapture.inputFormat();
+            }
         }
     }
     if (audioFormat) {
@@ -927,9 +1110,13 @@ int wmain(int argc, wchar_t* argv[]) {
     encoderOptions.useDxgiInput =
         readEnvInt("OPENSCREEN_WGC_ENABLE_DXGI_INPUT", 0) == 1 &&
         !config.preferSoftwareEncoder &&
+        !cropApplied &&
         (!config.webcamEnabled || writeSeparateWebcam);
 
     MFEncoder encoder;
+    if (cropApplied) {
+        encoder.setSourceCrop(cropX, cropY, frameWidth, frameHeight);
+    }
     if (!encoder.initialize(
             utf8ToWide(config.outputPath),
             width,
@@ -1010,7 +1197,7 @@ int wmain(int argc, wchar_t* argv[]) {
     // OPENSCREEN_WGC_LEGACY_FRAME_CALLBACK=1 reverts to the previously
     // shipped push-based design (frameMutex/frameCv guard the handoff from
     // WGC's own callback thread) as a rollback lever -- see wgc_session.h.
-    const bool legacyFrameCallback = useLegacyFrameCallback();
+    const bool legacyFrameCallback = !windowCrop && useLegacyFrameCallback();
     CaptureControl control;
     std::atomic<bool> firstFrameWritten = false;
     std::atomic<bool> encodeFailed = false;
@@ -1025,16 +1212,14 @@ int wmain(int argc, wchar_t* argv[]) {
     uint64_t latestWebcamSequence = 0;
     bool hasVisibleWebcamFrame = false;
 
-    // Legacy-path-only state. frameMutex guards latestFrameTexture/
-    // legacyLatestFrameTimestampHns between WGC's callback thread (writer)
-    // and writeVideoFrames (reader); frameCv wakes the reader. Both are
-    // unused on the default pull-based path.
+    // Legacy-path-only state. frameMutex guards latestFrameTexture between
+    // WGC's callback thread (writer) and writeVideoFrames (reader); frameCv
+    // wakes the reader. Both are unused on the default pull-based path.
     std::timed_mutex frameMutex;
     std::condition_variable_any frameCv;
-    int64_t legacyLatestFrameTimestampHns = 0;
 
     if (legacyFrameCallback) {
-        session.setFrameCallback([&](ID3D11Texture2D* texture, int64_t timestampHns) {
+        session.setFrameCallback([&](ID3D11Texture2D* texture, int64_t /*timestampHns*/) {
             if (control.stopRequested || control.paused) {
                 return;
             }
@@ -1065,7 +1250,6 @@ int wmain(int argc, wchar_t* argv[]) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(testStallFrameCallbackMs));
             }
             session.context()->CopyResource(latestFrameTexture.Get(), texture);
-            legacyLatestFrameTimestampHns = timestampHns;
             if (!firstFrameWritten.exchange(true)) {
                 frameCv.notify_all();
             }
@@ -1077,26 +1261,55 @@ int wmain(int argc, wchar_t* argv[]) {
         const auto frameDuration = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(1.0 / config.fps));
         uint64_t frameIndex = 0;
+        // Ticks that pulled a new screen frame. frameIndex counts every tick,
+        // repeats included, so it cannot show a capture that only delivers
+        // every other frame (#510).
+        uint64_t uniqueFrames = 0;
         int64_t lastEncodedVideoTimestampHns = -1;
         int64_t lastWebcamTimestampHns = -1;
-        // Media Foundation's H.264 encoder MFT does not honor irregular input
-        // sample times for a VFR source: it numbers output samples
-        // sequentially at its configured nominal frame rate regardless of the
-        // SampleTime we attach (confirmed empirically -- varying, correctly
-        // increasing input timestamps still produced perfectly even output
-        // spacing). Since we cannot make the encoder respect real capture
-        // time, we instead make the encoder's assumption true: feed the
-        // webcam encoder on a real-time-paced cadence (duplicating the
-        // latest available camera frame when the camera hasn't produced a
-        // newer one yet), so "sample N is at N/fps" is actually correct.
-        int64_t nextWebcamWriteDueHns = 0;
-        const int64_t nominalWebcamIntervalHns =
-            static_cast<int64_t>(10'000'000ULL / std::max(1, webcamCapture.fps()));
-        auto nextFrameDue = std::chrono::steady_clock::now();
-        int64_t firstFrameTimestampHns = -1;
-        int64_t latestFrameTimestampHns = 0;
-
+        // Both streams are written on a real-time cadence, one FrameSlotClock
+        // each, repeating the latest picture when the source has nothing newer
+        // (a static screen, a camera slower than its nominal rate). Every
+        // sample carries the recording-clock time of the tick that wrote it
+        // (sampleTimeForTick): the sink writer keeps those times, so the video
+        // stays on the clock the audio follows however late a tick runs.
+        FrameSlotClock videoClock(config.fps);
+        FrameSlotClock webcamClock(webcamCapture.fps());
+        // Real elapsed host-clock time since the shared recording start,
+        // pauses excluded: not a synthetic frame-index clock, so a long
+        // recording can't accumulate clock-origin drift.
+        using Hns = std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>;
+        auto recordingElapsedHns = [&]() {
+            const auto elapsed = std::chrono::steady_clock::now() - control.recordingStartedAt;
+            return std::max<int64_t>(
+                0,
+                std::chrono::duration_cast<Hns>(elapsed).count() - control.pausedDurationHns());
+        };
+        const auto endInvalidWindow = [&]() {
+            if (!firstFrameWritten.load()) {
+                control.requestStop();
+                return;
+            }
+            control.setPaused(true);
+            if (auto* mixer = activeMixer.load()) mixer->setPaused(true);
+            // Let the same stop path as the tray finalize the take and sidecars.
+            std::cout << "{\"event\":\"window-invalid\"}" << std::endl;
+            for (int i = 0; i < 200 && !control.stopRequested; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            control.requestStop();
+        };
         while (!control.stopRequested && !encodeFailed) {
+            RECT live{};
+            if (windowCrop && (!validWindow(cropTarget, config.windowPid, &live) ||
+                live.right - live.left != initialWindow.right - initialWindow.left ||
+                live.bottom - live.top != initialWindow.bottom - initialWindow.top)) {
+                endInvalidWindow();
+                break;
+            }
+            // One instant per tick for both clocks: read after the screen readback, the
+            // screen's would trail the webcam's by any stall in it, and the first tick
+            // would give the two streams different origins.
+            int64_t tickStartHns = recordingElapsedHns();
             Microsoft::WRL::ComPtr<IMFSample> videoSample;
             Microsoft::WRL::ComPtr<IMFSample> webcamSample;
             bool hasVideoSample = false;
@@ -1130,10 +1343,12 @@ int wmain(int argc, wchar_t* argv[]) {
                     if (control.stopRequested || encodeFailed) {
                         break;
                     }
-                    if (!latestFrameTexture) {
+                    if (control.paused || !latestFrameTexture) {
                         continue;
                     }
-                    latestFrameTimestampHns = legacyLatestFrameTimestampHns;
+                    // The wait can outlast a pause and resume: stamp this tick
+                    // with the time it actually runs at.
+                    tickStartHns = recordingElapsedHns();
                 } else {
                     if (control.paused) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1143,6 +1358,12 @@ int wmain(int argc, wchar_t* argv[]) {
                     ID3D11Texture2D* wgcTexture = nullptr;
                     int64_t wgcTimestampHns = 0;
                     const bool gotFrame = session.tryGetNextFrame(&wgcTexture, &wgcTimestampHns);
+                    if (windowCrop && gotFrame && (session.contentWidth() != config.windowWidth ||
+                        session.contentHeight() != config.windowHeight)) {
+                        session.releaseFrame();
+                        endInvalidWindow();
+                        break;
+                    }
                     pictureChanged = gotFrame;
                     if (gotFrame) {
                         if (!latestFrameTexture) {
@@ -1165,7 +1386,8 @@ int wmain(int argc, wchar_t* argv[]) {
                         // separate WGC callback thread left for it to take a
                         // lock down with it.
                         session.context()->CopyResource(latestFrameTexture.Get(), wgcTexture);
-                        latestFrameTimestampHns = wgcTimestampHns;
+                        session.releaseFrame();
+                        uniqueFrames += 1;
                         firstFrameWritten = true;
                     } else if (!latestFrameTexture) {
                         // No frame captured yet at all: nothing to encode
@@ -1194,45 +1416,16 @@ int wmain(int argc, wchar_t* argv[]) {
                     latestWebcamWidth,
                     latestWebcamHeight,
                 };
-                const int64_t syntheticTimestampHns =
-                    static_cast<int64_t>((frameIndex * 10'000'000ULL) / config.fps);
-                const int64_t sourceTimestampHns =
-                    latestFrameTimestampHns > 0 ? latestFrameTimestampHns : syntheticTimestampHns;
-                if (firstFrameTimestampHns < 0) {
-                    firstFrameTimestampHns = sourceTimestampHns;
-                }
-                int64_t frameTimestampHns =
-                    std::max<int64_t>(
-                        0,
-                        sourceTimestampHns - firstFrameTimestampHns - control.pausedDurationHns());
-                if (lastEncodedVideoTimestampHns >= 0 &&
-                    frameTimestampHns <= lastEncodedVideoTimestampHns) {
-                    frameTimestampHns =
-                        lastEncodedVideoTimestampHns + static_cast<int64_t>(10'000'000ULL / config.fps);
-                }
+                // The tick's own time, not the WGC frame's: see sampleTimeForTick.
+                const int64_t frameTimestampHns =
+                    sampleTimeForTick(tickStartHns, lastEncodedVideoTimestampHns);
                 if (writeSeparateWebcam && webcamFrame.data) {
-                    // Anchor to the same recording-start origin as screen video/audio,
-                    // using real elapsed host-clock time (not a synthetic frame-index
-                    // clock) so a long recording can't accumulate clock-origin drift.
-                    const auto elapsedSinceStart = std::chrono::steady_clock::now() - control.recordingStartedAt;
-                    const int64_t elapsedHns = std::chrono::duration_cast<
-                        std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>>(elapsedSinceStart)
-                                                    .count();
-                    const int64_t targetElapsedHns =
-                        std::max<int64_t>(0, elapsedHns - control.pausedDurationHns());
-                    // The H.264 encoder MFT does not honor irregular per-sample
-                    // timestamps for a VFR source -- it numbers output samples
-                    // sequentially at its configured nominal rate regardless of the
-                    // SampleTime attached to each input sample. So the only way to
-                    // keep the encoded webcam file in sync with real elapsed time is
-                    // to feed the encoder *at* that nominal cadence, duplicating
-                    // the latest available camera frame when the camera hasn't
-                    // produced a newer one yet (VFR capture -> CFR encode resampling).
-                    if (targetElapsedHns >= nextWebcamWriteDueHns) {
-                        int64_t webcamTimestampHns = targetElapsedHns;
-                        if (lastWebcamTimestampHns >= 0 && webcamTimestampHns <= lastWebcamTimestampHns) {
-                            webcamTimestampHns = lastWebcamTimestampHns + nominalWebcamIntervalHns;
-                        }
+                    // On the same clock and tick instant as the screen, so the two
+                    // streams share an origin. One frame per due slot, repeating the
+                    // latest camera frame when the camera has nothing newer.
+                    if (tickStartHns >= webcamClock.nextDueHns()) {
+                        const int64_t webcamTimestampHns =
+                            sampleTimeForTick(tickStartHns, lastWebcamTimestampHns);
                         // Capture the sample here, but submit it to the sink
                         // writer OUTSIDE this block below (issue #115) so a
                         // slow WriteSample can't hold up the next frame pull.
@@ -1251,12 +1444,7 @@ int wmain(int argc, wchar_t* argv[]) {
                             break;
                         }
                         lastWebcamTimestampHns = webcamTimestampHns;
-                        nextWebcamWriteDueHns += nominalWebcamIntervalHns;
-                        if (nextWebcamWriteDueHns <= targetElapsedHns) {
-                            // Fell behind (e.g. coming out of a pause, or a stall) --
-                            // resync to now instead of trying to catch up frame-by-frame.
-                            nextWebcamWriteDueHns = targetElapsedHns + nominalWebcamIntervalHns;
-                        }
+                        webcamClock.advance(tickStartHns);
                     }
                 }
                 if (testStallReadbackMs > 0) {
@@ -1350,20 +1538,25 @@ int wmain(int argc, wchar_t* argv[]) {
             // capturing, converting and encoding a 1080p frame costs ~11 ms, so
             // sleeping a whole period on top of it made the real period
             // `work + 1/fps` -- 30 fps requested delivered 22.5 measured.
-            nextFrameDue += frameDuration;
-            const auto now = std::chrono::steady_clock::now();
-            if (nextFrameDue < now) {
-                // Fell behind (slow frame, or waiting on the first one). Resync
-                // to now rather than firing a burst of catch-up frames, same as
-                // the webcam cadence above.
-                nextFrameDue = now;
-            }
-            std::this_thread::sleep_until(nextFrameDue);
+            //
+            // A late tick skips the slots it missed rather than repaying them:
+            // its frame carries its own time, so the gap is already correctly
+            // timed (see FrameSlotClock). Capped at one period so a stop is
+            // never waited on longer than that.
+            const int64_t nowHns = recordingElapsedHns();
+            videoClock.advance(tickStartHns);
+            std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    Hns(videoClock.nextDueHns() - nowHns)),
+                frameDuration));
         }
-        std::cerr << "[pacing] frames=" << frameIndex << " elapsed_ms="
-                  << std::chrono::duration_cast<std::chrono::milliseconds>(
-                         std::chrono::steady_clock::now() - control.recordingStartedAt)
-                         .count()
+        const auto pacingElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - control.recordingStartedAt)
+                                         .count();
+        std::cerr << "[pacing] frames=" << frameIndex << " elapsed_ms=" << pacingElapsedMs
+                  << " last_sample_ms=" << lastEncodedVideoTimestampHns / 10'000
+                  << " unique_frames=" << uniqueFrames << " unique_fps="
+                  << (pacingElapsedMs > 0 ? uniqueFrames * 1000.0 / pacingElapsedMs : 0.0)
                   << std::endl;
     };
 
@@ -1379,8 +1572,7 @@ int wmain(int argc, wchar_t* argv[]) {
         videoWriterThread = std::thread(writeVideoFrames);
     };
 
-    std::unique_ptr<AudioMixer> audioMixer;
-    auto startAudioCaptures = [&]() -> bool {
+    auto startAudioMixer = [&]() -> bool {
         if (!audioFormat) {
             return true;
         }
@@ -1406,39 +1598,6 @@ int wmain(int argc, wchar_t* argv[]) {
             return false;
         }
 
-        if (config.captureMic) {
-            if (!microphoneCapture.start([&](const BYTE* data, DWORD byteCount, int64_t timestampHns, int64_t durationHns) {
-                    (void)timestampHns;
-                    (void)durationHns;
-                    if (control.stopRequested || !audioMixer) {
-                        return;
-                    }
-
-                    audioMixer->pushMicrophone(data, byteCount);
-                })) {
-                std::cerr << "ERROR: Failed to start WASAPI microphone capture" << std::endl;
-                audioMixer->stop();
-                return false;
-            }
-        }
-
-        if (config.captureSystemAudio) {
-            if (!loopbackCapture.start([&](const BYTE* data, DWORD byteCount, int64_t timestampHns, int64_t durationHns) {
-                    (void)timestampHns;
-                    (void)durationHns;
-                    if (control.stopRequested || !audioMixer) {
-                        return;
-                    }
-
-                    audioMixer->pushSystem(data, byteCount);
-                })) {
-                std::cerr << "ERROR: Failed to start WASAPI loopback capture" << std::endl;
-                microphoneCapture.stop();
-                audioMixer->stop();
-                return false;
-            }
-        }
-
         return true;
     };
 
@@ -1450,7 +1609,7 @@ int wmain(int argc, wchar_t* argv[]) {
         }
     }
 
-    if (renderKeepAliveEnabled) {
+    if (!config.captureSystemAudio && readEnvInt("OPENSCREEN_WGC_DISABLE_AUDIO_KEEPALIVE", 0) != 1) {
         renderKeepAliveActive = renderKeepAlive.start();
         if (!renderKeepAliveActive) {
             std::cerr << "WARNING: Failed to start render keep-alive stream; continuing without it"
@@ -1458,7 +1617,7 @@ int wmain(int argc, wchar_t* argv[]) {
         }
     }
 
-    if (!startAudioCaptures()) {
+    if (!startAudioMixer()) {
         stopDeviceWatchIfActive();
         stopRenderKeepAliveIfActive();
         return 1;
@@ -1521,6 +1680,7 @@ int wmain(int argc, wchar_t* argv[]) {
     // left to deliver one on its own.
     if (audioMixer) {
         audioMixer->beginTimeline();
+        activeMixer.store(audioMixer.get());
     }
     control.recordingStartedAt = std::chrono::steady_clock::now();
     startVideoWriter();
@@ -1569,6 +1729,7 @@ int wmain(int argc, wchar_t* argv[]) {
     // what the cushion holds up to this instant and then nothing; one already
     // in place is left where it is.
     if (audioMixer) {
+        activeMixer.store(nullptr);
         audioMixer->setPaused(true);
     }
 

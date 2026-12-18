@@ -1,4 +1,6 @@
 #include "wasapi_loopback_capture.h"
+#include <audioclientactivationparams.h>
+#include <wrl/implements.h>
 #include "realtime_scheduling.h"
 
 #include <Functiondiscoverykeys_devpkey.h>
@@ -164,6 +166,52 @@ WasapiLoopbackCapture::~WasapiLoopbackCapture() {
 
 bool WasapiLoopbackCapture::initializeSystemLoopback() {
     return initialize(WasapiCaptureEndpoint::SystemLoopback, {}, {});
+}
+
+namespace {
+class ProcessAudioActivation final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+    IActivateAudioInterfaceCompletionHandler, Microsoft::WRL::FtmBase> {
+public:
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    Microsoft::WRL::ComPtr<IAudioClient> client;
+    AUDIOCLIENT_ACTIVATION_PARAMS params{};
+    ~ProcessAudioActivation() { if (ready) CloseHandle(ready); }
+
+    STDMETHODIMP ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) override {
+        HRESULT status = E_FAIL;
+        Microsoft::WRL::ComPtr<IUnknown> result;
+        if (SUCCEEDED(op->GetActivateResult(&status, &result)) && SUCCEEDED(status) && result)
+            result.As(&client);
+        SetEvent(ready);
+        return S_OK;
+    }
+};
+} // namespace
+
+bool WasapiLoopbackCapture::initializeProcessLoopback(DWORD pid) {
+    auto activation = Microsoft::WRL::Make<ProcessAudioActivation>();
+    if (!pid || !activation || !activation->ready) return false;
+    auto& params = activation->params;
+    params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    params.ProcessLoopbackParams.TargetProcessId = pid;
+    params.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+    PROPVARIANT options{};
+    options.vt = VT_BLOB;
+    options.blob.cbSize = sizeof(params);
+    options.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
+    Microsoft::WRL::ComPtr<IActivateAudioInterfaceAsyncOperation> op;
+    if (FAILED(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            __uuidof(IAudioClient), &options, activation.Get(), &op)) ||
+        WaitForSingleObject(activation->ready, 3000) != WAIT_OBJECT_0 || !activation->client) return false;
+    audioClient_ = activation->client;
+    // The virtual process endpoint has no device mix format. Request PCM explicitly.
+    WAVEFORMATEX pcm{WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
+    return resolveInputFormat(&pcm) &&
+        SUCCEEDED(audioClient_->Initialize(AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            0, 0, &pcm, nullptr)) &&
+        SUCCEEDED(audioClient_->GetService(IID_PPV_ARGS(&captureClient_)));
 }
 
 bool WasapiLoopbackCapture::initializeMicrophone(const std::wstring& deviceId, const std::wstring& deviceName) {

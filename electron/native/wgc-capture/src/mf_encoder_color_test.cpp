@@ -267,6 +267,68 @@ void timeFullHd(ID3D11Device* device, ID3D11DeviceContext* context) {
               << captureMs / frames << " ms, submit " << submitMs / frames << " ms per frame" << std::endl;
 }
 
+// Surround four different quadrants with black. An odd origin and a source
+// row wider than the output exercise the byte offset, pitch and SIMD tail.
+// Decode the real file so a correct stream size with the wrong pixels fails.
+void checkRegion(ID3D11Device* device, ID3D11DeviceContext* context) {
+    constexpr int x0 = 53, y0 = 37, w = 718, h = 938, sourceW = 834, sourceH = 1010;
+    std::vector<BYTE> frame(sourceW * sourceH * 4, 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            auto* pixel = frame.data() + ((y + y0) * sourceW + x + x0) * 4;
+            const int quadrant = (x >= w / 2) + 2 * (y >= h / 2);
+            for (int channel = 0; channel < 3; ++channel) {
+                pixel[channel] = quadrant == 3 || channel == 2 - quadrant ? 255 : 0;
+            }
+            pixel[3] = 255;
+        }
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = sourceW;
+    desc.Height = sourceH;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA initial{frame.data(), sourceW * 4, 0};
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    char tempDir[MAX_PATH]{};
+    GetTempPathA(MAX_PATH, tempDir);
+    const std::string path = std::string(tempDir) + "openscreen-mf-region-" +
+        std::to_string(GetCurrentProcessId()) + ".mp4";
+    MFEncoder encoder;
+    encoder.setSourceCrop(x0, y0, sourceW, sourceH);
+    MFEncoderOptions options{};
+    options.useDxgiInput = true;
+    if (FAILED(device->CreateTexture2D(&desc, &initial, &texture)) ||
+        !encoder.initialize(widen(path), w, h, 30, 1'500'000, device, context, nullptr, options)) {
+        expect("region-setup", false, "texture or encoder");
+        return;
+    }
+    expect("region-disables-dxgi-input", !encoder.usesDxgiInput(), "wrong texture path");
+    bool ok = true;
+    for (int i = 0; i < 12 && ok; ++i) {
+        Microsoft::WRL::ComPtr<IMFSample> sample;
+        ok = encoder.captureVideoSample(texture.Get(), i * 333'333LL, nullptr, sample) &&
+             encoder.submitVideoSample(sample.Get());
+    }
+    expect("region-writes", ok && encoder.finalize(), "write or finalize failed");
+    const auto probe = run("ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 \"" + path + "\"");
+    expect("region-size", probe.find("718,938") == 0, probe);
+    const auto raw = run("ffmpeg -v error -i \"" + path + "\" -frames:v 1 -f rawvideo -pix_fmt yuv420p -");
+    bool colors = raw.size() == w * h * 3 / 2;
+    const int expected[] = {63, 173, 32, 235};
+    for (int i = 0; i < 4 && colors; ++i) {
+        const int x = (i & 1) ? w - 1 : 0;
+        const int y = (i & 2) ? h - 1 : 0;
+        const int value = static_cast<unsigned char>(raw[y * w + x]);
+        std::cout << "REGION corner=" << i << " luma=" << value << std::endl;
+        colors = std::abs(value - expected[i]) <= 6;
+    }
+    expect("region-four-corners", colors, "unexpected quadrant or outer border");
+    DeleteFileA(path.c_str());
+}
+
 // A tick with no new WGC frame repeats the last buffer instead of reading the
 // texture back again (getopenscreen/openscreen#925). The file must still hold
 // one frame per tick, each the captured picture; and the repeat must cost next
@@ -358,7 +420,120 @@ void checkRepeatedFrames(ID3D11Device* device, ID3D11DeviceContext* context) {
     }
 }
 
+// Every frame must play at the time it was stamped with, across fragment
+// boundaries too. The fragmented sink closes each fragment on its last sample's
+// SampleDuration and starts the next one right after it, so a nominal 1/fps
+// there dropped whatever the real gap held beyond it: a writer running late at
+// 40 fps, or a stall, lost time at every fragment and the video fell behind the
+// audio (217 ms over a ten-minute take, #1164).
+void checkSampleTimesKept(ID3D11Device* device, ID3D11DeviceContext* context, bool software) {
+    const std::string label = software ? "software" : "default";
+    char tempDir[MAX_PATH]{};
+    GetTempPathA(MAX_PATH, tempDir);
+    const std::string path = std::string(tempDir) + "openscreen-mf-encoder-times-" + label + ".mp4";
+    DeleteFileA(path.c_str());
+
+    // 60 fps nominal, written every 25 ms for 4 s, with a 300 ms stall at 2 s.
+    std::vector<int64_t> stamps;
+    for (int64_t t = 0; t < 40'000'000; t += 250'000) {
+        stamps.push_back(t < 20'000'000 ? t : t + 3'000'000);
+    }
+    {
+        std::vector<BYTE> bgra(static_cast<size_t>(kWidth) * kHeight * 4, 128);
+        const BgraFrameView frame{bgra.data(), kWidth, kHeight};
+        MFEncoder encoder;
+        MFEncoderOptions options;
+        options.preferSoftwareEncoder = software;
+        if (!encoder.initialize(widen(path), kWidth, kHeight, 60, 2'000'000, device, context, nullptr, options)) {
+            expect("sample-times-initialize-" + label, false, "initialize failed");
+            return;
+        }
+        bool wrote = true;
+        for (size_t i = 0; i < stamps.size() && wrote; i += 1) {
+            Microsoft::WRL::ComPtr<IMFSample> sample;
+            wrote = encoder.captureBgraSample(frame, stamps[i], sample) && encoder.submitVideoSample(sample.Get());
+        }
+        expect("sample-times-writes-" + label, wrote && encoder.finalize(), "write or finalize failed");
+    }
+
+    const std::string probe =
+        run("ffprobe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 \"" + path + "\"");
+    std::vector<double> pts;
+    for (size_t at = 0; at < probe.size();) {
+        const size_t end = probe.find_first_of("\r\n", at);
+        const std::string line = probe.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        if (!line.empty()) {
+            pts.push_back(std::atof(line.c_str()));
+        }
+        at = end == std::string::npos ? probe.size() : end + 1;
+    }
+    std::sort(pts.begin(), pts.end());
+    double worstMs = pts.size() == stamps.size() ? 0.0 : 1e9;
+    for (size_t i = 0; i < pts.size() && i < stamps.size(); i += 1) {
+        worstMs = std::max(worstMs, std::abs(pts[i] * 1000.0 - stamps[i] / 10'000.0));
+    }
+    std::cout << "TIMES_RAW " << label << " frames=" << pts.size() << "/" << stamps.size()
+              << " worst pts error " << worstMs << " ms\n";
+    expect("sample-times-kept-" + label, worstMs < 0.5, std::to_string(worstMs) + " ms");
+    DeleteFileA(path.c_str());
+}
+
 } // namespace
+
+// A key frame at least every second, whatever the encoder's own default GOP:
+// the editor seeks to the key frame before its target and decodes forward, so
+// a take with a single key frame made every seek decode from its start (#1475).
+void checkKeyFrameInterval(ID3D11Device* device, ID3D11DeviceContext* context, bool software) {
+    const std::string label = software ? "software" : "default";
+    char tempDir[MAX_PATH]{};
+    GetTempPathA(MAX_PATH, tempDir);
+    const std::string path = std::string(tempDir) + "openscreen-mf-encoder-gop-" + label + ".mp4";
+    DeleteFileA(path.c_str());
+
+    constexpr int kFps = 30;
+    constexpr int kGopFrames = kFps * 4;
+    {
+        std::vector<BYTE> bgra(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+        const BgraFrameView frame{bgra.data(), kWidth, kHeight};
+        MFEncoder encoder;
+        MFEncoderOptions options;
+        options.preferSoftwareEncoder = software;
+        if (!encoder.initialize(widen(path), kWidth, kHeight, kFps, 2'000'000, device, context, nullptr, options)) {
+            expect("key-frame-interval-initialize-" + label, false, "initialize failed");
+            return;
+        }
+        bool wrote = true;
+        for (int i = 0; i < kGopFrames && wrote; i += 1) {
+            // A moving picture, so no encoder can treat the take as one still.
+            std::fill(bgra.begin(), bgra.end(), static_cast<BYTE>((i * 7) % 256));
+            Microsoft::WRL::ComPtr<IMFSample> sample;
+            wrote = encoder.captureBgraSample(frame, static_cast<int64_t>(i) * 10'000'000 / kFps, sample) &&
+                encoder.submitVideoSample(sample.Get());
+        }
+        expect("key-frame-interval-writes-" + label, wrote && encoder.finalize(), "write or finalize failed");
+    }
+
+    const std::string probe =
+        run("ffprobe -v error -select_streams v:0 -show_entries packet=flags -of csv=p=0 \"" + path + "\"");
+    int frames = 0;
+    int sinceKey = 0;
+    int longestRun = 0;
+    for (size_t at = 0; at < probe.size();) {
+        const size_t end = probe.find_first_of("\r\n", at);
+        const std::string line = probe.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        if (!line.empty()) {
+            frames += 1;
+            sinceKey = line[0] == 'K' ? 1 : sinceKey + 1;
+            longestRun = std::max(longestRun, sinceKey);
+        }
+        at = end == std::string::npos ? probe.size() : end + 1;
+    }
+    std::cout << "GOP " << label << " frames=" << frames << " longest run without a key frame=" << longestRun
+              << "\n";
+    expect("key-frame-interval-" + label, frames == kGopFrames && longestRun <= kFps,
+        std::to_string(longestRun) + " frames between key frames");
+    DeleteFileA(path.c_str());
+}
 
 int main() {
     checkConverterAgainstReference();
@@ -385,7 +560,12 @@ int main() {
     checkEncoder(device.Get(), context.Get(), true);
     checkEncoder(device.Get(), context.Get(), false);
     timeFullHd(device.Get(), context.Get());
+    checkRegion(device.Get(), context.Get());
     checkRepeatedFrames(device.Get(), context.Get());
+    checkSampleTimesKept(device.Get(), context.Get(), true);
+    checkSampleTimesKept(device.Get(), context.Get(), false);
+    checkKeyFrameInterval(device.Get(), context.Get(), true);
+    checkKeyFrameInterval(device.Get(), context.Get(), false);
 
     std::cout << "ran " << g_ran << " tests\n";
     if (g_failed != 0) {

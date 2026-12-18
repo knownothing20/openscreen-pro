@@ -124,6 +124,13 @@ public:
         ID3D11DeviceContext* context,
         const AudioInputFormat* audioFormat = nullptr,
         MFEncoderOptions options = {});
+    // Optional region capture. initialize() still fixes the OUTPUT size (width x
+    // height); this says that the frames handed to captureVideoSample are larger
+    // (sourceWidth x sourceHeight) and that only the (x, y, width, height) window
+    // inside them should be encoded. Must be called before the first capture, and
+    // it forces the CPU readback path because the GPU bridge assumes the output
+    // size equals the input texture size.
+    void setSourceCrop(int x, int y, int sourceWidth, int sourceHeight);
     // Capturing a video/webcam sample (GPU readback + IMFSample creation) is
     // split from submitting it to the sink writer (IMFSinkWriter::WriteSample)
     // so callers that hold an external lock across the GPU-touching capture
@@ -217,6 +224,8 @@ private:
     // a fragmented sink has all its streams before anything can be added to it.
     bool configureAudioStream(const AudioInputFormat& audioFormat, const MFEncoderOptions& options);
     void releaseSinkWriter();
+    // Writes and drops pendingVideoSample_. Under writerMutex_.
+    bool writePendingVideoSample();
 
     Microsoft::WRL::ComPtr<IMFSinkWriter> sinkWriter_;
     // Held only on the fragmented path, and held because a sink writer built on
@@ -263,8 +272,17 @@ private:
     // conversion; reused so a frame does not allocate one.
     std::vector<BYTE> bgraScratch_;
     Microsoft::WRL::ComPtr<IMFMediaBuffer> lastVideoBuffer_;
+    // The video sample submitted last, held back until the next one gives it
+    // its real duration (see submitVideoSample). Under writerMutex_.
+    Microsoft::WRL::ComPtr<IMFSample> pendingVideoSample_;
     int width_ = 0;
     int height_ = 0;
+    // Region capture: the sub-rectangle read out of a larger captured texture.
+    // sourceWidth_/sourceHeight_ are 0 when no crop is active.
+    int cropX_ = 0;
+    int cropY_ = 0;
+    int sourceWidth_ = 0;
+    int sourceHeight_ = 0;
     int fps_ = 60;
     int64_t firstTimestampHns_ = -1;
     int64_t lastTimestampHns_ = -1;
