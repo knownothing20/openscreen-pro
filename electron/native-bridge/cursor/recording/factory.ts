@@ -7,6 +7,7 @@ import { WindowsNativeRecordingSession } from "./windowsNativeRecordingSession";
 
 interface CreateCursorRecordingSessionOptions {
 	getDisplayBounds: () => Rectangle | null;
+	physicalRegion?: Rectangle;
 	maxSamples: number;
 	platform: NodeJS.Platform;
 	sampleIntervalMs: number;
@@ -21,6 +22,7 @@ export function createCursorRecordingSession(
 ): CursorRecordingSession {
 	if (options.platform === "win32") {
 		return new WindowsNativeRecordingSession({
+			physicalRegion: options.physicalRegion,
 			getDisplayBounds: options.getDisplayBounds,
 			maxSamples: options.maxSamples,
 			sampleIntervalMs: options.sampleIntervalMs,

@@ -8,6 +8,8 @@ export type NativeWindowsRecordingRequest = {
 		sourceId: string;
 		displayId?: number;
 		windowHandle?: string;
+		/** Region capture: rectangle in virtual-screen DIPs, cut out of the display. */
+		region?: { x: number; y: number; width: number; height: number };
 	};
 	video: {
 		fps: number;
@@ -66,6 +68,16 @@ export type NativeWindowsRecordingStartResult = {
 	 * probably is not the one the user chose.
 	 */
 	microphoneDefaulted?: boolean;
+	/**
+	 * System audio was asked for but WASAPI loopback could not be opened (no
+	 * default output endpoint). The take is video-only; the user has to be told.
+	 */
+	systemAudioUnavailable?: boolean;
+	/**
+	 * A microphone was asked for but could not be opened (no capture endpoint).
+	 * The take is fine without it; the user has to be told.
+	 */
+	microphoneUnavailable?: boolean;
 };
 
 export function parseWindowHandleFromSourceId(sourceId?: string | null) {

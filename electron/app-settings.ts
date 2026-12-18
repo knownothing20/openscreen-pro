@@ -75,6 +75,8 @@ export interface RecordingSourceDescriptor {
 	id: string;
 	name: string;
 	displayId: string | null;
+	/** Geometry and DPI at the time of a custom region pick. */
+	regionDisplayKey?: string;
 }
 
 /** How far the one-time "star the repo" ask has got on this installation. Local only: nothing

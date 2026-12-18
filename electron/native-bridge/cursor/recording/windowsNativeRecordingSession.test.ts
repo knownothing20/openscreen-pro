@@ -59,11 +59,12 @@ describe("WindowsNativeRecordingSession bounds handling", () => {
 		vi.restoreAllMocks();
 	});
 
-	const run = async (sample: Record<string, unknown>) => {
+	const run = async (sample: Record<string, unknown>, physicalRegion?: typeof PHYSICAL_BOUNDS) => {
 		const { child, stdout } = fakeHelper();
 		spawn.mockReturnValue(child);
 		const session = new WindowsNativeRecordingSession({
 			getDisplayBounds: () => DIP_BOUNDS,
+			physicalRegion,
 			maxSamples: 10,
 			sampleIntervalMs: 33,
 			startTimeMs: 1000,
@@ -75,6 +76,23 @@ describe("WindowsNativeRecordingSession bounds handling", () => {
 		await new Promise((resolve) => setImmediate(resolve));
 		return (await session.stop()).samples;
 	};
+
+	it("uses the final physical region, including its negative origin, without rescaling", async () => {
+		const samples = await run(
+			{
+				type: "sample",
+				timestampMs: 1100,
+				x: -641,
+				y: 519,
+				visible: true,
+				handle: null,
+				asset: null,
+			},
+			{ x: -1000, y: 50, width: 718, height: 938 },
+		);
+		expect(samples[0]).toMatchObject({ cx: 0.5, cy: 0.5, visible: true });
+		expect(dipToScreenRect).not.toHaveBeenCalled();
+	});
 
 	it("normalizes a display capture against the physical rect, not the DIP one", async () => {
 		const samples = await run({

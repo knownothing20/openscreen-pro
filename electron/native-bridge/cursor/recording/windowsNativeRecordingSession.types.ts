@@ -83,6 +83,7 @@ export type WindowsCursorEvent =
 
 export interface WindowsNativeRecordingSessionOptions {
 	getDisplayBounds: () => Rectangle | null;
+	physicalRegion?: Rectangle;
 	maxSamples: number;
 	sampleIntervalMs: number;
 	sourceId?: string | null;

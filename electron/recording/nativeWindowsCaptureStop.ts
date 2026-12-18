@@ -123,6 +123,17 @@ export function readMicrophoneDefaulted(output: string) {
 }
 
 /**
+ * Did the helper fail to open WASAPI loopback and record without system audio?
+ *
+ * It continues rather than failing (see main.cpp), so the take is usable but
+ * silent where the user expected the computer's sound. Same shape as the
+ * camera/microphone notices above.
+ */
+export function readSystemAudioUnavailable(output: string) {
+	return output.includes('"code":"system-audio-unavailable"');
+}
+
+/**
  * Did the helper draw menus and popups into a window recording?
  *
  * `true` on Windows 11 24H2+, `false` where the runtime cannot (the recording is

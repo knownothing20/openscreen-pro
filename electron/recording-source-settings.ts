@@ -1,3 +1,5 @@
+import { isRegionSourceId } from "../src/lib/regionSource";
+import { isWindowRegion } from "../src/lib/windowRegion";
 import type { RecordingSourceDescriptor } from "./app-settings";
 
 export interface LiveRecordingSource {
@@ -100,7 +102,8 @@ export function sameRecordingSourceDescriptor(
 		left.kind === right.kind &&
 		left.id === right.id &&
 		left.name === right.name &&
-		left.displayId === right.displayId
+		left.displayId === right.displayId &&
+		left.regionDisplayKey === right.regionDisplayKey
 	);
 }
 
@@ -166,6 +169,9 @@ export function resolveLiveRecordingSource(
 	selected: LiveRecordingSource,
 	sources: readonly LiveRecordingSource[],
 ): LiveRecordingSource | null {
+	// Region liveness requires the main process's display snapshot. A source
+	// enumeration alone can never authorize a display in its place.
+	if (isWindowRegion(selected.id) || isRegionSourceId(selected.id)) return null;
 	const exact = sources.filter((source) => source.id === selected.id);
 	return exact.length === 1 ? exact[0] : null;
 }
@@ -191,6 +197,7 @@ export function resolveRecordingSource(
 	options: { waylandPortal?: boolean } = {},
 ): LiveRecordingSource | null {
 	if (!descriptor || descriptor.platform !== platform || options.waylandPortal) return null;
+	if (isWindowRegion(descriptor.id) || isRegionSourceId(descriptor.id)) return null;
 	const kindMatches = sources.filter(
 		(source) => (source.id.startsWith("window:") ? "window" : "screen") === descriptor.kind,
 	);

@@ -170,3 +170,21 @@ describe("the display picked in Apple's picker, kept only to be named", () => {
 		expect(rememberedPickerSourceName(null, true)).toBeNull();
 	});
 });
+
+describe("region recording sources", () => {
+	const region = {
+		id: "region:1:100:50:640:360",
+		name: "区域 640×360",
+		display_id: "1",
+	};
+
+	it("describes a region as a screen but never substitutes a desktop source", () => {
+		const descriptor = describeRecordingSource("win32", region);
+		expect(descriptor).toMatchObject({ kind: "screen", id: region.id, displayId: "1" });
+		expect(resolveRecordingSource(descriptor, "win32", [display])).toBeNull();
+	});
+
+	it("requires an explicit display check to keep a region live", () => {
+		expect(resolveCurrentRecordingSource(region, null, "win32", [display])).toBeNull();
+	});
+});

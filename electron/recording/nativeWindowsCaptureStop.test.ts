@@ -9,6 +9,7 @@ import {
 	readMicrophoneUnavailable,
 	readSecondaryWindowsApplied,
 	readStoppedPath,
+	readSystemAudioUnavailable,
 	readWebcamFormat,
 	readWebcamUnavailable,
 	terminateNativeWindowsCapture,
@@ -161,6 +162,19 @@ describe("readMicrophoneUnavailable", () => {
 		const output =
 			'{"event":"warning","code":"microphone-defaulted","message":"The requested microphone could not be resolved; capturing the default input."}\n';
 		expect(readMicrophoneUnavailable(output)).toBe(false);
+	});
+});
+
+describe("readSystemAudioUnavailable", () => {
+	it("sees the Windows helper record without system audio", () => {
+		const output =
+			'{"event":"warning","code":"system-audio-unavailable","message":"Failed to initialize WASAPI loopback capture"}\n' +
+			'{"event":"ready","schemaVersion":1}\n';
+		expect(readSystemAudioUnavailable(output)).toBe(true);
+	});
+
+	it("is false when the helper never reported it", () => {
+		expect(readSystemAudioUnavailable('{"event":"ready","schemaVersion":1}\n')).toBe(false);
 	});
 });
 
