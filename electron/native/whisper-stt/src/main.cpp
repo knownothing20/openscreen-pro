@@ -12,6 +12,8 @@
 //   POST /inference    multipart/form-data, fields:
 //                       - file           (WAV: 16 kHz mono PCM16)
 //                       - language       ("en" | "fr" | ... | "auto")
+//                       - prompt         (optional: names and terms to bias the
+//                                         decode toward, issue #1023)
 //                       - response_format ("verbose_json" — accepted for compat
 //                                          with the previous CT2 client)
 //   GET  /             200 "ok" once the model is loaded — readiness probe.
@@ -20,6 +22,7 @@
 //   {
 //     "language":          "en",
 //     "detected_language": "en",
+//     "language_probability": 0.97,   // only on a "language": "auto" request
 //     "backend":           "whispercpp-vulkan" | "whispercpp-cpu" | ...,
 //     "timing":            { "elapsed_s": <>, "audio_s": <>, "rtf": <> },
 //     "segments": [
@@ -50,6 +53,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -60,11 +64,53 @@
 #include <nlohmann/json.hpp>
 #include <ggml.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 namespace {
 
 void log(const std::string& msg) {
 	std::cerr << "[whisper-stt] " << msg << std::endl;
 	std::cerr.flush();
+}
+
+// whisper.cpp and ggml read every path as UTF-8, but Windows hands a console
+// program its argv and getenv() in the ANSI code page: a model under a
+// non-ASCII profile folder aborted the boot (issue #1405). On Windows the arguments and
+// the environment are read wide and converted, elsewhere they already are UTF-8.
+#ifdef _WIN32
+std::string utf8(const wchar_t* w) {
+	const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+	if (n <= 1) return {};
+	std::string s(static_cast<size_t>(n - 1), '\0');
+	WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+	return s;
+}
+#endif
+
+std::vector<std::string> utf8_args(int argc, char** argv) {
+#ifdef _WIN32
+	int wargc = 0;
+	if (wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+		std::vector<std::string> args;
+		for (int i = 0; i < wargc; ++i) args.push_back(utf8(wargv[i]));
+		LocalFree(wargv);
+		return args;
+	}
+#endif
+	return {argv, argv + argc};
+}
+
+std::optional<std::string> utf8_env(const char* name) {
+#ifdef _WIN32
+	const std::wstring wname(name, name + std::strlen(name));
+	if (const wchar_t* p = _wgetenv(wname.c_str())) return utf8(p);
+#else
+	if (const char* p = std::getenv(name)) return p;
+#endif
+	return std::nullopt;
 }
 
 std::string json_escape(const std::string& s) {
@@ -96,10 +142,10 @@ std::string json_escape(const std::string& s) {
 // miniaudio, but pulling in the full miniaudio.h (4 MB header) just to read
 // a 16 kHz mono PCM16 stream would be silly. The format is dead simple; this
 // parser is the same one the POC harness shipped.
-bool read_wav_pcm16(const std::string& path, std::vector<float>& pcm,
+bool read_wav_pcm16(const std::filesystem::path& path, std::vector<float>& pcm,
                     int& sample_rate_out, int& channels_out) {
 	std::ifstream f(path, std::ios::binary);
-	if (!f) { log("cannot open " + path); return false; }
+	if (!f) { log("cannot open " + path.filename().string()); return false; }
 
 	auto read_u32 = [&]()-> uint32_t {
 		uint32_t v = 0; f.read(reinterpret_cast<char*>(&v), 4); return v;
@@ -173,7 +219,7 @@ bool read_wav_pcm16(const std::string& path, std::vector<float>& pcm,
 			f.seekg(chunk_size + (chunk_size & 1), std::ios::cur);
 		}
 	}
-	log("data chunk not found in " + path);
+	log("data chunk not found in " + path.filename().string());
 	return false;
 }
 
@@ -286,34 +332,36 @@ int main(int argc, char** argv) {
 	int port = 0;
 	int threads = std::max(1u, std::thread::hardware_concurrency());
 
-	for (int i = 1; i < argc; ++i) {
-		const std::string a = argv[i];
-		if (a == "--model"   && i + 1 < argc) model_path = argv[++i];
-		else if (a == "--vad-model" && i + 1 < argc) vad_model_path = argv[++i];
-		else if (a == "--host" && i + 1 < argc) { host = argv[++i]; host_from_flag = true; }
-		else if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
-		else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
+	const std::vector<std::string> args = utf8_args(argc, argv);
+	const size_t n_args = args.size();
+	for (size_t i = 1; i < n_args; ++i) {
+		const std::string& a = args[i];
+		if (a == "--model"   && i + 1 < n_args) model_path = args[++i];
+		else if (a == "--vad-model" && i + 1 < n_args) vad_model_path = args[++i];
+		else if (a == "--host" && i + 1 < n_args) { host = args[++i]; host_from_flag = true; }
+		else if (a == "--port" && i + 1 < n_args) port = std::atoi(args[++i].c_str());
+		else if (a == "--threads" && i + 1 < n_args) threads = std::atoi(args[++i].c_str());
 		else if (a == "--cpu") force_cpu = true;
 	}
 	// ponytail: prefer env var (matches the prior native STT model env var
 	// shape; the Node wrapper passes both ways).
 	if (model_path.empty()) {
-		if (const char* p = std::getenv("OPENSCREEN_WHISPER_MODEL")) model_path = p;
+		if (auto p = utf8_env("OPENSCREEN_WHISPER_MODEL")) model_path = *p;
 	}
 	if (vad_model_path.empty()) {
-		if (const char* p = std::getenv("OPENSCREEN_VAD_MODEL")) vad_model_path = p;
-		else if (const char* p = std::getenv("OPENSCREEN_WHISPER_VAD_MODEL")) vad_model_path = p;
+		if (auto p = utf8_env("OPENSCREEN_VAD_MODEL")) vad_model_path = *p;
+		else if (auto q = utf8_env("OPENSCREEN_WHISPER_VAD_MODEL")) vad_model_path = *q;
 	}
 	if (port == 0) {
-		if (const char* p = std::getenv("OPENSCREEN_WHISPER_PORT")) port = std::atoi(p);
+		if (auto p = utf8_env("OPENSCREEN_WHISPER_PORT")) port = std::atoi(p->c_str());
 	}
-	if (const char* p = std::getenv("OPENSCREEN_WHISPER_THREADS")) threads = std::atoi(p);
+	if (auto p = utf8_env("OPENSCREEN_WHISPER_THREADS")) threads = std::atoi(p->c_str());
 	// Only a fallback, never an override: the app always passes --host 127.0.0.1,
 	// and an env var that can widen a shipped binary's bind address behind an
 	// explicit flag is a hole, not a knob. Anything but loopback is refused
 	// outright — this server has no authentication of any kind.
 	if (!host_from_flag) {
-		if (const char* p = std::getenv("OPENSCREEN_WHISPER_HOST")) host = p;
+		if (auto p = utf8_env("OPENSCREEN_WHISPER_HOST")) host = *p;
 	}
 	if (host != "127.0.0.1" && host != "::1" && host != "localhost") {
 		std::cerr << "FATAL: refusing to bind " << host
@@ -414,9 +462,11 @@ int main(int argc, char** argv) {
 		static std::atomic<uint64_t> tmp_wav_counter{0};
 		const auto tmp_wav_id = tmp_wav_counter.fetch_add(1, std::memory_order_relaxed);
 		const auto tmp_wav_ts = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-		const std::string tmp_wav = (std::filesystem::temp_directory_path() /
-		                             ("openscreen-stt-" + std::to_string(tmp_wav_ts) +
-		                              "-" + std::to_string(tmp_wav_id) + ".wav")).string();
+		// Kept a path, not .string(): that converts to the ANSI code page and
+		// throws on a temp folder under a non-ASCII profile (issue #1405).
+		const std::filesystem::path tmp_wav = std::filesystem::temp_directory_path() /
+		                                      ("openscreen-stt-" + std::to_string(tmp_wav_ts) +
+		                                       "-" + std::to_string(tmp_wav_id) + ".wav");
 		{
 			std::ofstream out(tmp_wav, std::ios::binary);
 			out.write(file_entry.content.data(),
@@ -452,6 +502,8 @@ int main(int argc, char** argv) {
 		else if (auto kv = req.params.find("language"); kv != req.params.end()) language = kv->second;
 		// "auto" → empty string tells whisper.cpp to detect; matches the
 		// Node contract (electron/stt/whisperServer.ts) and OpenAI convention.
+		// The project's names and terms (issue #1023). Empty = no prompt.
+		const std::string prompt = req.get_file_value("prompt").content;
 
 		const std::lock_guard<std::mutex> lk(infer_mu);
 
@@ -462,6 +514,13 @@ int main(int argc, char** argv) {
 		wparams.print_realtime   = false;
 		wparams.print_timestamps = false;
 		wparams.n_threads        = threads;
+		// Carried into every 30 s window whisper_full decodes, not only the first:
+		// a name said at minute 3 is as likely to be misheard as one said at 0:05.
+		// whisper.cpp keeps the last n_text_ctx/2 tokens of an over-long prompt.
+		if (!prompt.empty()) {
+			wparams.initial_prompt       = prompt.c_str();
+			wparams.carry_initial_prompt = true;
+		}
 
 		// ---- Speech only (Silero VAD), cut here rather than by whisper_full ----
 		// whisper_full's own `vad` param maps SEGMENT times back onto the upload
@@ -506,6 +565,26 @@ int main(int argc, char** argv) {
 		}
 		// VAD on and no speech found: nothing to decode, so nothing to report.
 		const std::vector<float>& input = vctx ? speech : pcm;
+
+		// How sure the language detection is (issue #1664): room noise the VAD
+		// let through resolves to an arbitrary language at a low probability, and
+		// the Node side must not pin on that. whisper_full detects on its own but
+		// only logs the probability, so detect here on the same mel and hand
+		// whisper_full the result: it then skips its own detection, and the
+		// request costs no extra encoder pass. Only on an "auto" request, i.e.
+		// until the Node side pins a language.
+		float language_probability = -1.0f;
+		int detected_lang_id = -1;
+		if (!input.empty() && (language.empty() || language == "auto") &&
+		    whisper_pcm_to_mel(ctx, input.data(), static_cast<int>(input.size()), threads) == 0) {
+			std::vector<float> probs(whisper_lang_max_id() + 1, 0.0f);
+			const int detected = whisper_lang_auto_detect(ctx, 0, threads, probs.data());
+			if (detected >= 0) {
+				detected_lang_id     = detected;
+				language_probability = probs[detected];
+				wparams.language     = whisper_lang_str(detected);
+			}
+		}
 
 		const int rc  = input.empty() ? 0 : whisper_full(ctx, wparams, input.data(), static_cast<int>(input.size()));
 		const auto t1 = std::chrono::steady_clock::now();
@@ -650,9 +729,15 @@ int main(int argc, char** argv) {
 		// rendered the literal string "auto", and AxcutTranscript.language was
 		// set to it via transcribe.ts. whisper_full_lang_id() returns the id
 		// whisper resolved — the detected one under "auto", and the forced one
-		// otherwise, which is correct for both paths.
+		// otherwise, which is correct for both paths. When this request ran its
+		// own detection, take that id: with VAD off, whisper_full returns early
+		// on input under 100 ms without setting the state's lang_id, so
+		// whisper_full_lang_id() would give the previous request's language
+		// next to this request's probability.
 		std::string resolved_language = language;
-		const int lang_id = input.empty() ? -1 : whisper_full_lang_id(ctx);
+		const int lang_id = detected_lang_id >= 0 ? detected_lang_id
+		                  : input.empty()         ? -1
+		                                          : whisper_full_lang_id(ctx);
 		if (lang_id >= 0) {
 			if (const char* lang_str = whisper_lang_str(lang_id)) {
 				resolved_language = lang_str;
@@ -661,6 +746,7 @@ int main(int argc, char** argv) {
 		nlohmann::json reply;
 		reply["language"]          = resolved_language;
 		reply["detected_language"] = resolved_language;
+		if (language_probability >= 0.0f) reply["language_probability"] = language_probability;
 		reply["backend"]           = active_backend;
 		reply["timing"] = {
 			{"elapsed_s", elapsed_s},

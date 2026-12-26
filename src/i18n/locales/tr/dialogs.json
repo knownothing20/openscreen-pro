@@ -78,28 +78,37 @@
 	"fileDialogs": {
 		"saveGif": "Dışa Aktarılan GIF'i Kaydet",
 		"saveVideo": "Dışa Aktarılan Videoyu Kaydet",
-		"selectVideo": "Video Dosyası Seç",
+		"selectVideoOrImage": "Video veya Görsel Seç",
 		"selectAudio": "Ses dosyası seç",
 		"saveProject": "OpenScreen Projesini Kaydet",
 		"openProject": "OpenScreen Projesini Aç",
 		"gifImage": "GIF Görüntüsü",
 		"mp4Video": "MP4 Video",
-		"videoFiles": "Video Dosyaları",
+		"videoAndImageFiles": "Videolar ve Görseller",
 		"audioFiles": "Ses dosyaları",
 		"openscreenProject": "OpenScreen Projesi",
-		"allFiles": "Tüm Dosyalar"
+		"allFiles": "Tüm Dosyalar",
+		"selectRecordingsFolder": "Kayıt klasörünü seç"
+	},
+	"recording": {
+		"lowDiskSpace": "Kaydı başlatmak için yeterli disk alanı yok (yalnızca {{availableMb}} MB boş). Alan boşaltın veya farklı bir kayıt klasörü seçip tekrar deneyin.",
+		"folderUnavailable": "{{path}} kayıt klasörüne erişilemiyor. Sürücüsünü yeniden bağlayın veya Kayıt modunda başka bir klasör seçin.",
+		"captureInterrupted": "Ekran yakalama {{duration}} sonra beklenmedik şekilde durdu. O ana kadar kaydedilen bölüm kaydedildi.",
+		"captureLost": "Ekran yakalama beklenmedik şekilde durdu ve kullanılabilir hiçbir şey kaydedilmedi.",
+		"audioLost": "Sesin bir kısmı kaydedilemedi, bu yüzden kayıt o ses olmadan kaydedildi."
+	},
+	"regionUnavailable": "Bölge kaydı kullanılamıyor. Tam ekran kaydı engellendi. Windows kayıt yardımcısını kontrol edin.",
+	"postRecording": {
+		"edit": "Düzenle",
+		"message": "Kaydınız kaydedildi.",
+		"title": "Kayıt tamamlandı",
+		"save": "Kaydet",
+		"detail": "Dosya: {{fileName}}\nKaydet: dosyayı klasörde göster ve yeni bir kayıt için hazır kal\nDüzenle: düzenleyiciyi açıp çalışmaya devam et"
 	},
 	"windowRegionName": "Pencere alanı {{width}}×{{height}}",
+	"windowLayoutChanged": "Window layout changed. Preview and confirm the crop again.",
 	"windowChanged": "Pencereyi geri yükleyip yeniden seçin.",
 	"windowStopped": "Pencere küçültüldü, kapatıldı veya boyutu değişti. Kaydediliyor.",
 	"regionName": "Bölge {{width}}×{{height}}",
-	"regionInvalid": "Alanı tek bir ekran içinde yeniden seçin.",
-	"regionUnavailable": "Bölge kaydı kullanılamıyor. Tam ekran kaydı engellendi. Windows kayıt yardımcısını kontrol edin.",
-	"postRecording": {
-		"title": "Kayıt tamamlandı",
-		"message": "Kaydınız kaydedildi.",
-		"detail": "Dosya: {{fileName}}\nKaydet: dosyayı klasörde göster ve yeni bir kayıt için hazır kal\nDüzenle: düzenleyiciyi açıp çalışmaya devam et",
-		"save": "Kaydet",
-		"edit": "Düzenle"
-	}
+	"regionInvalid": "Alanı tek bir ekran içinde yeniden seçin."
 }

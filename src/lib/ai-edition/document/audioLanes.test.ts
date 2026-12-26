@@ -51,7 +51,7 @@ function track(over: Partial<AxcutAudioTrack> & { id: string }): AxcutAudioTrack
 
 function doc(audioTracks: AxcutAudioTrack[]): AxcutDocument {
 	return {
-		schemaVersion: 8,
+		schemaVersion: 9,
 		project: { id: "p", title: "T", createdAt: "", updatedAt: "" },
 		assets: [],
 		transcript: null,
@@ -120,6 +120,25 @@ describe("one row per kind", () => {
 		]);
 		// Dragging "b"'s left edge back to 1s: it stops where "a" ends, and the head is
 		// what moves, not the whole pill.
+		const next = placeAudioTrackInDocument(
+			before,
+			track({ id: "b", startMs: 1000, endMs: 12_000 }),
+			ids,
+			"resize",
+		);
+		const resized = audioLanePills(next.audioTracks, "voiceover").find(
+			(p) => (p.trackId ?? p.id) === "b",
+		);
+		expect([resized?.startMs, resized?.endMs]).toEqual([4000, 12_000]);
+	});
+
+	it("stops a resized edge at a neighbour it was dragged clean past", () => {
+		const before = doc([
+			track({ id: "a", startMs: 2000, endMs: 4000 }),
+			track({ id: "b", startMs: 8000, endMs: 12_000 }),
+		]);
+		// "b"'s left edge dragged back to 1s, past the whole of "a". It used to land on the far
+		// side of "a", cropped to 1–2s.
 		const next = placeAudioTrackInDocument(
 			before,
 			track({ id: "b", startMs: 1000, endMs: 12_000 }),

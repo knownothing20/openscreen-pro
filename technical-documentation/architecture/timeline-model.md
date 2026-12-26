@@ -33,7 +33,7 @@ existing.
 
 ## Clip-anchored modifiers
 
-Every region (zoom / speed / annotation / cameraFullscreen) is stored as one or more
+Every region (zoom / speed / annotation / layout / shader effect) is stored as one or more
 **clip-anchored fragments** — `{clipId, sourceStartSec, sourceEndSec, …payload}` — keyed
 to the clip it lives on, in that clip's source media time. A region the user drew
 across a clip boundary is stored as one fragment per covered clip; the fragments carry
@@ -60,36 +60,78 @@ Every public export of
 
 | Function | What it converts | Direction |
 |---|---|---|
-| `anchorRawRegionsToClips` (`:51`) | v4 RAW-virtual-ms region → one anchored fragment per covered clip (drops zero-length / off-timeline regions) | RAW-virtual → clip-anchored |
-| `anchorRegionsWithDerivedMs` (`:376`) | Same as above but never drops user data: emits `{…fragment, startMs, endMs}` for anchored regions and passes un-anchorable regions through with their original ms | RAW-virtual → v5 stored shape |
-| `anchoredToRawSpanSec` (`:92`) | One anchored fragment → its current RAW-virtual span on the ruler | clip-anchored → RAW-virtual |
-| `regionIdentityKey` (`:163`) | A region → canonical identity key (properties minus position/provenance); equal keys = "same kind, same look" | region → identity string |
-| `coalesceByIdentity` (`:193`) | Set of identified spans → merged runs that touch and share an identity | spans → pills |
-| `clampSpanAgainstNeighbours` (`:223`) | A desired span clamped against different-identity neighbours (no cascade) | desired → clamped span |
-| `coalesceRegionsForRuler` (`:251`) | Region array → ruler pills (one entry per merged run, payload carried by `member`) | regions → pills |
-| `resolvePillIds` (`:275`) | Region id → every region id under its pill (recomputed, not stored) | id → ids |
-| `dropPillById` / `dropPillsByIds` (`:290` / `:299`) | Delete every region under a pill (resolved from the merge rule) | regions → regions |
-| `replacePillSpan` (`:316`) | Move/resize a pill: clamp against different-identity neighbours, then re-anchor to the clamped span | pill + clip layout → re-anchored fragments |
-| `segmentRawSpanSec` (`:401`) | One kept playback segment → its RAW-virtual extent | segment → RAW span |
-| `projectRegionsToSource` (`:558`) | Region array → source-ms entries with `clipIndex` for native (anchored path uses anchor; unanchored path falls back to RAW mapping through each segment's own raw extent — never drops an un-anchorable region onto an unrelated clip). A region wholly under a trim is emitted once, marked `underTrim`, addressed by the segment the cut interrupts | RAW/anchored → source + `clipIndex` |
-| `resolveNativePosition` (`:676`) | RAW-virtual playhead → `{clip, clipIndex, sourceTimeSec}` for the active native decoder + paired camera (over a trimmed-out stretch it presents the removed frames themselves, borrowing the same segment index the modifiers under that cut borrow) | RAW-virtual → source + `clipIndex` |
+| `anchorRawRegionsToClips` (`:65`) | v4 RAW-virtual-ms region → one anchored fragment per covered clip (drops zero-length / off-timeline regions, and the sub-ms sliver a whole-ms edge leaves past a clip boundary) | RAW-virtual → clip-anchored |
+| `anchorRegionsWithDerivedMs` (`:456`) | Same as above but never drops user data: emits `{…fragment, startMs, endMs}` for anchored regions and passes un-anchorable regions through with their original ms | RAW-virtual → v5 stored shape |
+| `anchoredToRawSpanSec` (`:110`) | One anchored fragment → its current RAW-virtual span on the ruler | clip-anchored → RAW-virtual |
+| `regionIdentityKey` (`:181`) | A region → canonical identity key (properties minus position/provenance); equal keys = "same kind, same look" | region → identity string |
+| `coalesceByIdentity` (`:211`) | Set of identified spans → merged runs that touch and share an identity | spans → pills |
+| `clampSpanAgainstNeighbours` (`:251`) | A desired span clamped against every neighbour, of any identity, backing off toward the span before the edit (a move keeps its length; no cascade) | desired + span before the edit → clamped span |
+| `coalesceRegionsForRuler` (`:290`) | Region array → ruler pills (one entry per merged run, payload carried by `member`) | regions → pills |
+| `resolvePillIds` (`:314`) | Region id → every region id under its pill (recomputed, not stored) | id → ids |
+| `resolveRegionIds` (`:337`) | Region id → the ids of the one region it belongs to: its fragments across clip junctions, not a look-alike that touches it on the same clip (see below) | id → ids |
+| `dropPillById` / `dropPillsByIds` (`:368` / `:377`) | Delete every region under a pill (resolved from the merge rule) | regions → regions |
+| `replacePillSpan` | Move/resize a pill: clamp non-annotation modifiers against neighbours, then re-anchor, keeping the selected id. Annotations may overlap and can carry a layer change in the same write. | pill + clip layout → re-anchored fragments |
+| `segmentRawSpanSec` (`:481`) | One kept playback segment → its RAW-virtual extent | segment → RAW span |
+| `projectRegionsToSource` (`:641`) | Region array → source-ms entries with `clipIndex` for native (anchored path uses anchor; unanchored path falls back to RAW mapping through each segment's own raw extent — never drops an un-anchorable region onto an unrelated clip). A region wholly under a trim is emitted once, marked `underTrim`, addressed by the segment the cut interrupts. A region a cut splits marks each piece's cut edge `continuesBefore` / `continuesAfter`, so Full Camera ramps only at its own edges and stays full across the cut | RAW/anchored → source + `clipIndex` |
+| `resolveNativePosition` (`:759`) | RAW-virtual playhead → `{clip, clipIndex, sourceTimeSec}` for the active native decoder + paired camera (over a trimmed-out stretch it presents the removed frames themselves, borrowing the same segment index the modifiers under that cut borrow) | RAW-virtual → source + `clipIndex` |
 
-The two **universal region rules** every region kind obeys are expressed once in this
-file rather than re-derived per kind:
+The shared region rules are expressed once in this file rather than re-derived per kind.
+Annotations have the layer exception described below:
 
 1. **Merge** (`coalesceByIdentity`) — two regions of the same kind with the same
    identity that touch are one pill. How they became adjacent (authored side by side,
    split by a reorder then rejoined, …) is irrelevant; identity is what a region *is*,
    not where it came from.
-2. **Repel** (`clampSpanAgainstNeighbours`) — two regions of the same kind with
-   different identities may not overlap. An edit clamps to the neighbour's edge; the
-   neighbour never moves (no cascade).
+2. **Repel** (`clampSpanAgainstNeighbours`) — a moved or resized region may not
+   overlap another region of its kind, whatever its identity. An edit clamps to the neighbour's edge; the
+   neighbour never moves (no cascade). Which edge is decided by where the region was
+   before the edit, so a moved region keeps its length and stops flush against the
+   neighbour on the side it came from. A same-identity neighbour is a wall too: let
+   through, it stayed stored under the moved region and an edit of either half reached
+   both (#1133). Stopped flush, the two merge on display (rule 1). Annotations may
+   overlap: their `zIndex` controls compositing, and the timeline displays separate tracks.
+
+### Annotation tracks
+
+![Overlapping annotations on separate tracks](../assets/annotation-tracks.png)
+
+`regionTracks.ts` packs only annotations into visible rows. Each annotation takes the
+highest free row below every higher annotation it overlaps. Nonoverlapping annotations
+share a row regardless of their saved `zIndex`; zoom and compact resize handles do not
+change the row count. Equal layers follow the document's compositing order. The timeline
+reports its exact rendered row count (including a drag preview) to the shell for panel sizing.
+Identical overlapping annotations remain separate pills, so selecting, editing, copying or
+deleting one cannot reach the other. Unambiguous touching fragments still coalesce across
+clip boundaries. If legacy objects share both an identity and a boundary, their fragments
+remain separately selectable instead of guessing their pairing. These annotation rules
+are explicit options to the pill operations, never inferred from the presence of `zIndex`.
+
+Adding an annotation, from either the editor or MCP, uses the highest saved layer plus one.
+Dragging vertically places it above or below the annotations it overlaps at the drop time,
+using the target row and drag direction, even when the saved layers are equal. The live
+preview and persisted change use the same ordering plan. Horizontal moves and resizes keep
+the existing compositing order. Span and order changes persist in one history entry through
+save/load, preview and export. Speed, trim, zoom, camera and effect regions keep their
+single lanes and existing repulsion rules. The panel grows for annotation rows up to its
+height limit; additional rows remain vertically scrollable.
 
 A kind with no properties (trim, full-camera) collapses to a constant identity, so its
 regions always merge — the long-standing trim behaviour, now derived from the general
 rule. `clipId` is in `NON_IDENTITY_FIELDS` and must stay there: it says *where* a region
 is, never what it is, and a trim ventilated across a clip boundary is necessarily 2+ rows
 that have to keep rendering and deleting as ONE pill.
+
+A pill is not always one region, and a **property edit** reaches only the region the user
+pointed at (`resolveRegionIds`, #1017). A click on a pill selects the region under the
+pointer; editing it changes every fragment of that region across clip junctions, so a
+region drawn over a cut stays one pill, but leaves alone a region that merely matches it
+and touches it on the same clip. A region keeps at most one fragment per clip, so a
+same-clip neighbour is necessarily another region: the identities part and the pill
+splits. Overlapping non-annotation regions of equal identity still edit together, since
+changing one alone would break rule 2. Delete, move and resize keep acting on the whole pill; a move rebuilds it as
+one region that keeps the id it was grabbed by, so the selection survives. Without provenance,
+two regions meeting exactly at a clip junction cannot be told apart from one region's two
+fragments, so they edit as one.
 
 ### Trims carry a clip anchor too (v7)
 
@@ -232,9 +274,29 @@ the contract a reviewer can grade against. Each is asserted in
   changed → two pills, with no memory of ever having been one. (`coalesceByIdentity`
   and `replacePillSpan` "clamps a resize at a neighbouring pill of different
   properties (magnet)".)
-- **Repel never cascades.** A different-identity neighbour acts as a wall — the
-  edited span stops at its edge and the neighbour never moves. (`clampSpanAgainst
-  Neighbours` "stops at a different-identity neighbour on the right" / "left".)
+- **A property edit reaches one region, not the whole pill.** Editing one of two
+  look-alikes that touch on one clip splits their pill; editing a fragment of a region
+  drawn across a junction changes all its fragments. (`resolveRegionIds` "narrows a pill
+  to one region, with every fragment of it (#1017)"; end to end through the store in
+  `useTimeline.test.ts`, "changes the region picked and its fragments, not its
+  look-alike, and the pill splits".)
+- **Repel never cascades.** A neighbour acts as a wall — the edited span stops at its
+  edge and the neighbour never moves. (`clampSpanAgainstNeighbours` "stops at a
+  neighbour on the right" / "left".)
+- **Repel ignores identity for non-annotation modifiers.** An identical region dragged into another stops flush
+  instead of overlapping it; the pair then shows as one pill and an edit of either half
+  splits it. (`replacePillSpan` "stops a speed / zoom / full-camera region
+  flush against an identical one instead of overlapping it (#1133)".)
+- **Repel never shortens a move.** A region dragged into a neighbour
+  keeps its length and stops against it on the side it came from, clip boundary or not;
+  it is never cut short or thrown past it (#1008). (`replacePillSpan` "stops a zoom
+  against a neighbour that ends on a clip boundary, keeping its length".)
+- **No fragment is a rounding sliver.** Region edges are whole ms and clip boundaries are
+  not, so an edge placed on a junction misses it by up to half a ms. A piece whose stored
+  whole-ms span would be empty is never stored as a fragment of its own; one that rounds to
+  a millisecond stays, so the region keeps its length. (`anchorRegionsWithDerivedMs` "stores
+  no zero-length fragment for an edge rounded onto a clip boundary", "keeps a
+  half-millisecond piece that rounds to a whole millisecond".)
 - **Identity ignores provenance.** `id`, `clipId`, `sourceStartSec`, `reason`,
   `origin`, `source`, `annotationSource`, and the legacy `groupId` are *not* part of
   the identity key. Two regions that differ only in any of those still merge when
@@ -266,23 +328,51 @@ in the same commit, or the project round-trips into an inconsistent state:
 
 | Consumer | File | What it reads / writes |
 |---|---|---|
-| **Document layer (ops)** | `src/lib/ai-edition/document/timeline.ts` | Region CRUD; calls `rederiveRegionMs` (cache-only) and `reanchorRegions` (rebuilds identities); routes every mutation through `timelineMap`. |
-| **Schema v4→v5 preprocess** | `src/lib/ai-edition/schema/index.ts` (`documentSchema` v4→v5 preprocess, `:555-595`) | Re-anchors `zoomRanges`, `annotations`, `legacyEditor.speedRegions`, `legacyEditor.cameraFullscreenRegions` on every parse. The single disk-load site. |
-| **Timeline UI** | `src/components/ai-edition/v4/V4Timeline.tsx` | Reads lanes through `coalesceRegionsForRuler` (`:321, :329, :337, :347`) and `coalescedTrimGroups` (`:363`); pill edit hits the pill resolved by `resolvePillIds` via the store. |
-| **Inspector selection pane** | `src/components/ai-edition/v4/FloatingInspector.tsx` (`SelectionPane`, `:444`) | Edits a selected region by pill id; routes through `useTimeline` and therefore through `replacePillSpan`. |
-| **Store / authoring (UI)** | `src/lib/ai-edition/store/useTimeline.ts` | Every `add*`, `update*Span`, `removeRegion` goes through `anchorRegionsWithDerivedMs` (`:134, :163, :278, :305, :329`) and `replacePillSpan` / `dropPillsByIds` / `resolvePillIds`. |
+| **Document layer (ops)** | `src/lib/ai-edition/document/timeline.ts`, `document/layout.ts` | Shared clip/source anchoring and region CRUD; layouts maintain a continuous partition. UI, agent and MCP call these operations. |
+| **Schema and load upgrades** | `src/lib/ai-edition/schema/index.ts` | Upgrades through v9 at load; parsing is pure. Full Camera becomes source-anchored layout passages with compatibility envelopes. |
+| **Timeline UI** | `src/components/ai-edition/v4/V4Timeline.tsx` | Reads lanes through `coalesceRegionsForRuler` (`:737, :745, :753, :763`) and `coalescedTrimGroups` (`:780`); a click selects the region under the pointer, and a move/resize/delete acts on the whole pill via the store. |
+| **Inspector selection pane** | `src/components/ai-edition/v4/FloatingInspector.tsx` (`SelectionPane`, `:735`) | Edits the selected region by id through `useTimeline`, which widens a property edit to that region's fragments (`resolveRegionIds`), never to the whole pill. |
+| **Store / authoring (UI)** | `src/lib/ai-edition/store/useTimeline.ts` | Every `add*`, `update*Span`, `removeRegion` goes through `anchorRegionsWithDerivedMs` (`:344, :482, :517, :556`) and `replacePillSpan` (`:753, :930, :1012, :1042`) / `dropPillsByIds` (`:1106-1118`); every property edit (`patchRegionById`, `:92`) through `resolveRegionIds`. |
 | **Native preview scene** | `src/native/sceneDescription.ts` (`:489, :508, :517, :531`) | Calls `projectRegionsToSource` for every region kind before serialising to the native compositor. |
 | **Native playback sync** | `src/native/useNativePlaybackSync.ts` (`:22, :39`) | Resolves the RAW playhead through `resolveNativePosition` to feed `setActiveClip` / `presentTime`. |
 | **Native compositor overlay** | `src/components/ai-edition/NativeCompositorOverlay.tsx` (`:3, :70`) | Same — `resolveNativePosition(currentTimeSec, nativeClips, document.timeline.clips)` — to keep preview in sync with the timeline ruler. |
-| **Multi-clip export** | `src/lib/ai-edition/exporter/documentExporter.ts` | Projects regions to source per-clip through `region-ventilation`'s `projectRegionsToSourceTime`; identity single-clip projects are unchanged. |
+| **Multi-clip export** | `src/components/ai-edition/ExportDialog.tsx` | MP4 and GIF consume the same scene builder and native geometry as preview. |
 | **Captions layer** | `src/lib/ai-edition/captions/cues.ts` (`:14-15` and `captionCuesToTextRegions`) | Caption cues are a derived view of the transcript; the projection to source at export goes through `projectRegionsToSourceTime` from `region-ventilation`, matching the multi-clip export path so preview and file agree. |
-| **Agent LLM tools** | `electron/ai-edition/agent-tools.ts` (`:22-26, :80-95, :560-575, :772-820, :835-880, :952, :1025`) | Writes the same shape via `anchorRegionsWithDerivedMs` / `replacePillSpan` / `resolvePillIds`; reads it through `coalesceRegionsForRuler` (`coalesceForAgent`, `:77-86`) so the model reasons in virtual seconds over whole pills. |
+| **Agent and MCP tools** | `electron/ai-edition/agent-tools.ts`, `deep-agent/service.ts` | Share document operations, schemas, descriptions and mutation consent; expose logical layout segments and use the same partition as the UI. |
 
-## Known gaps
 
-- `legacyEditor.speedRegions` and `legacyEditor.cameraFullscreenRegions` are migrated
-  on every parse via the schema preprocess, but a project whose `legacyEditor` blob
-  is rewritten by an older code path before the v5 preprocess runs may briefly carry
-  the un-anchored form downstream. The single parse-time entry point keeps the
-  surface small but does not make it impossible; the regression is caught by
-  `migrate.test.ts`.
+## Continuous layouts
+
+The optional Dispositions band uses `layoutRuns` over `layoutRegions`; it replaces
+independent Full Camera pills. Moving a boundary edits both neighbours in one undo
+step, with no gap or overlap. Clip insertion, duplication, source-window edits and
+clear-timeline use the same anchored document operations.
+
+The timeline's change-here button is available only within a clip's half-open
+`[start, end)` window; entering a gap or reaching the final end closes its menu.
+For a partitioned document, the Layout pane edits a resolved passage only: gaps
+disable its preset picker, while the final end resolves to the last passage.
+It never falls back to a whole-video preset write when no passage is active.
+
+`buildSceneDescription` resolves both endpoints of a change per source clip. Native
+`SceneLayoutRegion::sample` drives rectangle geometry, the screen's clipping weight,
+reactive camera size and camera shadow with one eased progress value. The clipping
+box interpolates between the two layout slots. When a zoom is already running inside
+a contained layout, it keeps that viewport until the uninterrupted zoom settles;
+otherwise releasing the clip during a top/bottom → PiP change would inflate the
+footage and then shrink it again. Later independent PiP zooms retain their overflow.
+The derived scene carries the last contained-layout exit per original source clip,
+including through trims and subsequent free passages. Native checks continuity against
+the zoom sampler's screen clock, envelopes and connected-pan graph, so seeking does
+not require playback history or another authored document field.
+
+Corner interpolation resolves each endpoint's real fallback radius. A camera appearing
+or disappearing retains its visible endpoint's relative corner radius as its rectangle
+scales; interpolating that fraction toward zero would square its corners before it
+vanishes. Changing a boolean crop policy at a boundary would expose enlarged footage
+abruptly; it must never substitute for interpolating the visible crop. Preview, MP4 and
+GIF share this planner.
+
+The deterministic workbench includes layout anchors and playability, counts a uniform
+global layout change even without stored fragments, and checks tool-returned segments
+against the document. The camera scenarios use the advertised layout tool names.

@@ -7,13 +7,16 @@ The repository's 15 workflow files under `.github/workflows/` cover application 
 ```mermaid
 flowchart TD
     subgraph T1["Tier 1 — application and docs CI"]
-        CI["ci.yml<br/>push and PR to main"] --> Lint[lint]
-        CI --> Type[typecheck]
-        CI --> Test[unit and browser tests]
+        CI["ci.yml<br/>push and PR to configured branches"] --> Lint[lint]
+        CI --> Type[app and test typechecks]
+        CI --> Test[Vitest unit tests]
+        CI --> TechnicalDocs[technical documentation check]
+        CI --> Native["Rust compositor checks<br/>macOS, Windows, Linux"]
+        CI --> Swift[macOS Swift tests and release build]
         CI --> BuildSmoke[Vite build]
         CI --> Semantic[semantic PR title]
         Docs["docs.yml<br/>website changes or dispatch"] --> DocsBuild[website build artifact]
-        DocsBuild --> DocsDeploy[GitHub Pages deploy on main]
+        DocsBuild --> DocsDeploy[Cloudflare deploy on main]
     end
 
     subgraph T2["Tier 2 — native and release builds"]
@@ -35,13 +38,11 @@ flowchart TD
     subgraph T3["Tier 3 — stable package distribution"]
         Homebrew[update-homebrew-cask.yml]
         Winget[publish-winget.yml]
-        Nix[bump-nix-package.yml]
         AUR[aur-publish.yml]
     end
 
     Publish -->|stable release published| Homebrew
     Publish -->|stable release published| Winget
-    Publish -->|stable release published| Nix
     Publish -->|stable release published| AUR
 
     subgraph T4["Tier 4 — automation and diagnostics"]
@@ -60,7 +61,7 @@ The STT workflow uploads standalone archives for binary refresh and does not cur
 
 | Tier | Workflow | Trigger |
 |---|---|---|
-| 1 | `ci.yml` | Push to `main`; pull request to `main` |
+| 1 | `ci.yml` | Push and pull request to `main`, `feat/ai-edition`, `release/**` or `integration/**` |
 | 1 | `docs.yml` | Website/workflow changes on `main` or a PR; manual dispatch |
 | 2 | `build.yml` | Any `v*` tag; manual dispatch |
 | 2 | `build-whisper-stt.yml` | Native STT/build-script changes; manual dispatch |
@@ -68,7 +69,6 @@ The STT workflow uploads standalone archives for binary refresh and does not cur
 | 2.5 | `promote.yml` | Manual dispatch |
 | 3 | `update-homebrew-cask.yml` | Published release; manual dispatch |
 | 3 | `publish-winget.yml` | Published release; manual dispatch |
-| 3 | `bump-nix-package.yml` | Published release; manual dispatch |
 | 3 | `aur-publish.yml` | Published release; manual dispatch |
 | 4 | `discord-pr-notify.yml` | PR target, review, and issue-comment events |
 | 4 | `discord-roadmap-sync.yml` | Merged PR to `main`; push to `main` |
@@ -78,16 +78,25 @@ The STT workflow uploads standalone archives for binary refresh and does not cur
 
 ## Tier 1: application and documentation CI
 
-`ci.yml` runs independent `lint`, `typecheck`, `test`, and renderer-build jobs. Pull requests also run `semantic-pr`.
+[`ci.yml`](../../.github/workflows/ci.yml) runs the following independent jobs on pushes and pull requests to `main`, `feat/ai-edition`, `release/**` and `integration/**`. Only `semantic-pr` is restricted to pull requests.
 
 | Job | Runner | Command or purpose |
 |---|---|---|
 | `lint` | Ubuntu | `npm run lint` |
 | `typecheck` | Ubuntu | `npx tsc --noEmit` |
-| `test` | Ubuntu | Vitest unit tests, Chromium installation, then browser-mode Vitest |
+| `typecheck-tests` | Ubuntu | `npx tsc -p tsconfig.test.json --noEmit` |
+| `docs` | Ubuntu | `npm run docs:check` for `technical-documentation/` and `.harness/` |
+| `test` | Ubuntu | `npm run test` (Vitest unit tests; no browser-mode step) |
 | `build` | Ubuntu | `npx vite build`; this is not electron-builder packaging |
 | `appstream` | Ubuntu | `appstreamcli validate` on `build/com.getopenscreen.OpenScreen.metainfo.xml` |
+| `rust-macos-compositor-check` | `macos-latest` (arm64) | `cargo test -p openscreen-compositor --lib --tests`, then `cargo build -p compositor-view-napi --release` |
+| `rust-macos-intel-compositor-check` | `macos-15-intel` | Metal-device probe, then `cargo test -p openscreen-compositor --lib --tests` |
+| `rust-windows-compositor-check` | `windows-latest` | `cargo check -p openscreen-compositor -p compositor-view-napi --all-targets` |
+| `rust-linux-compositor-check` | `ubuntu-latest` | `cargo test -p openscreen-compositor --lib --tests`, then `cargo build -p compositor-view-napi --release` |
+| `swift-macos-helper` | `macos-latest` | `swift test` and `swift build -c release` for `electron/native/screencapturekit` |
 | `semantic-pr` | Ubuntu | Validates Conventional Commit-style PR titles |
+
+The Vitest job is Linux-only; the native jobs do not change that, so platform-conditional TypeScript tests must still pin `process.platform`. The Windows compositor job checks compilation rather than running its tests. None of these jobs replaces the [manual desktop pass](../testing/manual-e2e-checklist.md) for real recording, OS permissions or physical devices.
 
 `build/com.getopenscreen.OpenScreen.metainfo.xml` is upstream AppStream metadata: the name, summary, description, licence, screenshots and release history a software centre shows instead of a bare icon. Nothing in this repository consumes it yet — the shipped deb installs a `.desktop` file and nine icon sizes and no `/usr/share/metainfo/` at all — so the `appstream` job is the only thing that can catch a broken edit before a Flathub reviewer does. Its component ID is `com.getopenscreen.OpenScreen`, deliberately not the Electron `appId` `com.etiennelescot.openscreen`: Flathub requires the ID to map to a domain the project controls, and `getopenscreen.com` is that domain.
 
@@ -101,7 +110,7 @@ Jobs that need the root dependencies use `.github/actions/setup`, which requests
 
 A `v*` tag or manual dispatch starts platform builds. Dispatch accepts `arch` (`arm64`, `x64`, or `both`) for macOS and an optional `release_tag` that enables publication.
 
-- `build-windows` runs `npm run build:win` and uploads `openscreen-windows` for 30 days.
+- `build-windows` is an `x64`/`arm64` matrix, each on a runner of its own arch (`windows-latest`, `windows-11-arm`). It runs `npm run build:win` or `npm run build:win:arm64` and uploads `openscreen-windows-x64` or `openscreen-windows-arm64` for 30 days, with a JSON sidecar that `publish-release` folds into one `latest.yml` listing both installers.
 - `build-windows-store` runs `npm run build:win:store` and uploads `openscreen-windows-store` for 30 days.
 - `build-macos` is an `arm64`/`x64` matrix. It builds Vite/Electron and native helpers, packages and optionally signs the app, creates DMGs, notarizes every signed build including pre-releases, and uploads one artifact per architecture for 30 days.
 - `build-linux` produces AppImage, deb, pacman, and rpm files and uploads `openscreen-linux` for 30 days. It asserts one artifact per format before uploading, because `if-no-files-found: error` evaluates the union of the upload globs and so cannot catch a single format that stopped being produced. No zsync: it was electron-updater's older AppImage delta format, and app-builder-lib 26.x embeds a block map in the AppImage instead — which is what the in-app updater (`electron/auto-updater.ts`) reads for a differential download.
@@ -115,7 +124,7 @@ This matrix builds `whisper-stt-server` and its ggml backend sidecars for macOS 
 
 ## Tier 2.5: release management
 
-`prerelease.yml` and `promote.yml` orchestrate the frozen release branch, version tags, milestones, build dispatch, and Discord announcements. The full procedure, fallback, branch freeze, and credential requirements live in [release and secrets](release-and-secrets.md).
+`prerelease.yml` and `promote.yml` orchestrate the frozen release branch, version tags, milestones, build dispatch, and Discord announcements. Their version-bump commit also refreshes `npmDepsHash` in `nix/package.nix` (`.github/scripts/refresh-nix-npm-hash.sh`): the lockfile's root version is part of that hash, and the commit is `[skip ci]`, so refreshing it anywhere later left `nix build` red from every release until a separate bump PR landed. The full procedure, fallback, branch freeze, and credential requirements live in [release and secrets](release-and-secrets.md).
 
 At a high level, the RC workflow creates or reuses `release/vX.Y.Z`, tags its tip, and dispatches `build.yml` at that tag. Promotion creates the stable version and tag from the same release branch, syncs it back through a PR, and dispatches the stable build at the tag.
 
@@ -125,10 +134,9 @@ These workflows run for stable published releases and support manual replay with
 
 - `update-homebrew-cask.yml` waits for both macOS DMGs, hashes them, writes a cask, and pushes to the configured tap. Manual replay refuses any tag that is not a stable `vMAJOR.MINOR.PATCH`, because `workflow_dispatch` takes free text and the `prerelease` filter only covers the `release` event.
 - `publish-winget.yml` passes the matching NSIS release asset to `winget-releaser`, after a read-only step checks that the token can create komac's branch in the `winget-pkgs` fork (#757).
-- `bump-nix-package.yml` computes `npmDepsHash`, updates `nix/package.nix`, and opens a PR.
 - `aur-publish.yml` hashes the pacman release asset, updates `PKGBUILD` and `.SRCINFO`, and pushes over SSH.
 
-Each workflow needs variables or credentials, and where it checks for them decides whether a missing one is visible. `update-homebrew-cask.yml` and `publish-winget.yml` check inside a step that emits a warning, so an unconfigured channel says so in the run summary; a job-level `if:` would instead report `skipped`, which reads as green and hid #148 for eight releases and the Homebrew cask for its entire existence (#335). `bump-nix-package.yml` uses the repository `GITHUB_TOKEN`; the others require the external registry credentials described in [release and secrets](release-and-secrets.md).
+Each workflow needs variables or credentials, and where it checks for them decides whether a missing one is visible. `update-homebrew-cask.yml` and `publish-winget.yml` check inside a step that emits a warning, so an unconfigured channel says so in the run summary; a job-level `if:` would instead report `skipped`, which reads as green and hid #148 for eight releases and the Homebrew cask for its entire existence (#335). They require the external registry credentials described in [release and secrets](release-and-secrets.md).
 
 ## Tier 4: automation and diagnostics
 
@@ -140,6 +148,6 @@ Each workflow needs variables or credentials, and where it checks for them decid
 
 ## Artifact flow
 
-Release platform artifacts have 30-day Actions retention. `publish-release` copies the NSIS installer, two architecture-specific DMGs when present, and Linux packages into the GitHub release. It intentionally does not download the independently uploaded Store artifact. A stable published release then fans out to Homebrew, WinGet, Nix, and AUR.
+Release platform artifacts have 30-day Actions retention. `publish-release` copies the NSIS installer, two architecture-specific DMGs when present, and Linux packages into the GitHub release. It intentionally does not download the independently uploaded Store artifact. A stable published release then fans out to Homebrew, WinGet, and AUR.
 
-Diagnostic artifacts remain Actions-only for 14 days. Whisper archives remain Actions-only for 30 days and are used as a binary-refresh output rather than being downloaded by the release workflow. The website build artifact flows only into GitHub Pages deployment.
+Diagnostic artifacts remain Actions-only for 14 days. Whisper archives remain Actions-only for 30 days and are used as a binary-refresh output rather than being downloaded by the release workflow. The website build artifact flows only into the Cloudflare deployment, which reads its token from the `website` environment, restricted to `main`.

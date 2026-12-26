@@ -10,6 +10,7 @@ import {
 	createEmptyDocument,
 	documentSchema,
 } from "../../src/lib/ai-edition/schema";
+import { createTurnUsageAccumulator } from "./deep-agent/usage";
 
 vi.mock("./deep-agent/service", () => ({
 	invokeOpenScreenAgent: vi.fn(),
@@ -99,7 +100,12 @@ beforeEach(() => {
 	// ponytail: default mock — tests override per-scenario.
 	invokeMock.mockImplementation(async (args) => {
 		fixture.captured.push({ args });
-		return { text: "ok", document: args.document, mutated: false };
+		return {
+			text: "ok",
+			document: args.document,
+			mutated: false,
+			usage: createTurnUsageAccumulator().snapshot(),
+		};
 	});
 });
 
@@ -109,7 +115,7 @@ beforeEach(() => {
 async function streamAgent(
 	args: Parameters<typeof invokeOpenScreenAgent>[0],
 	events: ReadonlyArray<{ kind: string; payload: unknown }>,
-): Promise<{ text: string; document: AxcutDocument; mutated: boolean }> {
+): Promise<import("./deep-agent/service").InvokeResult> {
 	const sink = args.sink;
 	for (const event of events) {
 		switch (event.kind) {
@@ -138,6 +144,7 @@ async function streamAgent(
 		text: "Done.",
 		document: args.document,
 		mutated: false,
+		usage: createTurnUsageAccumulator().snapshot(),
 	};
 }
 
@@ -146,7 +153,12 @@ describe("runChat tool loop", () => {
 		invokeMock.mockImplementationOnce(async (args) => {
 			args.sink.toolStart("addTrim", { startSec: 5, endSec: 8, reason: "silence" });
 			args.sink.toolEnd("addTrim", true, "added trim 0:05.0 – 0:08.0");
-			return { text: "Done.", document: args.document, mutated: true };
+			return {
+				text: "Done.",
+				document: args.document,
+				mutated: true,
+				usage: createTurnUsageAccumulator().snapshot(),
+			};
 		});
 
 		const session = createSession("proj_loop");
@@ -168,7 +180,12 @@ describe("runChat tool loop", () => {
 		invokeMock.mockImplementationOnce(async (args) => {
 			args.sink.toolStart("addTrim", { startSec: 1, endSec: 2 });
 			args.sink.toolEnd("addTrim", true, "added trim 0:01.0 – 0:02.0");
-			return { text: "Done.", document: args.document, mutated: true };
+			return {
+				text: "Done.",
+				document: args.document,
+				mutated: true,
+				usage: createTurnUsageAccumulator().snapshot(),
+			};
 		});
 
 		const session = createSession("proj_rewind");
@@ -198,6 +215,48 @@ describe("runChat tool loop", () => {
 		const restored = documentSchema.parse(undo.document);
 		expect(restored.timeline.trimRanges).toHaveLength(0);
 		expect(undo.prompt).toBe("cut the silence");
+	});
+
+	it("reports the id it stored the user's message under, which a rewind accepts", async () => {
+		// The panel shows the message before the turn answers, under a local id the session does
+		// not know. Without this id it could only rewind after reloading the conversation.
+		const session = createSession("proj_rewind_sent");
+		const result = await runChat(
+			"proj_rewind_sent",
+			session.id,
+			"cut the silence",
+			stubConfig(),
+			fixtureDocument(),
+		);
+		const { selectSession } = await import("./chat-service");
+		const stored = selectSession("proj_rewind_sent", session.id)?.messages[0];
+		expect(result.userMessageId).toBe(stored?.id);
+		expect(result.userMessageCheckpointId).toBe(stored?.id);
+
+		const rewound = rewindToMessage("proj_rewind_sent", session.id, result.userMessageId ?? "");
+		expect(rewound.success).toBe(true);
+	});
+
+	it("reports the stored user message id when the model answers nothing", async () => {
+		invokeMock.mockImplementationOnce(async (args) => ({
+			text: "",
+			document: args.document,
+			usage: createTurnUsageAccumulator().snapshot(),
+			mutated: false,
+		}));
+		const session = createSession("proj_empty_reply");
+		const result = await runChat(
+			"proj_empty_reply",
+			session.id,
+			"hi",
+			stubConfig(),
+			fixtureDocument(),
+		);
+		const { selectSession } = await import("./chat-service");
+		expect(result.success).toBe(false);
+		expect(result.userMessageId).toBe(
+			selectSession("proj_empty_reply", session.id)?.messages[0].id,
+		);
 	});
 
 	it("rewindToMessage refuses when the target has no checkpoint", async () => {
@@ -232,6 +291,7 @@ describe("runChat tool loop", () => {
 			text: "Hi!",
 			document: args.document,
 			mutated: false,
+			usage: createTurnUsageAccumulator().snapshot(),
 		}));
 		const s = createSession("proj_text_only");
 		const result = await runChat("proj_text_only", s.id, "hello", stubConfig());
@@ -250,7 +310,12 @@ describe("runChat tool loop", () => {
 			args.sink.thinking("concluding.");
 			args.sink.toolStart("addTrim", { startSec: 1, endSec: 2 });
 			args.sink.toolEnd("addTrim", true, "added trim 0:01.0 – 0:02.0");
-			return { text: "Done.", document: args.document, mutated: true };
+			return {
+				text: "Done.",
+				document: args.document,
+				mutated: true,
+				usage: createTurnUsageAccumulator().snapshot(),
+			};
 		});
 
 		const sink = {
@@ -294,7 +359,12 @@ describe("runChat tool loop", () => {
 		invokeMock.mockReset();
 		invokeMock.mockImplementationOnce(async (args) => {
 			args.sink.error("Upstream 404 404 Page not found");
-			return { text: "", document: args.document, mutated: false };
+			return {
+				text: "",
+				document: args.document,
+				mutated: false,
+				usage: createTurnUsageAccumulator().snapshot(),
+			};
 		});
 		const sinkErr = {
 			text: (delta: string) => fixture.events.push({ kind: "text", payload: delta }),
@@ -326,7 +396,7 @@ describe("runChat tool loop", () => {
 
 // ── D-CONSENT ───────────────────────────────────────────────────────────────
 //
-// `allowAgentEdits` is offered in Settings as "Project edits — when off, the
+// `allowAgentEdits` is offered in Settings as "Agent edits — when off, the
 // agent must ask before changing the timeline". `runChat` computed
 // `const editsAllowed = config.allowAgentEdits !== false;` and then, twenty
 // lines later, `void editsAllowed;`. That was every use of it: it reached
@@ -361,6 +431,7 @@ describe("allowAgentEdits reaches the agent", () => {
 			text: "I went ahead and cut them.",
 			document: args.document,
 			mutated: true,
+			usage: createTurnUsageAccumulator().snapshot(),
 		}));
 		const session = createSession("proj_consent_belt");
 		const result = await runChat(
@@ -380,6 +451,7 @@ describe("allowAgentEdits reaches the agent", () => {
 			text: "Cut them.",
 			document: args.document,
 			mutated: true,
+			usage: createTurnUsageAccumulator().snapshot(),
 		}));
 		const session = createSession("proj_consent_allowed");
 		const result = await runChat(
@@ -390,5 +462,101 @@ describe("allowAgentEdits reaches the agent", () => {
 			fixtureDocument(),
 		);
 		expect(result.document).toBeDefined();
+	});
+});
+
+describe("stopped chat history", () => {
+	it("passes the signal through, persists partial replies and tools, and keeps the session usable", async () => {
+		const { mkdtemp, rm } = await import("node:fs/promises");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const { configureChatPersistence, flushChatPersistence, selectSession } = await import(
+			"./chat-service"
+		);
+		const root = await mkdtemp(join(tmpdir(), "openscreen-stop-history-"));
+		try {
+			configureChatPersistence(root);
+			const controller = new AbortController();
+			const sink = { text: vi.fn(), error: vi.fn(), document: vi.fn() };
+			invokeMock.mockImplementationOnce(async (args) => {
+				expect(args.signal).toBe(controller.signal);
+				args.sink.text("Partial reply");
+				args.sink.toolEnd("addTrim", true, "Kept trim");
+				controller.abort();
+				args.sink.error("AbortError");
+				args.sink.text("Late");
+				return {
+					text: "Partial reply",
+					document: args.document,
+					mutated: true,
+					cancelled: true,
+					usage: {
+						inputTokens: 20,
+						outputTokens: 5,
+						totalTokens: 25,
+						modelCallCount: 2,
+						countedCallCount: 1,
+						status: "partial",
+					},
+				};
+			});
+			const session = createSession("stop_history");
+			const result = await runChat(
+				"stop_history",
+				session.id,
+				"cut",
+				stubConfig(),
+				fixtureDocument(),
+				sink,
+				{ signal: controller.signal },
+			);
+			expect(result).toMatchObject({
+				success: true,
+				cancelled: true,
+				assistantMessage: {
+					content: "Partial reply",
+					usage: { totalTokens: 25, status: "partial" },
+					durationMs: expect.any(Number),
+					stopped: true,
+					toolCalls: [{ name: "addTrim", summary: "Kept trim" }],
+				},
+			});
+			expect(result.userMessageCheckpointId).toBeDefined();
+			expect(sink.error).not.toHaveBeenCalled();
+			expect(sink.text).toHaveBeenCalledOnce();
+			await flushChatPersistence();
+			configureChatPersistence(root);
+			const stored = selectSession("stop_history", session.id)!;
+			expect(stored.messages[1]).toMatchObject({
+				stopped: true,
+				content: "Partial reply",
+				usage: { totalTokens: 25, status: "partial" },
+				durationMs: expect.any(Number),
+			});
+			expect(stored.messages[0].checkpointId).toBeNull();
+			await runChat("stop_history", session.id, "continue", stubConfig(), fixtureDocument());
+			expect(selectSession("stop_history", session.id)?.messages).toHaveLength(4);
+			await flushChatPersistence();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("stores an explicit stopped assistant even when stopped before any text", async () => {
+		invokeMock.mockImplementationOnce(async (args) => ({
+			text: "",
+			document: args.document,
+			mutated: false,
+			usage: createTurnUsageAccumulator().snapshot(),
+			cancelled: true,
+		}));
+		const session = createSession("stop_before_text");
+		const result = await runChat("stop_before_text", session.id, "hello", stubConfig());
+		expect(result).toMatchObject({
+			success: true,
+			cancelled: true,
+			assistantMessage: { content: "", stopped: true },
+		});
+		expect(result.error).toBeUndefined();
 	});
 });

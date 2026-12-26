@@ -1,23 +1,44 @@
 {
+	"precise": {
+		"changed": "窗口布局与预设不同，请检查侧栏和选区，或重新框选。",
+		"proceed": "仍然录制该区域",
+		"border": "录制边框",
+		"preview": "选区实时预览",
+		"live": "窗口布局可能已变化，录制仍在继续。请检查侧栏和选区。",
+		"dismiss": "知道了",
+		"ratio": "锁定比例",
+		"free": "自由比例",
+		"presets": "窗口预设",
+		"name": "预设名称",
+		"save": "保存",
+		"remove": "删除",
+		"confirmRemove": "确认删除",
+		"presetError": "请用未占用的名称，可用文字、数字和空格。如果仍失败，请检查预设文件。",
+		"mismatch": "窗口尺寸不同，请重新框选。"
+	},
+	"floatingCamera": {
+		"title": "摄像头预览",
+		"show": "显示摄像头预览",
+		"hide": "隐藏摄像头预览",
+		"smaller": "缩小预览",
+		"larger": "放大预览"
+	},
 	"tooltips": {
-		"hideHUD": "隐藏控制面板",
-		"hideHUDTip": "隐藏控制面板。可从托盘图标重新显示。",
+		"hideHUD": "隐藏录制栏",
+		"hideHUDTip": "隐藏录制栏，可通过系统托盘图标重新显示",
 		"closeApp": "最小化到托盘",
-		"expandHUD": "展开控制条",
-		"collapseHUD": "收起为悬浮按钮",
-		"restartRecording": "删除此录制并重新开始",
-		"cancelRecording": "停止并删除此录制",
+		"restartRecording": "删除本次录制并重新开始",
+		"cancelRecording": "停止录制并删除本次录制内容",
 		"pauseRecording": "暂停录制",
 		"resumeRecording": "继续录制",
-		"useVerticalTray": "使用竖向托盘",
-		"useHorizontalTray": "使用横向托盘",
+		"useVerticalTray": "切换为竖向录制栏",
+		"useHorizontalTray": "切换为横向录制栏",
 		"changeSource": "选择其他屏幕或窗口",
 		"systemAudio": "系统音频：录制电脑播放的声音",
 		"microphone": "麦克风：录制语音",
-		"camera": "摄像头：录制为单独图层，可在编辑器中移动",
-		"openStudio": "打开工作室：录制内容的编辑器",
-		"addMarker": "添加标记（Ctrl+Alt+M）",
-		"openNotes": "打开笔记：录制时阅读的文字",
+		"camera": "摄像头：单独录制摄像头画面，可在编辑器中调整位置",
+		"openStudio": "打开工作室，编辑录制内容",
+		"openNotes": "打开笔记，查看录制时需要阅读的文字",
 		"openNotesPlaceholder": "在此输入笔记...",
 		"notesToolbar": {
 			"bold": "加粗",
@@ -36,8 +57,11 @@
 			"decreaseFontSize": "减小字体",
 			"increaseFontSize": "增大字体",
 			"mirror": "水平镜像",
-			"mirrorTip": "水平翻转文字，以便在镜子中阅读"
-		}
+			"mirrorTip": "左右翻转文字，便于通过镜面阅读"
+		},
+		"addMarker": "添加标记（Ctrl+Alt+M）",
+		"collapseHUD": "收起为悬浮按钮",
+		"expandHUD": "展开控制条"
 	},
 	"audio": {
 		"systemAudio": "系统音频",
@@ -57,10 +81,14 @@
 	},
 	"cursor": {
 		"name": "可编辑光标",
-		"editableTip": "可编辑光标：单独录制，可在编辑器中修改样式并使用自动缩放",
-		"systemTip": "系统光标：真实光标，直接录进视频。无法修改样式，没有自动缩放。"
+		"editableTip": "可编辑光标：单独记录光标，可在编辑器中修改样式并使用自动缩放",
+		"systemTip": "系统光标：直接录制到视频中，无法修改样式或使用自动缩放"
 	},
 	"sourceSelector": {
+		"noThumbnail": "预览不可用",
+		"restorePreview": "还原并预览",
+		"restoreWindow": "窗口已最小化，请还原后刷新",
+		"noWindows": "没有可用窗口，请打开或还原目标窗口后刷新。",
 		"loading": "正在加载源...",
 		"screens": "屏幕 ({{count}})",
 		"windows": "窗口 ({{count}})",
@@ -68,16 +96,16 @@
 		"emptyDescription": "如果您刚刚授予了屏幕录制权限，请重新加载此选择器。在 macOS 上，您可能需要重新打开 OpenScreen。",
 		"loadFailedDescription": "OpenScreen 无法加载采集源。请重新加载此选择器并重试。",
 		"defaultSourceName": "屏幕",
-		"windowCrop": "框选窗口区域",
 		"windowHint": "在预览里拖动框选。可移动或遮挡窗口，最小化、关闭或调整大小会结束并保存。",
-		"windowAudio": "开启系统音频时，仅录此应用及其子进程的声音",
-		"selectRegion": "自定义区域"
+		"selectRegion": "自定义区域",
+		"windowCrop": "框选窗口区域",
+		"windowAudio": "开启系统音频时，仅录此应用及其子进程的声音"
 	},
 	"recording": {
-		"selectSource": "请选择要录制的源",
-		"systemPicker": "系统将询问要共享的内容",
+		"selectSource": "选择要录制的屏幕或窗口",
+		"systemPicker": "系统将提示你选择要共享的内容",
 		"start": "开始录制",
-		"stop": "停止并保存录制",
+		"stop": "停止录制并保存",
 		"saving": "正在保存..."
 	},
 	"language": "语言",
@@ -95,29 +123,29 @@
 		"dontShowAgain": "不再提示"
 	},
 	"deviceSettings": {
-		"noticeOpacity": "提示透明度",
-		"noticeOpacityHigh": "不透明",
-		"noticeOpacityMedium": "半透明",
-		"noticeOpacityLow": "很淡",
 		"title": "设备设置",
 		"close": "关闭",
 		"micLevel": "输入音量",
-		"micHint": "说话以测试麦克风",
+		"micHint": "说话试试，检查麦克风是否正常",
 		"noMicrophones": "未找到麦克风",
 		"preview": "预览",
 		"previewUnavailable": "预览不可用",
 		"about": "关于",
 		"version": "版本 {{version}}",
 		"checkingForUpdates": "正在检查…",
+		"noticeOpacity": "提示透明度",
 		"afterRecording": "录屏结束后",
-		"afterRecordingEdit": "直接进入编辑器",
-		"afterRecordingAsk": "极简模式：弹框选择保存或编辑",
-		"minimalModeHint": "极简模式不打开编辑器：选择保存后，录制文件会在文件夹中显示，悬浮条继续保留，可直接再录一条；不需要时自己点关闭即可。",
-		"stopAfter": "本次定时保存 · 时 / 分 / 秒（全零关闭）",
+		"noticeOpacityLow": "很淡",
 		"recordStart": "开始录制",
+		"stopAfter": "本次定时保存 · 时 / 分 / 秒（全零关闭）",
 		"recordStartStandard": "先选窗口，再 3-2-1 倒计时",
+		"afterRecordingEdit": "直接进入编辑器",
+		"noticeOpacityHigh": "不透明",
 		"recordStartInstant": "极速录屏：点一下立即开始",
-		"instantRecordHint": "极速录屏跳过选择窗口和倒计时：直接录制当前选中的画面（未选择时用主显示器）并立即开始。"
+		"afterRecordingAsk": "极简模式：弹框选择保存或编辑",
+		"noticeOpacityMedium": "半透明",
+		"instantRecordHint": "极速录屏跳过选择窗口和倒计时：直接录制当前选中的画面（未选择时用主显示器）并立即开始。",
+		"minimalModeHint": "极简模式不打开编辑器：选择保存后，录制文件会在文件夹中显示，悬浮条继续保留，可直接再录一条；不需要时自己点关闭即可。"
 	},
 	"permissions": {
 		"title": "OpenScreen 需要一些权限",
@@ -176,7 +204,7 @@
 	},
 	"regionSelector": {
 		"hint": "按住鼠标拖动，框选要录制的区域；松开后可确认，Esc 取消",
-		"confirm": "录制该区域",
-		"cancel": "取消"
+		"cancel": "取消",
+		"confirm": "录制该区域"
 	}
 }

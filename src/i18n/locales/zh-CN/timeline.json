@@ -1,67 +1,19 @@
 {
-	"cameraMotion": {
-		"title": "摄像头运动",
-		"positionX": "水平位置",
-		"positionY": "垂直位置",
-		"size": "大小",
-		"roundness": "圆角",
-		"opacity": "不透明度",
-		"toPip": "回到画中画",
-		"toFullscreen": "切换为全屏",
-		"easing": "缓动"
-	},
-	"screenMotion": {
-		"title": "屏幕运镜",
-		"positionX": "水平位置",
-		"positionY": "垂直位置",
-		"scale": "缩放",
-		"rotationX": "俯仰 (X)",
-		"rotationY": "偏转 (Y)",
-		"rotationZ": "翻滚 (Z)",
-		"easing": "缓动",
-		"focus": {
-			"title": "聚焦",
-			"shape": "形状",
-			"angle": "角度",
-			"size": "清晰区域",
-			"softness": "羽化",
-			"dimming": "压暗",
-			"target": "中心",
-			"centerX": "水平中心",
-			"centerY": "垂直中心"
-		},
-		"transform": {
-			"title": "变换"
-		}
-	},
-	"easingNames": {
-		"linear": "线性",
-		"quadratic": "二次",
-		"cubic": "三次",
-		"quintic": "五次",
-		"spring": "弹簧"
-	},
-	"marker": {
-		"seek": "跳转到标记 {{time}}",
-		"edit": "重命名标记",
-		"delete": "删除标记",
-		"labelPlaceholder": "标记备注"
-	},
 	"buttons": {
-		"addZoom": "在当前时间添加缩放",
-		"autoFocusAll": "所有缩放的自动对焦",
-		"autoFocusAllTip": "所有缩放都跟随光标。关：每个缩放的对焦由你选择。",
-		"clearTimeline": "移除所有缩放、剪辑、速度、标注和全屏摄像头。片段、音频和字幕会保留。",
-		"addTrim": "添加剪辑：在当前时间移除一段视频",
-		"split": "分割",
-		"addAnnotation": "在当前时间添加文字、箭头、图片或模糊",
-		"addSpeed": "在当前时间添加速度变化",
+		"addZoom": "在当前时间添加缩放效果",
+		"autoFocusAll": "所有缩放自动对焦",
+		"autoFocusAllTip": "开启后，所有缩放效果自动跟随光标；关闭后，可分别设置对焦位置",
+		"clearTimeline": "清除所有缩放、删减区间、变速、标注和全屏摄像头效果，保留视频片段、音频和字幕",
+		"addTrim": "在当前时间添加删减区间，移除这段视频",
+		"addAnnotation": "在当前时间添加文字、箭头、图片或模糊效果",
+		"addSpeed": "在当前时间添加变速效果",
 		"addCameraFullscreen": "添加全屏摄像头：在当前时间全屏显示摄像头",
-		"addScreenMotion": "添加屏幕运镜：在当前时间移动屏幕"
+		"addScreenMotion": "添加屏幕运镜：在当前时间移动屏幕",
+		"split": "分割"
 	},
 	"hints": {
 		"pressZoom": "按 {{key}} 添加缩放",
-		"pressTrim": "按 {{key}} 添加剪辑",
+		"pressTrim": "按 {{key}} 添加删减区间",
 		"pressAnnotation": "按 {{key}} 添加标注",
 		"pressAudio": "按 {{audioKey}} 添加音频，按 {{voiceoverKey}} 录制配音",
 		"pressSpeed": "按 {{key}} 添加速度",
@@ -73,16 +25,25 @@
 		"panTip": "滚动时间轴",
 		"zoom": "缩放",
 		"zoomTip": "缩放时间轴",
-		"trim": "剪辑",
+		"trim": "删减区间",
 		"speed": "速度",
 		"zoomItem": "缩放 {{index}}",
-		"trimItem": "剪辑 {{index}}",
+		"trimItem": "删减区间 {{index}}",
 		"speedItem": "速度 {{index}}",
 		"annotationItem": "标注",
 		"imageItem": "图片",
 		"emptyText": "空文本",
 		"cameraFullscreen": "全屏摄像头",
 		"cameraFullscreenItem": "全屏摄像头 {{index}}"
+	},
+	"trails": {
+		"zoomIn": "放大过程：画面在缩放开始前逐渐放大",
+		"zoomOut": "缩小过程：画面在缩放结束后逐渐恢复",
+		"zoomInCut": "删减区间移除了放大过程中的 {{seconds}} 秒，导出时画面会在剪切处跳变",
+		"zoomOutCut": "删减区间移除了缩小过程中的 {{seconds}} 秒，导出时画面会在剪切处跳变",
+		"zoomInJunction": "片段衔接处移除了放大过程的 {{seconds}} 秒。导出时画面会在衔接处跳变。",
+		"zoomOutJunction": "片段衔接处移除了缩小过程的 {{seconds}} 秒。导出时画面会在衔接处跳变。",
+		"pan": "平移：画面直接移到下一个缩放"
 	},
 	"emptyState": {
 		"noVideo": "未加载视频",
@@ -100,8 +61,8 @@
 		"noDwellMomentsDescription": "请尝试在重要操作上进行较慢光标停留的录制。",
 		"noAutoZoomSlots": "无可用的自动缩放位置",
 		"noAutoZoomSlotsDescription": "检测到的停留点与现有缩放区域重叠。",
-		"cannotPlaceTrim": "无法在此处放置剪辑",
-		"trimExistsAtLocation": "此位置已存在剪辑或没有足够的空间。",
+		"cannotPlaceTrim": "无法在此处添加删减区间",
+		"trimExistsAtLocation": "此处已有删减区间，或没有足够的空间",
 		"cannotPlaceSpeed": "无法在此处放置速度",
 		"speedExistsAtLocation": "此位置已存在速度区域或没有足够的空间。",
 		"cannotPlaceCameraFullscreen": "无法在此处放置全屏摄像头",
@@ -121,8 +82,8 @@
 		"arrangeClips": "排列片段",
 		"arrangeClipsHint": "拖动下方片段以重新排序，或拖入新片段",
 		"newAnnotation": "标注",
-		"dragToReorderHint": "拖动可重新排序。双击可更改起点和终点。",
-		"editInOutPoints": "编辑入点/出点",
+		"dragToReorderHint": "拖动调整顺序，双击调整片段起止时间",
+		"editInOutPoints": "调整片段起止时间",
 		"deleteClip": "删除片段",
 		"dropToAdd": "拖放以添加到时间轴",
 		"importRecordingFirst": "请先导入录制内容",
@@ -138,7 +99,7 @@
 		"smartCutsNoSpeech": "未检测到语音",
 		"smartCutsFailed": "转录失败 — 请在“媒体”中重试",
 		"addAudioTooltip": "添加音频",
-		"addedWord": "已添加的词：“{{word}}” — 背后没有声音"
+		"addedWord": "手动添加的文字：“{{word}}”，没有对应音频"
 	},
 	"audio": {
 		"addVoiceover": "添加配音",
@@ -149,18 +110,90 @@
 		"importFileHint": "导入音乐或音频文件",
 		"recording": "正在录制",
 		"recordingHint": "跟着视频讲解 — 录制时视频会继续播放",
+		"pause": "暂停",
+		"resume": "继续",
+		"paused": "已暂停",
+		"pausedHint": "录音和视频已暂停，点击“继续”接着录制。",
 		"stop": "停止",
 		"micDenied": "麦克风访问被拒绝",
 		"recordingUnavailable": "此处无法录音",
+		"emptyRecording": "未录制到音频。请在设备设置中检查麦克风，然后重试。",
 		"saveFailed": "无法保存录音",
 		"importFailed": "无法导入音频文件"
 	},
-	"focusShapes": {
-		"radial": "聚光",
-		"linear": "光带"
+	"tracks": {
+		"annotation": "注释图层 {{index}}",
+		"dragHint": "左右拖动以调整时间。上下拖动以切换图层；上方图层显示在前面。"
+	},
+	"layouts": {
+		"title": "布局",
+		"changeHere": "在此更改布局",
+		"wholeVideo": "整个视频",
+		"sharedSettings": "摄像头设置 · 整个视频",
+		"fromUntil": "{{start}} 至 {{end}}",
+		"noCamera": "此片段没有摄像头，仅显示屏幕。",
+		"removeChange": "移除此更改",
+		"moveBoundary": "移动 {{time}} 处的更改",
+		"picture-in-picture": "画中画",
+		"dual-frame": "并排",
+		"vertical-stack": "上下排列",
+		"camera-only": "仅摄像头",
+		"no-webcam": "仅屏幕"
+	},
+	"cameraMotion": {
+		"toFullscreen": "切换为全屏",
+		"toPip": "回到画中画",
+		"size": "大小",
+		"opacity": "不透明度",
+		"positionX": "水平位置",
+		"roundness": "圆角",
+		"positionY": "垂直位置",
+		"title": "摄像头运动",
+		"easing": "缓动"
+	},
+	"screenMotion": {
+		"focus": {
+			"target": "中心",
+			"shape": "形状",
+			"angle": "角度",
+			"softness": "羽化",
+			"centerX": "水平中心",
+			"title": "聚焦",
+			"centerY": "垂直中心",
+			"dimming": "压暗",
+			"size": "清晰区域"
+		},
+		"transform": {
+			"title": "变换"
+		},
+		"positionY": "垂直位置",
+		"title": "屏幕运镜",
+		"positionX": "水平位置",
+		"rotationZ": "翻滚 (Z)",
+		"rotationX": "俯仰 (X)",
+		"rotationY": "偏转 (Y)",
+		"easing": "缓动",
+		"scale": "缩放"
+	},
+	"easingNames": {
+		"cubic": "三次",
+		"linear": "线性",
+		"quintic": "五次",
+		"spring": "弹簧",
+		"quadratic": "二次"
+	},
+	"marker": {
+		"labelPlaceholder": "标记备注",
+		"delete": "删除标记",
+		"seek": "跳转到标记 {{time}}",
+		"edit": "重命名标记"
 	},
 	"focusTargets": {
-		"animation": "跟随运镜",
-		"fixed": "固定位置"
+		"fixed": "固定位置",
+		"animation": "跟随运镜"
+	},
+	"focusShapes": {
+		"linear": "光带",
+		"radial": "聚光"
 	}
 }

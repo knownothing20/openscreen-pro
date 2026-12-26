@@ -9,6 +9,8 @@ import {
 } from "@/components/video-editor/projectPersistence";
 import { useScreenRecorder } from "@/hooks/useScreenRecorder";
 import type { CliRecordRequest } from "@/lib/cliContracts";
+import { pickRecordingSource } from "@/lib/cliSourcePick";
+import { portalOwnsSourceSelection } from "@/lib/nativeLinuxRecording";
 import { DEFAULT_PROJECT_APPEARANCE } from "@/lib/projectDefaults";
 
 type Phase = "init" | "recording" | "stopping" | "done";
@@ -19,34 +21,14 @@ async function pickSource(request: CliRecordRequest): Promise<ProcessedDesktopSo
 		thumbnailSize: { width: 32, height: 18 },
 	});
 
-	if (request.windowTitle) {
-		const needle = request.windowTitle.toLowerCase();
-		const match = sources.find(
-			(source) => source.id.startsWith("window:") && source.name.toLowerCase().includes(needle),
-		);
-		if (!match) {
-			const windows = sources
-				.filter((s) => s.id.startsWith("window:"))
-				.map((s) => `  - ${s.name}`)
-				.join("\n");
-			throw new Error(
-				`No window title contains "${request.windowTitle}". Open windows:\n${windows}`,
-			);
-		}
-		return match;
-	}
-
-	const screens = sources.filter((source) => source.id.startsWith("screen:"));
-	const screen = screens[request.displayIndex];
-	if (!screen) {
-		throw new Error(
-			`Display index ${request.displayIndex} not found (${screens.length} screen(s) available)`,
-		);
-	}
-	return screen;
+	return pickRecordingSource(sources, request);
 }
 
-async function resolveMicDeviceId(deviceNameFilter: string | null): Promise<{
+/** The microphone or camera whose label contains `deviceNameFilter`; none asked = the default. */
+async function resolveDeviceId(
+	kind: "audioinput" | "videoinput",
+	deviceNameFilter: string | null,
+): Promise<{
 	deviceId: string | undefined;
 	deviceName: string | undefined;
 }> {
@@ -55,7 +37,9 @@ async function resolveMicDeviceId(deviceNameFilter: string | null): Promise<{
 	// Labels require an active permission grant; a short-lived stream unlocks them.
 	let probeStream: MediaStream | null = null;
 	try {
-		probeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+		probeStream = await navigator.mediaDevices.getUserMedia(
+			kind === "audioinput" ? { audio: true } : { video: true },
+		);
 	} catch {
 		// Enumeration below may still work with empty labels.
 	}
@@ -63,14 +47,15 @@ async function resolveMicDeviceId(deviceNameFilter: string | null): Promise<{
 		const devices = await navigator.mediaDevices.enumerateDevices();
 		const needle = deviceNameFilter.toLowerCase();
 		const match = devices.find(
-			(device) => device.kind === "audioinput" && device.label.toLowerCase().includes(needle),
+			(device) => device.kind === kind && device.label.toLowerCase().includes(needle),
 		);
 		if (!match) {
 			const labels = devices
-				.filter((d) => d.kind === "audioinput" && d.label)
+				.filter((d) => d.kind === kind && d.label)
 				.map((d) => `  - ${d.label}`)
 				.join("\n");
-			throw new Error(`No microphone label contains "${deviceNameFilter}". Devices:\n${labels}`);
+			const what = kind === "audioinput" ? "microphone" : "camera";
+			throw new Error(`No ${what} label contains "${deviceNameFilter}". Devices:\n${labels}`);
 		}
 		return { deviceId: match.deviceId, deviceName: match.label };
 	} finally {
@@ -78,11 +63,37 @@ async function resolveMicDeviceId(deviceNameFilter: string | null): Promise<{
 	}
 }
 
+/**
+ * The camera the user picked in OpenScreen, while it is still connected: what `camera` with no
+ * name records. A system has no default camera, and the first one listed is often a virtual
+ * camera that delivers nothing. With none picked, or the picked one gone, the default.
+ */
+async function usersCamera(): Promise<{
+	deviceId: string | undefined;
+	deviceName: string | undefined;
+}> {
+	const prefs = await window.electronAPI.getRecordingPrefs?.().catch(() => null);
+	const id = prefs?.camDeviceId;
+	const name = prefs?.camDeviceName;
+	if (!id && !name) return { deviceId: undefined, deviceName: undefined };
+	// Ids are listed without a permission grant, labels only with one: the id comes first.
+	const cameras = (await navigator.mediaDevices.enumerateDevices()).filter(
+		(device) => device.kind === "videoinput",
+	);
+	const match =
+		cameras.find((device) => id && device.deviceId === id) ??
+		cameras.find((device) => name && device.label === name);
+	return match
+		? { deviceId: match.deviceId, deviceName: match.label || name || undefined }
+		: { deviceId: undefined, deviceName: undefined };
+}
+
 /** A minimal .openscreen project referencing the finished recording, with all
  * editor settings at their defaults — ready for `openscreen export` or the GUI. */
 function buildDefaultProject(session: {
 	screenVideoPath: string;
 	webcamVideoPath?: string;
+	webcamOffsetMs?: number;
 	cursorCaptureMode?: string;
 }) {
 	return {
@@ -90,11 +101,22 @@ function buildDefaultProject(session: {
 		media: {
 			screenVideoPath: session.screenVideoPath,
 			...(session.webcamVideoPath ? { webcamVideoPath: session.webcamVideoPath } : {}),
+			...(session.webcamVideoPath && session.webcamOffsetMs !== undefined
+				? { webcamOffsetMs: session.webcamOffsetMs }
+				: {}),
 			...(session.cursorCaptureMode ? { cursorCaptureMode: session.cursorCaptureMode } : {}),
 		},
 		// A new project: it takes the current default format rather than the v2 reading of none.
 		editor: normalizeProjectEditor({ aspectRatio: DEFAULT_PROJECT_APPEARANCE.aspectRatio }),
 	};
+}
+
+/** Advice the caller can act on, for the one failure that names a cursor limitation. The
+ * matched wording is the PipeWire helper's, typed and stable, so it cannot misfire. */
+function withCursorRetryHint(message: string): string {
+	return /advertise METADATA cursor mode/.test(message)
+		? `${message} Retry with "cursor": "system" to record with the system cursor baked in.`
+		: message;
 }
 
 export function CliRecordRunner() {
@@ -164,19 +186,28 @@ export function CliRecordRunner() {
 				}
 				requestRef.current = request;
 
-				const source = await pickSource(request);
-				const selected = await window.electronAPI.selectSource(source, { persist: false });
-				if (!selected) {
-					throw new Error(
-						`Recording source "${source.name}" (${source.id}) is no longer available. ` +
-							"Re-list sources with `openscreen sources` and pick one that is currently shared.",
+				// The native Linux helper asks the portal to choose a source. Enumerating
+				// Chromium sources first opens a redundant picker and can return no screens.
+				if (await portalOwnsSourceSelection(window.electronAPI)) {
+					window.electronAPI.cliLog(
+						"info",
+						"Recording source: chosen in the system picker (--display and --window do not apply)",
 					);
+				} else {
+					const source = await pickSource(request);
+					const selected = await window.electronAPI.selectSource(source, { persist: false });
+					if (!selected) {
+						throw new Error(
+							`Recording source "${source.name}" (${source.id}) is no longer available. ` +
+								"Re-list sources with `openscreen sources` and pick one that is currently shared.",
+						);
+					}
+					window.electronAPI.cliLog("info", `Recording source: ${selected.name}`);
 				}
-				window.electronAPI.cliLog("info", `Recording source: ${selected.name}`);
 
 				setMicrophoneEnabled(Boolean(request.mic));
 				if (request.mic) {
-					const mic = await resolveMicDeviceId(request.micDevice);
+					const mic = await resolveDeviceId("audioinput", request.micDevice);
 					setMicrophoneDeviceId(mic.deviceId);
 					setMicrophoneDeviceName(mic.deviceName);
 					if (mic.deviceName) {
@@ -186,9 +217,26 @@ export function CliRecordRunner() {
 					setMicrophoneDeviceId(undefined);
 					setMicrophoneDeviceName(undefined);
 				}
-				await setWebcamEnabled(false);
-				setWebcamDeviceId(undefined);
-				setWebcamDeviceName(undefined);
+				if (request.camera) {
+					const camera = request.cameraDevice
+						? await resolveDeviceId("videoinput", request.cameraDevice)
+						: await usersCamera();
+					setWebcamDeviceId(camera.deviceId);
+					setWebcamDeviceName(camera.deviceName);
+					// The HUD's own check: access granted, and a camera to open.
+					if (!(await setWebcamEnabled(true))) {
+						throw new Error(
+							"The camera could not be turned on: camera access is denied, or no camera is connected",
+						);
+					}
+					if (camera.deviceName) {
+						window.electronAPI.cliLog("info", `Camera: ${camera.deviceName}`);
+					}
+				} else {
+					await setWebcamEnabled(false);
+					setWebcamDeviceId(undefined);
+					setWebcamDeviceName(undefined);
+				}
 				setSystemAudioEnabled(request.systemAudio);
 				setCursorCaptureMode(request.cursorMode);
 				setStatus("Starting recording…");
@@ -206,7 +254,7 @@ export function CliRecordRunner() {
 		const request = requestReady;
 		if (!request || configuredRef.current || phaseRef.current !== "init") return;
 		const micReady = recorder.microphoneEnabled === Boolean(request.mic);
-		const webcamReady = !recorder.webcamEnabled;
+		const webcamReady = recorder.webcamEnabled === Boolean(request.camera);
 		const systemAudioReady = recorder.systemAudioEnabled === request.systemAudio;
 		const cursorReady = recorder.cursorCaptureMode === request.cursorMode;
 		if (!micReady || !webcamReady || !systemAudioReady || !cursorReady) return;
@@ -215,15 +263,25 @@ export function CliRecordRunner() {
 		phaseRef.current = "recording";
 		void (async () => {
 			try {
-				await startRecordingImmediately();
-				// The hook reports start failures via toast/console, not by
-				// rejecting — without a deadline a failed start would hang the
-				// CLI forever.
+				const outcome = await startRecordingImmediately();
+				// The recorder already knows why: report its reason now, not a guessing deadline.
+				if (outcome.kind !== "started") {
+					// The camera effect may have failed the run already (#1303); its error won.
+					if (phaseRef.current !== "recording") return;
+					await fail(
+						outcome.kind === "cancelled"
+							? new Error("The screen-share picker was dismissed")
+							: new Error(withCursorRetryHint(outcome.message)),
+					);
+					return;
+				}
+				// Started, but `recording` may not have reached this render yet; if it never
+				// does, that is a wiring defect, not a slow capture.
 				setTimeout(() => {
 					if (recordingStartedAtRef.current === null && phaseRef.current === "recording") {
 						void fail(
 							new Error(
-								"Recording did not start within 30s — see stderr for the underlying capture error",
+								"The recording start reported success but the recording state never confirmed it",
 							),
 						);
 					}
@@ -240,9 +298,28 @@ export function CliRecordRunner() {
 		recorder.cursorCaptureMode,
 	]);
 
+	// A camera that cannot be opened (held by another app, OpenScreen's own HUD among them on
+	// Linux, or unplugged) turns itself back off in the recorder, which then records without it.
+	// A take asked to have the camera fails instead of reporting success without it (#1303).
+	// biome-ignore lint/correctness/useExhaustiveDependencies: fail is stable
+	useEffect(() => {
+		if (!requestReady?.camera || recorder.webcamEnabled) return;
+		if (phaseRef.current === "done" || recordingStartedAtRef.current !== null) return;
+		void fail(
+			new Error(
+				"The camera could not be opened: another app is using it (OpenScreen itself, when it is running), or it was disconnected",
+			),
+		);
+	}, [requestReady, recorder.webcamEnabled]);
+
 	// Recording state transitions: report start and arm the duration timer.
 	useEffect(() => {
 		const request = requestRef.current;
+		// The take failed while its capture was starting: stop it, nobody is waiting for it.
+		if (recording && phaseRef.current === "done" && recordingStartedAtRef.current === null) {
+			toggleRecordingRef.current();
+			return;
+		}
 		if (recording && recordingStartedAtRef.current === null) {
 			recordingStartedAtRef.current = Date.now();
 			setStatus("Recording…");
@@ -303,6 +380,7 @@ export function CliRecordRunner() {
 					success: true,
 					screenVideoPath: session.screenVideoPath,
 					webcamVideoPath: session.webcamVideoPath,
+					webcamOffsetMs: session.webcamOffsetMs,
 					cursorDataPath: `${session.screenVideoPath}.cursor.json`,
 					durationMs,
 					...(request?.projectOut ? { projectData: buildDefaultProject(session) } : {}),

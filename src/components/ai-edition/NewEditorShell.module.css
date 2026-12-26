@@ -2187,6 +2187,11 @@ textarea.control {
 	gap: 20px;
 	overflow: auto;
 }
+/* A sibling of the body, not inside it: when the card hits its max-height only the body
+   shrinks and scrolls (a scroll container's flex minimum is 0, this one's is its content). */
+.modalFoot {
+	padding: 0 24px 24px;
+}
 
 .btn {
 	height: 34px;
@@ -2270,6 +2275,8 @@ textarea.control {
    on it, the timeline's clip card (.tlClip's candy recipe) for the range the trim keeps. */
 .editClipTrack {
 	position: relative;
+	cursor: pointer;
+	touch-action: none;
 	height: 32px;
 	flex-shrink: 0;
 	border-radius: var(--r-sm);
@@ -2318,6 +2325,18 @@ textarea.control {
 .editClipGrip[data-edge="start"]::before { left: 9px; }
 .editClipGrip[data-edge="end"]::before { right: 9px; }
 .editClipGrip:hover::before { transform: scaleY(1.25); }
+/* The preview's playhead: the timeline's line, over the range, and never in the way of a grab. */
+.editClipPlayhead {
+	position: absolute;
+	top: -4px;
+	bottom: -4px;
+	width: 2px;
+	margin-left: -1px;
+	border-radius: 1px;
+	background: var(--playhead);
+	box-shadow: 0 0 8px var(--playhead-glow);
+	pointer-events: none;
+}
 
 /* ─── AI provider settings (axcut parity) ────────────────────────── */
 
@@ -2426,9 +2445,13 @@ textarea.control {
   color: var(--danger);
   border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
 }
-.dangerBtn:hover {
+.dangerBtn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--danger) 22%, transparent);
   color: var(--danger);
+}
+.dangerBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .secondaryBtn {

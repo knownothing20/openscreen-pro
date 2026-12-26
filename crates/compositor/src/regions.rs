@@ -7,10 +7,13 @@
 //! temporel et la géométrie, pas le rendu GPU).
 
 use crate::camera::Follow;
-use crate::cursor::CursorTrack;
-use crate::scene::{SceneCameraFullscreenRegion, SceneFocusEffect, SceneSpeedRegion, SceneZoomRegion};
+use crate::cursor::{CursorTrack, WHOLE_FRAME};
+use crate::scene::{SceneFocusEffect, SceneCameraFullscreenRegion, SceneSpeedRegion, SceneZoomRegion};
 
-/// Quantification commune vidéo/audio : le web retranche exactement 1 ms avant `ceil`.
+/// Quantification commune vidéo/audio, sur UNE grille pour toute la timeline : la frame de sortie
+/// `k` tombe au temps programme `k / fps`, et appartient au span dont l'intervalle programme
+/// `[début, fin)`, décalé de cette marge, la contient. Une frame n'est donc due que s'il reste plus
+/// d'1 ms de programme ; c'est ce qui absorbe l'erreur flottante d'une frontière de span.
 pub const SPEED_FRAME_EPSILON_SEC: f64 = 0.001;
 const MIN_SPEED_SEGMENT_SEC: f64 = 0.0001;
 
@@ -19,16 +22,47 @@ pub struct SpeedSegment {
     pub start_sec: f64,
     pub end_sec: f64,
     pub speed: f64,
+    /// Temps programme continu (secondes de sortie) au début du span.
+    pub output_start_sec: f64,
+    /// Index programme de sa première frame.
+    pub first_frame: u64,
     pub frame_count: u64,
+}
+
+impl SpeedSegment {
+    /// Temps programme continu à la fin du span : le début du suivant, clip suivant compris.
+    pub fn output_end_sec(&self) -> f64 {
+        self.output_start_sec + (self.end_sec - self.start_sec) / self.speed
+    }
+
+    /// Temps source de la `i`-ème frame du span : là où la grille programme le fait tomber, pas
+    /// `début + i·vitesse/fps` — un span ne recommence pas sa cadence à zéro.
+    pub fn source_time(&self, i: u64, fps: f64) -> f64 {
+        let programme_sec = (self.first_frame + i) as f64 / fps;
+        (self.start_sec + (programme_sec - self.output_start_sec) * self.speed).max(self.start_sec)
+    }
+}
+
+/// Frames de la grille dues avant le temps programme `t`.
+fn frames_due(t: f64, fps: f64) -> u64 {
+    ((t - SPEED_FRAME_EPSILON_SEC) * fps).ceil().max(0.0) as u64
 }
 
 /// Découpe toute la fenêtre gardée en spans contigus ; hors région la vitesse vaut 1×.
 /// Les régions sont ordonnées par début et, si un ancien payload en superpose, la première
 /// conserve la portion déjà couverte pour ne jamais émettre deux fois le même temps source.
+///
+/// `output_start_sec` est le temps programme continu où la fenêtre commence : la fin du clip
+/// précédent (`output_end_sec` de son dernier span), 0 pour le premier. Le compte de frames de
+/// chaque span vient de la grille programme, pas d'un arrondi par span : arrondir chaque span
+/// vers le haut ajoutait jusqu'à une frame par span, et l'erreur grossissait avec le nombre de
+/// coupes et de régions (+7 frames sur 14 spans au QA de la v2.1.0). Le total de la timeline
+/// est ainsi celui de sa durée programme, à une frame près, quel que soit le nombre de spans.
 pub fn speed_segments_for_window(
     regions: &[SceneSpeedRegion],
     source_start_sec: f64,
     source_end_sec: f64,
+    output_start_sec: f64,
     fps: f64,
 ) -> Vec<SpeedSegment> {
     if source_end_sec <= source_start_sec || !fps.is_finite() || fps <= 0.0 {
@@ -45,6 +79,7 @@ pub fn speed_segments_for_window(
     });
 
     let mut spans = Vec::new();
+    let mut output_sec = output_start_sec;
     let mut cursor = source_start_sec;
     for region in overlapping {
         let start = region.start_sec.max(source_start_sec).max(cursor);
@@ -56,18 +91,18 @@ pub fn speed_segments_for_window(
             continue;
         }
         if start > cursor {
-            push_speed_segment(&mut spans, cursor, start, 1.0, fps);
+            push_speed_segment(&mut spans, cursor, start, 1.0, &mut output_sec, fps);
         }
         let speed = if region.speed.is_finite() && region.speed > 0.0 {
             region.speed
         } else {
             1.0
         };
-        push_speed_segment(&mut spans, start, end, speed, fps);
+        push_speed_segment(&mut spans, start, end, speed, &mut output_sec, fps);
         cursor = end;
     }
     if cursor < source_end_sec {
-        push_speed_segment(&mut spans, cursor, source_end_sec, 1.0, fps);
+        push_speed_segment(&mut spans, cursor, source_end_sec, 1.0, &mut output_sec, fps);
     }
     spans
 }
@@ -107,9 +142,9 @@ pub fn speed_at(regions: &[SceneSpeedRegion], active_clip_index: usize, t: f64) 
 /// L'export le connaît sans calcul : c'est `frames / out_fps`, le compteur de
 /// `walk_composited_timeline`. La preview n'a pas ce compteur — sa lecture libre avance au pts
 /// du décodeur et le renderer ne pousse un seek qu'en pause — donc elle le RECONSTRUIT depuis
-/// la scène : les frames des clips précédents, puis celles des spans de vitesse du clip actif,
+/// la scène : la fin programme des clips précédents, puis les spans de vitesse du clip actif,
 /// avec les mêmes `speed_segments_for_window` que l'export. Pour un temps source que l'export
-/// vise (`start + k·speed/fps`), `at` rend exactement `(frames avant + k) / fps`.
+/// vise (`SpeedSegment::source_time`), `at` rend exactement `k / fps`, `k` la frame programme.
 ///
 /// Fonction pure du temps source : la même image donne le même temps programme, qu'on y
 /// arrive en lecture ou par un seek. C'est tout ce que l'horloge garantit — pas un intégrateur.
@@ -119,7 +154,7 @@ pub fn speed_at(regions: &[SceneSpeedRegion], active_clip_index: usize, t: f64) 
 /// clips suivants d'autant. Même limite que `outputFrameCount.ts`.
 #[derive(Debug, Clone)]
 pub struct ProgrammeClock {
-    /// Frames de sortie de tous les clips qui précèdent.
+    /// Première frame programme du clip.
     frames_before: u64,
     segments: Vec<SpeedSegment>,
     fps: f64,
@@ -133,7 +168,7 @@ impl ProgrammeClock {
         }
         // Même appartenance que `Scene::for_clip_window` : l'index décide quand il est là,
         // sinon le chevauchement de fenêtre (que `speed_segments_for_window` filtre déjà).
-        let segments_of = |i: usize| {
+        let segments_of = |i: usize, output_start_sec: f64| {
             let clip = &scene.clips[i];
             let regions: Vec<SceneSpeedRegion> = scene
                 .speed_regions
@@ -141,15 +176,24 @@ impl ProgrammeClock {
                 .filter(|r| r.clip_index.map(|c| c == i).unwrap_or(true))
                 .copied()
                 .collect();
-            speed_segments_for_window(&regions, clip.source_start_sec, clip.source_end_sec, fps)
+            speed_segments_for_window(
+                &regions,
+                clip.source_start_sec,
+                clip.source_end_sec,
+                output_start_sec,
+                fps,
+            )
         };
-        let frames_before = (0..clip_index)
-            .flat_map(&segments_of)
-            .map(|s| s.frame_count)
-            .sum();
+        // Les clips précédents, enchaînés comme dans la marche d'export.
+        let mut output_sec = 0.0;
+        for i in 0..clip_index {
+            if let Some(last) = segments_of(i, output_sec).last() {
+                output_sec = last.output_end_sec();
+            }
+        }
         Some(Self {
-            frames_before,
-            segments: segments_of(clip_index),
+            frames_before: frames_due(output_sec, fps),
+            segments: segments_of(clip_index, output_sec),
             fps,
         })
     }
@@ -157,16 +201,17 @@ impl ProgrammeClock {
     /// Temps programme au temps source `source_sec` du clip. Borné à la fenêtre du clip :
     /// avant, le premier frame ; après (ou sous une coupe en fin), le premier du clip suivant.
     pub fn at(&self, source_sec: f64) -> f64 {
-        let mut frames = self.frames_before as f64;
+        let mut frames = self.frames_before;
         for s in &self.segments {
+            let next = s.first_frame + s.frame_count;
             if source_sec < s.end_sec {
-                let k = ((source_sec - s.start_sec).max(0.0) / s.speed * self.fps)
-                    .min(s.frame_count as f64);
-                return (frames + k) / self.fps;
+                let k = (s.output_start_sec + (source_sec - s.start_sec).max(0.0) / s.speed)
+                    * self.fps;
+                return k.clamp(s.first_frame as f64, next as f64) / self.fps;
             }
-            frames += s.frame_count as f64;
+            frames = next;
         }
-        frames / self.fps
+        frames as f64 / self.fps
     }
 }
 
@@ -253,20 +298,23 @@ fn push_speed_segment(
     start_sec: f64,
     end_sec: f64,
     speed: f64,
+    output_sec: &mut f64,
     fps: f64,
 ) {
     let duration = end_sec - start_sec;
     if duration <= MIN_SPEED_SEGMENT_SEC {
         return;
     }
-    let frames = (((duration - SPEED_FRAME_EPSILON_SEC) / speed) * fps)
-        .ceil()
-        .max(0.0) as u64;
+    let output_start_sec = *output_sec;
+    *output_sec += duration / speed;
+    let first_frame = frames_due(output_start_sec, fps);
     spans.push(SpeedSegment {
         start_sec,
         end_sec,
         speed,
-        frame_count: frames,
+        output_start_sec,
+        first_frame,
+        frame_count: frames_due(*output_sec, fps).saturating_sub(first_frame),
     });
 }
 
@@ -279,7 +327,7 @@ const ZOOM_TRANSITION_BASE_S: f32 = 0.6;
 const ZOOM_TRANSITION_PER_LN_S: f32 = 0.55;
 // ω·T du ressort de `ease_spring` : assez haut pour que la fin de fenêtre soit à l'arrêt (1,5 %
 // du pic), assez bas pour ne pas figer la seconde moitié.
-const SPRING_OMEGA_T: f32 = 7.0;
+pub(crate) const SPRING_OMEGA_T: f32 = 7.0;
 // port de `CHAINED_ZOOM_PAN_GAP_MS` / `CONNECTED_ZOOM_PAN_DURATION_MS` (TS).
 const CHAINED_ZOOM_PAN_GAP_S: f32 = 1.5;
 const CONNECTED_ZOOM_PAN_DURATION_S: f32 = 1.0;
@@ -529,7 +577,8 @@ fn camera_for(rotation: &Option<String>) -> Camera {
 
 /// Ce que l'orbite en focus auto lit de la scène : la piste curseur (celle de la parallaxe,
 /// donc `None` curseur masqué, comme à l'export), le recadrage du clip actif dans le repère
-/// normalisé du curseur (`[x0, y0, x1, y1]`) et sa fenêtre source `[début, fin)`.
+/// normalisé du curseur (`[x0, y0, x1, y1]`) et sa fenêtre source `[début, fin)`. Le zoom à plat
+/// en focus auto lit le même recadrage (`resolve_focus`), avec sa propre piste.
 #[derive(Clone, Copy)]
 pub struct CameraFrame<'a> {
     pub track: Option<&'a CursorTrack>,
@@ -541,7 +590,7 @@ impl CameraFrame<'static> {
     /// Sans piste : la caméra vise le centre, à sa pose de repos.
     pub const NONE: CameraFrame<'static> = CameraFrame {
         track: None,
-        crop: [0.0, 0.0, 1.0, 1.0],
+        crop: WHOLE_FRAME,
         window: [f32::NEG_INFINITY, f32::INFINITY],
     };
 }
@@ -721,10 +770,14 @@ pub fn arrow_local_geometry(
 /// Focus effectif d'une région à `t` : sa position fixe, sauf en mode "auto" où elle suit la
 /// télémétrie curseur (port de `getResolvedFocus`, sans le clamp — le crop-window de
 /// `compositor.rs` clampe déjà après coup, cf. `su0.clamp(...)`, donc redondant ici).
+///
+/// Le focus se lit dans le recadrage `crop` du clip actif (`screen_source_rect`) : le suivi auto
+/// y ramène donc la piste, qui est dans le repère de l'image entière.
 fn resolve_focus(
     region: &SceneZoomRegion,
     t: f32,
     cursor: Option<&CursorTrack>,
+    crop: [f32; 4],
     clock: &ScreenClock,
 ) -> [f32; 2] {
     // Sous la caméra réelle, le cadrage vient de sa visée (`orbit_at`), en auto comme en manuel :
@@ -747,7 +800,7 @@ fn resolve_focus(
             } else {
                 clock.source_at(clock.at(region.end_sec as f32) + window)
             };
-            if let Some((cx, cy)) = track.follow_in_view(t0, t, t_end, region.scale) {
+            if let Some((cx, cy)) = track.follow_in_view(t0, t, t_end, region.scale, crop) {
                 return [cx, cy];
             }
         }
@@ -794,6 +847,37 @@ fn connected_pairs(
         }
     }
     pairs
+}
+
+/// Whether the same uninterrupted zoom is still running after `since` (source time).
+/// Uses the zoom sampler's envelope duration, screen clock and connected-pan graph.
+/// Once the image settles, a later independent zoom must not inherit a former layout's clip.
+pub fn zoom_continues_since(
+    regions: &[SceneZoomRegion],
+    since: f32,
+    t: f32,
+    clock: &ScreenClock,
+) -> bool {
+    if regions.is_empty() || t < since { return false; }
+    let (since, t) = (clock.at(since), clock.at(t));
+    let mut spans: Vec<(f32, f32)> = regions.iter().map(|r| {
+        let window = if r.under_trim { 0.0 } else { zoom_transition_s(r.scale) };
+        (clock.at(r.start_sec as f32) - window, clock.at(r.end_sec as f32) + window)
+    }).collect();
+    spans.extend(connected_pairs(regions, clock).into_iter().map(|(_, ni, start, end)|
+        (start, end.max(clock.at(regions[ni].start_sec as f32)))));
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut covered_to: Option<f32> = None;
+    for (start, end) in spans {
+        match covered_to {
+            Some(until) if start > until => return false,
+            Some(until) => covered_to = Some(until.max(end)),
+            None if start < since && since < end => covered_to = Some(end),
+            None => continue,
+        }
+        if covered_to.is_some_and(|until| t < until) { return true; }
+    }
+    false
 }
 
 /// `zoom_state_in` sans speed region ni piste pour l'orbite : ce que les tests comparent.
@@ -874,8 +958,8 @@ pub fn zoom_state_in(
         let progress =
             ease_connected_pan(clamp01((screen_t - t_start) / (t_end - t_start).max(1e-3)));
         let (cur, next) = (&regions[ci], &regions[ni]);
-        let cur_focus = resolve_focus(cur, t, cursor, clock);
-        let next_focus = resolve_focus(next, t, cursor, clock);
+        let cur_focus = resolve_focus(cur, t, cursor, frame.crop, clock);
+        let next_focus = resolve_focus(next, t, cursor, frame.crop, clock);
         // Entre deux présets DIFFÉRENTS, la base traverse des poses qu'aucun préset ne valide
         // (left→right passe par Y = 0) : la marge que l'échelle gelée laissait au budget n'y est
         // plus. La porte se ferme donc en milieu de course et ne se rouvre qu'au ras des bouts —
@@ -941,7 +1025,7 @@ pub fn zoom_state_in(
             return ZoomState {
                 scale: next.scale,
                 strength: 1.0,
-                focus: resolve_focus(next, t, cursor, clock),
+                focus: resolve_focus(next, t, cursor, frame.crop, clock),
                 rotation: fixed_rotation(next),
                 tilt: fixed_flag(next),
                 camera,
@@ -980,7 +1064,7 @@ pub fn zoom_state_in(
     match best {
         Some((i, strength)) => {
             let r = &regions[i];
-            let focus = resolve_focus(r, t, cursor, clock);
+            let focus = resolve_focus(r, t, cursor, frame.crop, clock);
             let scale = scale_lerp(1.0, r.scale, strength);
             // La référence (`zoomTransform.ts`) fait converger le point de focus vers le centre
             // de l'écran LINÉAIREMENT : screen(f) = 0.5 + (f - 0.5)(1 - strength). Passer
@@ -1018,6 +1102,11 @@ pub fn zoom_state_in(
 /// `endSec`. Fenêtres bornées à la moitié de la durée de la région pour que les régions courtes
 /// s'animent pleinement sans déborder. Fenêtres mesurées à l'écran, comme celles du zoom
 /// (`ScreenClock`). Le rect et la bulle y appliquent chacun leur courbe.
+///
+/// Un morceau coupé par un trim (`continues_before` / `continues_after`) n'a pas de transition
+/// du côté de la coupe, bord compris : la région reste plein cadre à travers le trim, montée à
+/// son vrai début seulement, descente à sa vraie fin seulement. Le côté restant prend alors tout
+/// le span au lieu de sa moitié.
 pub(crate) fn camera_fullscreen_region_phase(
     region: &SceneCameraFullscreenRegion,
     t: f32,
@@ -1025,13 +1114,20 @@ pub(crate) fn camera_fullscreen_region_phase(
 ) -> f32 {
     let start = region.start_sec as f32;
     let end = region.end_sec as f32;
-    if t <= start || t >= end {
+    let before_start = if region.continues_before { t < start } else { t <= start };
+    let after_end = if region.continues_after { t > end } else { t >= end };
+    if before_start || after_end {
         return 0.0;
     }
     let (start, end, t) = (clock.at(start), clock.at(end), clock.at(t));
-    let half = (end - start) * 0.5;
-    let lead_in = TRANSITION_WINDOW_S.min(half);
-    let lead_out = FULLSCREEN_LEAD_OUT_WINDOW_S.min(half);
+    let span = end - start;
+    let half = span * 0.5;
+    let (lead_in, lead_out) = match (region.continues_before, region.continues_after) {
+        (false, false) => (TRANSITION_WINDOW_S.min(half), FULLSCREEN_LEAD_OUT_WINDOW_S.min(half)),
+        (false, true) => (TRANSITION_WINDOW_S.min(span), 0.0),
+        (true, false) => (0.0, FULLSCREEN_LEAD_OUT_WINDOW_S.min(span)),
+        (true, true) => (0.0, 0.0),
+    };
     let lead_in_end = start + lead_in;
     let lead_out_start = end - lead_out;
     if t < lead_in_end {
@@ -1693,6 +1789,53 @@ mod zoom_focus_tests {
         }
     }
 
+    #[test]
+    fn layout_zoom_continuity_stops_before_a_later_independent_zoom() {
+        let first = region(1.8, 0.5);
+        let mut later = region(1.8, 0.5);
+        later.start_sec = 14.0;
+        later.end_sec = 16.0;
+        let window = zoom_transition_s(first.scale);
+        let regions = [first, later];
+        let clock = ScreenClock::default();
+        assert!(zoom_continues_since(&regions, 4.0, 8.0 + window * 0.9, &clock));
+        assert!(!zoom_continues_since(&regions, 4.0, 8.0 + window, &clock));
+        assert!(!zoom_continues_since(&regions, 4.0, 15.0, &clock));
+        assert!(!zoom_continues_since(&regions, 4.0, 3.0, &clock));
+        assert!(!zoom_continues_since(&regions, 0.0, 4.0, &clock));
+    }
+
+    #[test]
+    fn layout_zoom_continuity_includes_the_connected_pan_and_hold() {
+        let mut first = region(1.25, 0.5);
+        first.end_sec = 3.0;
+        let mut next = region(1.25, 0.7);
+        next.start_sec = 4.49;
+        next.end_sec = 6.0;
+        let regions = [first, next];
+        let clock = ScreenClock::default();
+        // The independent envelopes leave a hole; the connected pan fills it.
+        let middle = 3.745;
+        assert_eq!(zoom_region_strength(&regions[0], middle, &clock), 0.0);
+        assert_eq!(zoom_region_strength(&regions[1], middle, &clock), 0.0);
+        assert!(zoom_state_at(&regions, middle, None).strength > 0.0);
+        assert!(zoom_continues_since(&regions, 2.5, middle, &clock));
+        assert!(zoom_continues_since(&regions, 2.5, 6.2, &clock));
+    }
+
+    #[test]
+    fn layout_zoom_continuity_uses_the_same_speed_clock_and_trim_gate() {
+        let zoom = region(1.8, 0.5);
+        let window = zoom_transition_s(zoom.scale);
+        let speeds = [SceneSpeedRegion { start_sec: 0.0, end_sec: 30.0, speed: 2.0, clip_index: Some(0) }];
+        let clock = ScreenClock::new(&speeds, 0);
+        assert!(zoom_continues_since(&[zoom.clone()], 4.0, 8.0 + window * 1.5, &clock));
+        assert!(!zoom_continues_since(&[zoom.clone()], 4.0, 8.0 + window * 2.0 + 0.001, &clock));
+        let trimmed = SceneZoomRegion { under_trim: true, ..zoom };
+        assert!(zoom_continues_since(&[trimmed.clone()], 4.0, 7.99, &clock));
+        assert!(!zoom_continues_since(&[trimmed], 4.0, 8.01, &clock));
+    }
+
     /// Le focus automatique ne « perd » jamais la piste : hors de ses bornes, il tient la
     /// dernière (ou la première) position suivie au lieu de retomber sur le point statique de la
     /// région. Sans ça, le plan net sauterait d'un bout de l'écran à l'autre à la fin de la
@@ -1724,8 +1867,8 @@ mod zoom_focus_tests {
             "garde : le ralenti doit déplacer le départ ({t0})"
         );
         let t_end = clock.source_at(clock.at(r.end_sec as f32) + window);
-        let (x, y) = track.follow_in_view(t0, 3.0, t_end, r.scale).unwrap();
-        assert_eq!(resolve_focus(&r, 3.0, Some(&track), &clock), [x, y]);
+        let (x, y) = track.follow_in_view(t0, 3.0, t_end, r.scale, WHOLE_FRAME).unwrap();
+        assert_eq!(resolve_focus(&r, 3.0, Some(&track), WHOLE_FRAME, &clock), [x, y]);
     }
 
     #[test]
@@ -1740,19 +1883,46 @@ mod zoom_focus_tests {
         let t0 = r.start_sec as f32 - zoom_transition_s(r.scale);
         let clock = ScreenClock::default();
         let t_end = clock.source_at(clock.at(r.end_sec as f32) + zoom_transition_s(r.scale));
-        let last = track.follow_in_view(t0, t_end, t_end, r.scale).unwrap();
+        let last = track.follow_in_view(t0, t_end, t_end, r.scale, WHOLE_FRAME).unwrap();
         for t in [4.5f32, 6.0, 7.9] {
             assert_eq!(
-                resolve_focus(&r, t, Some(&track), &clock),
+                resolve_focus(&r, t, Some(&track), WHOLE_FRAME, &clock),
                 [last.0, last.1],
                 "t = {t}"
             );
         }
-        let first = track.follow_in_view(t0, 2.1, t_end, r.scale).unwrap();
+        let first = track.follow_in_view(t0, 2.1, t_end, r.scale, WHOLE_FRAME).unwrap();
         assert_eq!(
-            resolve_focus(&r, 2.1, Some(&track), &clock),
+            resolve_focus(&r, 2.1, Some(&track), WHOLE_FRAME, &clock),
             [first.0, first.1]
         );
+    }
+
+    /// Clip recadré (dialogue « Edit clip ») : le focus auto suit le pointeur dans le recadrage,
+    /// le repère de la coupe zoomée, pas dans l'image entière. Recadrage [0,4 ; 0,8] en x,
+    /// pointeur à 0,45 de l'image, donc à 0,125 de ce qu'on voit : au zoom 2 la vue se cale à
+    /// gauche (focus 0,25) et le montre. Lu dans l'image entière, le focus valait 0,45 et la
+    /// vue [0,2 ; 0,7] laissait le pointeur dehors (#1409).
+    #[test]
+    fn auto_focus_follows_the_pointer_in_the_crop() {
+        let track = CursorTrack::new(
+            (0..=300).map(|i| (i as f32 / 30.0, 0.45, 0.5)).collect(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut r = region(2.0, 0.5);
+        r.focus_mode = Some("auto".into());
+        let clock = ScreenClock::default();
+        let at = |crop: [f32; 4]| {
+            let frame = CameraFrame { crop, ..CameraFrame::NONE };
+            zoom_state_in(&[r.clone()], 5.0, Some(&track), &frame, &clock).focus
+        };
+        let cropped = at([0.4, 0.0, 0.8, 1.0]);
+        assert!((cropped[0] - 0.25).abs() < 1e-4 && (cropped[1] - 0.5).abs() < 1e-4, "{cropped:?}");
+        let pointer = (0.45 - 0.4) / 0.4;
+        assert!((cropped[0] - pointer).abs() < 0.25, "pointeur hors de la vue : {cropped:?}");
+        // Sans recadrage, rien ne change : le pointeur est déjà dans le repère de la vue.
+        assert!((at(WHOLE_FRAME)[0] - 0.45).abs() < 1e-4);
     }
 
     #[test]
@@ -2027,6 +2197,8 @@ mod zoom_focus_tests {
                 clip_index: None,
                 start_sec: 18.0 * k,
                 end_sec: 22.0 * k,
+                continues_before: false,
+                continues_after: false,
             }]
         };
         let (sped, plain) = (zooms(4.0), zooms(1.0));
@@ -2053,11 +2225,52 @@ mod zoom_focus_tests {
         }
     }
 
+    fn full_camera_piece(
+        clip_index: Option<usize>,
+        start_sec: f64,
+        end_sec: f64,
+        continues_before: bool,
+        continues_after: bool,
+    ) -> SceneCameraFullscreenRegion {
+        SceneCameraFullscreenRegion {
+            clip_index,
+            start_sec,
+            end_sec,
+            continues_before,
+            continues_after,
+        }
+    }
+
+    /// Un trim au milieu d'une région Full Camera la coupe en deux morceaux, un par segment gardé
+    /// (`projectRegionsToSource`, TS). Chacun est filtré sur son clip (`for_clip_window`) : la
+    /// webcam ne doit pas revenir dans son coin avant la coupe ni regrandir après. Montée au vrai
+    /// début, descente à la vraie fin, plein cadre de part et d'autre du trim — comme un zoom.
+    #[test]
+    fn a_trim_inside_full_camera_keeps_it_full_across_the_cut() {
+        // Source [10, 20], trim [14, 16] : morceaux [10, 14] (clip 0) et [16, 20] (clip 1).
+        let before = [full_camera_piece(Some(0), 10.0, 14.0, false, true)];
+        let after = [full_camera_piece(Some(1), 16.0, 20.0, true, false)];
+        let clock = ScreenClock::default();
+        let at = |r: &[SceneCameraFullscreenRegion], t: f32| {
+            (camera_fullscreen_progress_at(r, t, &clock), camera_fullscreen_shape_at(r, t, &clock))
+        };
+        let frame = 1.0 / 60.0;
+        assert_eq!(at(&before, 14.0 - frame), (1.0, 0.0), "dernière frame avant la coupe");
+        assert_eq!(at(&before, 14.0), (1.0, 0.0), "bord de coupe, fin");
+        assert_eq!(at(&after, 16.0), (1.0, 0.0), "première frame après la coupe");
+        // Les vraies transitions restent, à leur durée pleine (pas la moitié d'un morceau).
+        assert!(at(&before, 10.0 + TRANSITION_WINDOW_S / 2.0).0 < 1.0, "montée au vrai début");
+        assert_eq!(at(&before, 10.0 + TRANSITION_WINDOW_S).0, 1.0);
+        assert!(at(&after, 20.0 - frame).0 < 1.0, "descente à la vraie fin");
+        assert_eq!(at(&after, 20.0 - FULLSCREEN_LEAD_OUT_WINDOW_S).0, 1.0);
+        assert_eq!(at(&after, 20.0).0, 0.0);
+    }
+
     /// Les coins suivent la phase, pas le rect. Avec `1 - progrès`, ils étaient carrés presque
     /// tout du long de la montée et ne revenaient qu'à la toute fin du retour.
     #[test]
     fn full_camera_corners_dissolve_late_and_come_back_early() {
-        let r = [SceneCameraFullscreenRegion { clip_index: None, start_sec: 10.0, end_sec: 20.0 }];
+        let r = [full_camera_piece(None, 10.0, 20.0, false, false)];
         let clock = ScreenClock::default();
         let at = |t: f32| {
             (camera_fullscreen_progress_at(&r, t, &clock), camera_fullscreen_shape_at(&r, t, &clock))
@@ -2082,9 +2295,9 @@ mod zoom_focus_tests {
             let clock = ScreenClock::new(speeds, 0);
             let (mut frames, mut prev, mut worst_step) = (0usize, 1.0f32, 0.0f32);
             // Les instants que l'export compose : `début + k·vitesse/fps` dans chaque span.
-            for seg in speed_segments_for_window(speeds, 0.0, 20.0, 60.0) {
+            for seg in speed_segments_for_window(speeds, 0.0, 20.0, 0.0, 60.0) {
                 for k in 0..seg.frame_count {
-                    let t = (seg.start_sec + k as f64 * seg.speed / 60.0) as f32;
+                    let t = seg.source_time(k, 60.0) as f32;
                     let scale =
                         zoom_state_in(&[r.clone()], t, None, &CameraFrame::NONE, &clock).scale;
                     if scale > 1.0 && scale < 2.0 {
@@ -3176,10 +3389,21 @@ mod exporter_frame_totals {
     }
 
     fn frames(start_sec: f64, end_sec: f64, regions: &[SceneSpeedRegion], fps: f64) -> u64 {
-        speed_segments_for_window(regions, start_sec, end_sec, fps)
-            .iter()
-            .map(|segment| segment.frame_count)
-            .sum()
+        timeline_frames(&[(start_sec, end_sec, regions)], fps)
+    }
+
+    /// Des fenêtres enchaînées comme les clips de `walk_composited_timeline`.
+    fn timeline_frames(windows: &[(f64, f64, &[SceneSpeedRegion])], fps: f64) -> u64 {
+        let mut output_sec = 0.0;
+        let mut total = 0;
+        for &(start_sec, end_sec, regions) in windows {
+            let segments = speed_segments_for_window(regions, start_sec, end_sec, output_sec, fps);
+            total += segments.iter().map(|s| s.frame_count).sum::<u64>();
+            if let Some(last) = segments.last() {
+                output_sec = last.output_end_sec();
+            }
+        }
+        total
     }
 
     /// Le total que la barre d'export doit viser, mesuré sur ce que `walk_composited_timeline`
@@ -3222,9 +3446,18 @@ mod exporter_frame_totals {
             &[region(44.818, 44.818, 1.5)],
             issue_876_fps,
         );
-        let second_clip = frames(0.0, 47.833333, &[region(0.0, 1.87, 1.5)], issue_876_fps);
         assert_eq!(first_clip, 2690, "une région vide ne double pas le premier clip");
-        assert_eq!(first_clip + second_clip, 5523, "total corrigé du repro #876");
+        assert_eq!(
+            timeline_frames(
+                &[
+                    (0.0, 44.81830642526596, &[region(44.818, 44.818, 1.5)]),
+                    (0.0, 47.833333, &[region(0.0, 1.87, 1.5)]),
+                ],
+                issue_876_fps
+            ),
+            5522,
+            "total corrigé du repro #876 : 5521,7 frames programme"
+        );
         assert_eq!(
             frames(
                 0.0,
@@ -3242,6 +3475,42 @@ mod exporter_frame_totals {
         );
         assert_eq!(frames(4.0, 4.0, &[], FPS), 0, "fenêtre vide");
         assert_eq!(frames(0.0, 10.0, &[], 0.0), 0, "fps non positif");
+    }
+
+    /// Le projet du QA de la v2.1.0 : deux clips du même fichier, six coupes, une région 1,5× et
+    /// une 4× par clip. 2444,86 frames programme ; arrondir chacun des 14 spans vers le haut en
+    /// rendait 2452.
+    #[test]
+    fn a_cut_up_timeline_lands_on_its_programme_duration() {
+        let end = 48.789333;
+        let speeds = [region(33.711, 36.202, 1.5), region(36.202, 38.693, 4.0)];
+        let windows: Vec<(f64, f64, &[SceneSpeedRegion])> = [
+            (0.0, 10.614275104787234),
+            (13.105645300531915, 14.88),
+            (16.03, 21.54),
+            (21.85, 24.83),
+            (26.53, 43.806592608510634),
+            (46.34986635, end),
+            (0.0, 10.614275104787234),
+            (13.105645300531915, end),
+        ]
+        .into_iter()
+        .map(|(start, end)| (start, end, &speeds[..]))
+        .collect();
+        assert_eq!(timeline_frames(&windows, 30.0), 2445);
+    }
+
+    /// L'erreur ne grossit plus avec le nombre de spans : 200 fenêtres de 0,35 s, chacune à
+    /// moitié en 1,5×, font 1 750 frames programme. Arrondir par span en rendait 2 000.
+    #[test]
+    fn the_error_stays_under_a_frame_whatever_the_span_count() {
+        let regions: Vec<SceneSpeedRegion> = (0..200)
+            .map(|i| region(i as f64 + 0.1, i as f64 + 0.275, 1.5))
+            .collect();
+        let windows: Vec<(f64, f64, &[SceneSpeedRegion])> = (0..200)
+            .map(|i| (i as f64, i as f64 + 0.35, &regions[..]))
+            .collect();
+        assert_eq!(timeline_frames(&windows, 30.0), 1750);
     }
 }
 
@@ -3281,6 +3550,7 @@ mod programme_clock {
     fn the_clock_matches_the_export_walk_at_every_frame() {
         let scene = scene();
         let mut frames: u64 = 0;
+        let mut output_sec = 0.0;
         for (i, clip) in scene.clips.iter().enumerate() {
             let window = scene.for_clip_window(i, clip.source_start_sec, clip.source_end_sec);
             let clock = ProgrammeClock::for_clip(&scene, i, FPS).expect("horloge");
@@ -3288,11 +3558,15 @@ mod programme_clock {
                 &window.speed_regions,
                 clip.source_start_sec,
                 clip.source_end_sec,
+                output_sec,
                 FPS,
             );
+            if let Some(last) = segments.last() {
+                output_sec = last.output_end_sec();
+            }
             for s in &segments {
                 for k in 0..s.frame_count {
-                    let target = s.start_sec + k as f64 * s.speed / FPS;
+                    let target = s.source_time(k, FPS);
                     let export = (frames as f64 / FPS) as f32;
                     let preview = clock.at(target) as f32;
                     assert!(

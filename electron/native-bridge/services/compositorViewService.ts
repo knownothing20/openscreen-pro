@@ -3,7 +3,8 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as electronRuntime from "electron";
-import { app, type WebFrameMain } from "electron";
+import { app, BrowserWindow, screen, type WebFrameMain, webContents } from "electron";
+import type { ShaderEffectCheck } from "../../../src/lib/ai-edition/shaderEffects";
 import {
 	type CursorKind,
 	readCursorAsArrow,
@@ -13,7 +14,7 @@ import type {
 	CompositorSharedFrameMeta,
 	CompositorSharedFrameReceipt,
 } from "../../../src/native/contracts";
-import type { GifExportJob } from "../../ipc/gifExportJobs";
+import type { ExportJob } from "../../ipc/exportJobs";
 import type {
 	ClipInput,
 	CodecSupport,
@@ -104,6 +105,15 @@ export function resolveSceneAssetPath(relativePath: string): string | null {
 	return null;
 }
 
+/** One cursor sprite as the compositor reads it (`SceneCursorSprite` in `scene.rs`). */
+type SceneCursorSprite = {
+	path: string;
+	hotspotX: number;
+	hotspotY: number;
+	sculpt?: string;
+	glass?: string;
+};
+
 /**
  * The theme's sprite set with every `assetPath` turned into an absolute on-disk path.
  *
@@ -115,11 +125,8 @@ function resolveCursorSpritePaths(
 	themeId: string,
 	asArrow: readonly CursorKind[],
 	model3d = false,
-): Record<string, { path: string; hotspotX: number; hotspotY: number; sculpt?: string }> {
-	const resolved: Record<
-		string,
-		{ path: string; hotspotX: number; hotspotY: number; sculpt?: string }
-	> = {};
+): Record<string, SceneCursorSprite> {
+	const resolved: Record<string, SceneCursorSprite> = {};
 	for (const [type, sprite] of Object.entries(resolveCursorSprites(themeId, asArrow, model3d))) {
 		const absolute = resolveSceneAssetPath(sprite.assetPath);
 		if (absolute) {
@@ -128,6 +135,7 @@ function resolveCursorSpritePaths(
 				hotspotX: sprite.hotspotX,
 				hotspotY: sprite.hotspotY,
 				...(sprite.sculpt ? { sculpt: sprite.sculpt } : {}),
+				...(sprite.glass ? { glass: sprite.glass } : {}),
 			};
 		}
 	}
@@ -147,10 +155,7 @@ export function resolveSceneAssetPaths(sceneJson: string): string {
 				theme?: string;
 				asArrow?: unknown;
 				model3d?: boolean;
-				cursorSprites?: Record<
-					string,
-					{ path: string; hotspotX: number; hotspotY: number; sculpt?: string }
-				>;
+				cursorSprites?: Record<string, SceneCursorSprite>;
 			};
 			webcamEffect?: {
 				mode?: string;
@@ -229,6 +234,37 @@ export interface CompositorViewServiceOptions {
 	/** Whether Chromium composites on the GPU, where a shared texture is imported. Injectable
 	 *  for tests; defaults to `app.getGPUFeatureStatus()`. */
 	gpuCompositing?: () => boolean;
+	/** Refresh rate of the display the frame's window is on, `null` when unknown. Injectable for
+	 *  tests; defaults to Electron's `screen`. */
+	displayHz?: (target: WebFrameMain) => number | null;
+}
+
+/**
+ * How long a shared frame's ring slot stays out of the render thread's reach after Chromium has
+ * let go of it. Chromium lets go when the renderer drops its references, which is as soon as it
+ * has issued the draw into the canvas, not once the GPU has run it: the copy runs when the frame
+ * carrying it is drawn, up to a vsync later. A slot written again before that copy put a later
+ * frame on the canvas, then the one in between, so the picture and the cursor stepped back a frame
+ * (tens of times in 18 s at 60 Hz, a few at 280 Hz). 40 ms took the steps back to none at both
+ * rates. On a slower display the copy can come later still: see `sharedSlotHoldMs`.
+ */
+export const SHARED_SLOT_RELEASE_DELAY_MS = 40;
+
+/** How long to hold a released slot for a window on a `hz` display: two of its frames, never less
+ *  than `SHARED_SLOT_RELEASE_DELAY_MS` (67 ms at 30 Hz, 40 ms from 50 Hz up). */
+export function sharedSlotHoldMs(hz: number | null): number {
+	if (!hz || !Number.isFinite(hz) || hz <= 0) return SHARED_SLOT_RELEASE_DELAY_MS;
+	return Math.max(SHARED_SLOT_RELEASE_DELAY_MS, Math.ceil(2000 / hz));
+}
+
+function defaultDisplayHz(target: WebFrameMain): number | null {
+	try {
+		const contents = webContents.fromFrame(target);
+		const win = contents && BrowserWindow.fromWebContents(contents);
+		return win ? screen.getDisplayMatching(win.getBounds()).displayFrequency : null;
+	} catch {
+		return null;
+	}
 }
 
 /** The two calls a shared preview frame needs from Electron's `sharedTexture` module. */
@@ -587,6 +623,32 @@ export class CompositorViewService {
 		return resolveSceneAssetPath(SEGMENTATION_MODEL_ASSET) ? "ready" : "no-model";
 	}
 
+	/** Checks an agent-written effect's WGSL in the compositor (`docs/shader-effects.md`, E.3): the
+	 *  compile error, or the cost tier. `null` when this addon cannot answer, which the agent tools
+	 *  report as "not checked" rather than as a compile failure. */
+	async checkShaderEffect(
+		code: string,
+		params: ReadonlyArray<{ name: string; type: string }>,
+		/** The effect carries an image, so its code may call `image()`. */
+		image = false,
+	): Promise<ShaderEffectCheck | null> {
+		const addon = this.ensureAddon();
+		if (!addon || typeof addon.checkShaderEffect !== "function") return null;
+		try {
+			// `await`, not a bare return: the check is a promise now, and a rejection must land in
+			// this catch rather than escape it.
+			return await addon.checkShaderEffect(
+				code,
+				JSON.stringify(params.map(({ name, type }) => ({ name, type }))),
+				image,
+			);
+		} catch (err) {
+			// A native throw is the addon failing, not the effect: "not checked", as documented.
+			console.warn("[compositor-view] checkShaderEffect failed:", err);
+			return null;
+		}
+	}
+
 	/** Subject mask for one camera frame, no view needed — see `segmentFrame` in the addon.
 	 *  `null` when the addon (or this version of it) or the model is missing. */
 	async segmentFrame(rgba: Uint8Array): Promise<Uint8Array | null> {
@@ -636,12 +698,16 @@ export class CompositorViewService {
 		if (process.env.OPENSCREEN_PREVIEW_READBACK === "1" || !this.sharedTextureApi()) {
 			return;
 		}
-		if (!(this.options.gpuCompositing ?? defaultGpuCompositing)()) {
+		if (!this.gpuCompositing()) {
 			return;
 		}
 		if (addon.setSharedFrames?.(id, true)) {
 			this.sharedViews.add(id);
 		}
+	}
+
+	private gpuCompositing(): boolean {
+		return (this.options.gpuCompositing ?? defaultGpuCompositing)();
 	}
 
 	private sharedTextureApi(): SharedTextureApi | null {
@@ -691,6 +757,14 @@ export class CompositorViewService {
 			return null;
 		}
 		if (target && this.sharedViews.has(id)) {
+			// GPU compositing can drop to software mid-session (Chromium's fallback after GPU
+			// process crashes), and importing a shared texture then crashes the main process
+			// with no exception to catch (#1487). Checked before each import, not only once at
+			// view creation.
+			if (!this.gpuCompositing()) {
+				this.stopSharedFrames(id);
+				return addon.readFrame(id, sinceGen);
+			}
 			const frame = addon.readSharedFrame?.(id, sinceGen);
 			if (frame) {
 				return this.sendSharedFrame(addon, id, frame, target);
@@ -717,6 +791,7 @@ export class CompositorViewService {
 			sourceTimeSec: frame.sourceTimeSec,
 		};
 		const api = this.sharedTextureApi();
+		const holdMs = sharedSlotHoldMs((this.options.displayHz ?? defaultDisplayHz)(target));
 		let imported: Electron.SharedTextureImported | undefined;
 		try {
 			if (!api) {
@@ -728,8 +803,11 @@ export class CompositorViewService {
 					codedSize: { width: frame.width, height: frame.height },
 					handle: { ntHandle: frame.handle },
 				},
-				// Chromium is done with the texture in every process: the slot may be written again.
-				allReferencesReleased: () => addon.releaseSharedFrame?.(id, frame.slot, frame.gen),
+				// Chromium is done with the texture in every process: after a grace period, the slot
+				// may be written again (SHARED_SLOT_RELEASE_DELAY_MS says why it waits).
+				allReferencesReleased: () => {
+					setTimeout(() => addon.releaseSharedFrame?.(id, frame.slot, frame.gen), holdMs);
+				},
 			});
 			await api.sendSharedTexture({ frame: target, importedSharedTexture: imported }, meta);
 			return { ...meta, shared: true };
@@ -875,6 +953,44 @@ export class CompositorViewService {
 		if (!addon?.cancelMp4Export) return false;
 		return addon.cancelMp4Export(control);
 	}
+	/** Frames of a timeline as an export composes them, without the export: see `renderFrames`
+	 *  in the addon. `null` when this addon cannot render them. */
+	async renderFrames(
+		clips: ClipInput[],
+		sceneJson: string,
+		fps: number,
+		frames: number[],
+		maxWidth: number,
+	): Promise<Array<{ index: number; width: number; height: number; jpeg: Buffer }> | null> {
+		const addon = this.ensureAddon();
+		if (!addon || typeof addon.renderFrames !== "function") return null;
+		return addon.renderFrames(clips, resolveSceneAssetPaths(sceneJson), fps, frames, maxWidth);
+	}
+
+	/** `startGifExport` for MP4, except that an addon built before MP4 cancellation still
+	 *  exports: the main export must not fail over a missing Cancel. That job runs to the end
+	 *  and refuses to cancel. */
+	startExportMulti(
+		clips: ClipInput[],
+		outPath?: string,
+		sceneJson?: string,
+		params?: ExportParamsInput,
+		onProgress?: (frames: number) => void,
+	): ExportJob<ExportStats | null> {
+		const addon = this.ensureAddon();
+		if (!addon?.createMp4ExportControl || !addon.cancelMp4Export) {
+			return {
+				result: this.exportMulti(clips, outPath, sceneJson, params, onProgress),
+				cancel: () => false,
+			};
+		}
+		const control = addon.createMp4ExportControl();
+		const cancel = addon.cancelMp4Export.bind(addon);
+		return {
+			result: this.exportMulti(clips, outPath, sceneJson, params, onProgress, control),
+			cancel: () => cancel(control),
+		};
+	}
 
 	/** Native GIF export. Same inputs as `exportMulti` — one clip list, one scene —
 	 *  because it is the same render: both drive `walk_composited_timeline` in the
@@ -912,7 +1028,7 @@ export class CompositorViewService {
 		sceneJson?: string,
 		params?: GifParamsInput,
 		onProgress?: (frames: number) => void,
-	): GifExportJob<GifExportStats | null> {
+	): ExportJob<GifExportStats | null> {
 		const addon = this.ensureAddon();
 		if (!addon?.createGifExportControl || !addon.cancelGifExport) {
 			throw new Error(

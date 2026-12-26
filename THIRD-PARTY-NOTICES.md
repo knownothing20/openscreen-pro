@@ -5,8 +5,9 @@ bundle the third-party components below. This file ships inside the
 application resources and satisfies the attribution and source-offer obligations
 that come with them.
 
-npm dependencies are not listed here: they are resolved from `package.json` and
-distributed by their own registries, not redistributed inside our binaries.
+npm dependencies are not listed here. Their code ships bundled inside the
+application by Vite, and their licence texts are in `THIRD-PARTY-LICENSES.txt`,
+generated at build time and shipped beside this file.
 
 ---
 
@@ -140,17 +141,18 @@ distributed by their own registries, not redistributed inside our binaries.
   so nothing of PipeWire's ships inside our installers beyond the compiled
   result of its headers (inline functions and struct layouts).
 
-## Fonts — Inter, Lora, Oswald, Caveat, IBM Plex Mono
+## Fonts — Inter, Lora, Oswald, Caveat, IBM Plex Mono, Vazirmatn
 
 - **Components**: the Regular and Bold `.ttf` of each family, under
-  `resources/fonts/`.
+  `resources/fonts/`. The renderer also ships a variable Vazirmatn WOFF2
+  face for the Persian and Arabic interfaces.
 - **Used by**: the native compositor, which draws captions and annotations with
   these files and nothing else (it registers them privately at start and never
   reads the fonts installed on the machine), and the editor's font picker.
 - **License**: **SIL Open Font License 1.1** — <https://openfontlicense.org>.
   Each family's copyright notice and licence text ship beside its files as
   `<Family>-OFL.txt`, as the licence requires.
-- **Unmodified**: every file is redistributed exactly as upstream publishes it,
+- **Unmodified**: the font files are redistributed exactly as upstream publishes them,
   which is also why the Reserved Font Names "Lora" and "Plex" are kept.
 - **Upstream**:
   - Inter — Copyright 2016 The Inter Project Authors. `extras/ttf/` of the v4.1
@@ -163,6 +165,9 @@ distributed by their own registries, not redistributed inside our binaries.
     <https://github.com/googlefonts/caveat> at `59745e818e`.
   - IBM Plex Mono 2.3 — Copyright © 2017 IBM Corp. `ofl/ibmplexmono/` of
     <https://github.com/google/fonts> at `23e54b51dd`.
+  - Vazirmatn 33.003 — Copyright 2015 The Vazirmatn Project Authors.
+    `fonts/ttf/` and `fonts/webfonts/` of
+    <https://github.com/rastikerdar/vazirmatn/releases/tag/v33.003>.
 
 ## Recordly — helper code
 
@@ -182,6 +187,8 @@ distributed by their own registries, not redistributed inside our binaries.
 - **Licenses**: as each crate publishes them on crates.io. Where a crate offers a
   choice, OpenScreen uses it under MIT or Apache-2.0. Each crate's licence text is
   in its source package at the version listed.
+- **Full texts**: the licence and NOTICE files of every crate compiled into the
+  addon are in `THIRD-PARTY-LICENSES.txt`, shipped beside this file.
 - **MIT OR Apache-2.0** (155): android_system_properties 0.1.5, anyhow 1.0.103,
   arrayvec 0.7.8, ash 0.38.0+1.3.281, autocfg 1.5.1, bit-set 0.8.0, bit-vec 0.8.0,
   bitflags 1.3.2, bitflags 2.13.1, bumpalo 3.20.3, cc 1.2.67, cexpr 0.6.0, cfg-if
@@ -246,6 +253,19 @@ distributed by their own registries, not redistributed inside our binaries.
 - **CC0-1.0** (1): hexf-parse 0.2.1.
 - **Apache-2.0 OR GPL-2.0-only** (1): self_cell 1.3.0.
 - **(MIT OR Apache-2.0) AND Unicode-3.0** (1): unicode-ident 1.0.24.
+
+## Kenney UI Audio — click sounds
+
+- **Components**: `sounds/click-down.wav` and `sounds/click-up.wav`, inside the
+  application bundle.
+- **Used by**: the editor's "Mouse clicks" option, which plays them on each
+  recorded click, in the preview and in the export.
+- **License**: **CC0 1.0 Universal** —
+  <https://creativecommons.org/publicdomain/zero/1.0/>, as the licence file
+  shipped in the pack states. Credit is not required; it is given here anyway.
+- **Upstream**: "UI Audio" by Kenney, <https://kenney.nl/assets/ui-audio>.
+  `click-down.wav` is its `click3.wav` and `click-up.wav` its `switch12.wav`,
+  both trimmed of leading silence and normalised to a 0.7 peak.
 
 ## OpenScreen native helpers
 

@@ -166,6 +166,7 @@ export async function runInfoCommand(
 		annotationRegions: fields.annotationRegions,
 		cameraMotionRegions: fields.cameraMotionRegions,
 		screenMotionRegions: fields.screenMotionRegions,
+		shaderEffectRegions: fields.shaderEffectRegions,
 	};
 
 	if (json) {
@@ -178,7 +179,7 @@ export async function runInfoCommand(
 				`Webcam:   ${summary.webcamVideoPath ?? "(none)"}`,
 				`Cursor:   ${summary.cursorCaptureMode ?? "(unknown)"}`,
 				`Export:   ${summary.exportFormat ?? "?"} / ${summary.exportQuality ?? "?"} / ${summary.aspectRatio ?? "?"}`,
-				`Timeline: ${summary.zoomRegions} zooms, ${summary.trimRegions} trims, ${summary.speedRegions} speed regions, ${summary.annotationRegions} annotations`,
+				`Timeline: ${summary.zoomRegions} zooms, ${summary.trimRegions} trims, ${summary.speedRegions} speed regions, ${summary.annotationRegions} annotations, ${summary.shaderEffectRegions} effects`,
 				// Its own line rather than four more words on the one above: the two motion kinds
 				// are what a camera or screen move is authored into, and they were the only
 				// region kinds `info` did not report at all.
@@ -208,6 +209,8 @@ interface ProjectInfoFields {
 	 *  kind you cannot check. Both were missing until screen motion landed. */
 	cameraMotionRegions: number;
 	screenMotionRegions: number;
+	/** Shader effect regions (stored fragments, like the other counts). A v2 project has none. */
+	shaderEffectRegions: number;
 }
 
 const stringOrNull = (value: unknown): string | null => (typeof value === "string" ? value : null);
@@ -233,6 +236,7 @@ function legacyInfoFields(data: PackedProjectData): ProjectInfoFields {
 		// what lets a caller read either one the same way.
 		cameraMotionRegions: 0,
 		screenMotionRegions: 0,
+		shaderEffectRegions: 0,
 	};
 }
 
@@ -260,5 +264,6 @@ function documentInfoFields(doc: ReturnType<typeof parseDocumentFile>): ProjectI
 		annotationRegions: doc.annotations.length,
 		cameraMotionRegions: doc.cameraMotionRegions.length,
 		screenMotionRegions: doc.screenMotionRegions.length,
+		shaderEffectRegions: doc.shaderEffectRanges?.length ?? 0,
 	};
 }

@@ -11,6 +11,7 @@
 
 import { Captions as CaptionsIcon, Languages, Loader2, Trash2, X } from "lucide-react";
 import { useMemo, useState } from "react";
+import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
 import { useScopedT } from "@/contexts/I18nContext";
 import type {
 	CaptionAnchorH,
@@ -19,6 +20,8 @@ import type {
 	CaptionStyleId,
 } from "@/lib/ai-edition/captions";
 import {
+	CAPTION_FONT_SIZE_MAX,
+	CAPTION_FONT_SIZE_MIN,
 	CAPTION_INSET_X_MAX,
 	CAPTION_INSET_Y_MAX,
 	CAPTION_PLATE_OPACITY_MAX,
@@ -245,17 +248,22 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 					<CaptionsIcon size={14} />
 				</span>
 				<h2>{t("facets.captions")}</h2>
+				{/* Its own provider, like `Toggle`: the pane renders without the app's root one in the
+				    tests. */}
 				{onClose ? (
-					<button
-						type="button"
-						className={styles.iconBtn}
-						style={{ marginLeft: "auto" }}
-						title={tc("actions.close")}
-						aria-label={tc("actions.close")}
-						onClick={onClose}
-					>
-						<X size={14} />
-					</button>
+					<TooltipProvider>
+						<Tooltip content={tc("actions.close")}>
+							<button
+								type="button"
+								className={styles.iconBtn}
+								style={{ marginLeft: "auto" }}
+								aria-label={tc("actions.close")}
+								onClick={onClose}
+							>
+								<X size={14} />
+							</button>
+						</Tooltip>
+					</TooltipProvider>
 				) : null}
 			</header>
 			<div
@@ -524,8 +532,8 @@ export function CaptionsPane({ onClose }: { onClose?: () => void } = {}) {
 						<SliderCell
 							label={t("captions.fontSize")}
 							value={settings.fontSize}
-							min={16}
-							max={140}
+							min={CAPTION_FONT_SIZE_MIN}
+							max={CAPTION_FONT_SIZE_MAX}
 							defaultValue={DEFAULT_CAPTION_SETTINGS.fontSize}
 							suffix="px"
 							disabled={disabled}

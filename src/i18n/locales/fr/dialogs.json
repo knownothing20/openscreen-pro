@@ -78,28 +78,37 @@
 	"fileDialogs": {
 		"saveGif": "Enregistrer le GIF exporté",
 		"saveVideo": "Enregistrer la vidéo exportée",
-		"selectVideo": "Sélectionner un fichier vidéo",
+		"selectVideoOrImage": "Sélectionner une vidéo ou une image",
 		"selectAudio": "Sélectionner un fichier audio",
 		"saveProject": "Enregistrer le projet OpenScreen",
 		"openProject": "Ouvrir un projet OpenScreen",
 		"gifImage": "Image GIF",
 		"mp4Video": "Vidéo MP4",
-		"videoFiles": "Fichiers vidéo",
+		"videoAndImageFiles": "Vidéos et images",
 		"audioFiles": "Fichiers audio",
 		"openscreenProject": "Projet OpenScreen",
-		"allFiles": "Tous les fichiers"
+		"allFiles": "Tous les fichiers",
+		"selectRecordingsFolder": "Sélectionner le dossier des enregistrements"
+	},
+	"recording": {
+		"lowDiskSpace": "Espace disque insuffisant pour démarrer l'enregistrement (seulement {{availableMb}} Mo disponibles). Libérez de l'espace ou choisissez un autre dossier d'enregistrements, puis réessayez.",
+		"folderUnavailable": "Le dossier des enregistrements {{path}} est inaccessible. Rebranchez son disque, ou choisissez un autre dossier dans le mode Enregistrement.",
+		"captureInterrupted": "La capture d'écran s'est arrêtée de façon inattendue après {{duration}}. La partie enregistrée jusque-là a été conservée.",
+		"captureLost": "La capture d'écran s'est arrêtée de façon inattendue et rien d'exploitable n'a été enregistré.",
+		"audioLost": "Une partie du son n'a pas pu être enregistrée : l'enregistrement a été sauvegardé sans elle."
+	},
+	"regionUnavailable": "Enregistrement de zone indisponible. La capture du plein écran a été bloquée. Vérifiez le module de capture Windows.",
+	"postRecording": {
+		"edit": "Modifier",
+		"message": "Votre enregistrement a été sauvegardé.",
+		"title": "Enregistrement terminé",
+		"save": "Enregistrer",
+		"detail": "Fichier : {{fileName}}\nEnregistrer : afficher le fichier dans son dossier et rester prêt pour une nouvelle prise\nModifier : ouvrir l'éditeur pour continuer"
 	},
 	"windowRegionName": "Zone de fenêtre {{width}}×{{height}}",
+	"windowLayoutChanged": "Window layout changed. Preview and confirm the crop again.",
 	"windowChanged": "Restaurez la fenêtre et réessayez.",
 	"windowStopped": "Fenêtre réduite, fermée ou redimensionnée. Enregistrement en cours.",
 	"regionName": "Zone {{width}}×{{height}}",
-	"regionInvalid": "Sélectionnez à nouveau la zone sur un seul écran.",
-	"regionUnavailable": "Enregistrement de zone indisponible. La capture du plein écran a été bloquée. Vérifiez le module de capture Windows.",
-	"postRecording": {
-		"title": "Enregistrement terminé",
-		"message": "Votre enregistrement a été sauvegardé.",
-		"detail": "Fichier : {{fileName}}\nEnregistrer : afficher le fichier dans son dossier et rester prêt pour une nouvelle prise\nModifier : ouvrir l'éditeur pour continuer",
-		"save": "Enregistrer",
-		"edit": "Modifier"
-	}
+	"regionInvalid": "Sélectionnez à nouveau la zone sur un seul écran."
 }

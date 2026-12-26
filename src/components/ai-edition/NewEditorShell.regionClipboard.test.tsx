@@ -402,14 +402,16 @@ describe("region clipboard: undo and redo", () => {
 });
 
 describe("region clipboard: legacy Full Camera is untouched", () => {
-	it("still pastes a legacy span into the legacy envelope", async () => {
+	it("keeps both legacy fullscreen spans in the v9 camera-only layout", async () => {
 		loadDoc(makeDoc({ legacyEditor: { cameraFullscreenRegions: [LEGACY_FULLSCREEN_SRC] } }), 5);
 		renderShell();
 
 		copyRegion({ kind: "cameraFullscreen", region: { ...LEGACY_FULLSCREEN_SRC } });
 		await paste();
 
-		expect(legacyRegions()).toHaveLength(2);
+		expect(
+			useProjectStore.getState().document?.layoutRegions?.filter((r) => r.preset === "camera-only"),
+		).toHaveLength(2);
 		// And it did NOT become a camera motion.
 		expect(motionRegions()).toHaveLength(0);
 	});

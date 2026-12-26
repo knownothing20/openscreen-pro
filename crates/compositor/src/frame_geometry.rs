@@ -42,7 +42,7 @@ use crate::scene::{Scene, SceneCrop};
 ///
 /// (Le commentaire d'origine annonçait « 64 octets ». Il n'a jamais été juste : dix champs,
 /// trente-deux `f32`. Les trois derniers, le flou de mouvement de l'écran incliné, en font 176.
-/// Le projecteur du Focus Effect (mode 19) ajoute `focus_a` et `focus_b`, soit 208.)
+/// Le projecteur du Focus Effect (mode 20) ajoute `focus_a` et `focus_b`, soit 208.)
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
 pub struct LayerCB {
@@ -73,8 +73,8 @@ pub struct LayerCB {
     /// trois langages. `angleDegrees` n'est lu que par `linear`, `centerX`/`centerY` que par
     /// `radial` (le natif résout « suivre le mouvement » en amont, cf. `focusEffect.ts`).
     ///
-    /// Zéro partout ailleurs : un calque sans projecteur ne paie rien, et le mode 19 est le seul à
-    /// lire ces deux slots — aucun des 19 modes existants ne les regarde.
+    /// Zéro partout ailleurs : un calque sans projecteur ne paie rien, et le mode 20 est le seul à
+    /// lire ces deux slots ensemble. En mode 0, la caméra Windows utilise focus_a pour sa couleur.
     pub focus_a: [f32; 4],
     pub focus_b: [f32; 4],
 }
@@ -85,16 +85,17 @@ pub struct LayerCB {
 /// qu'aucun état de blend supplémentaire soit nécessaire : c'est la raison du choix d'un quad
 /// plutôt que d'un effet dans le shader de l'écran, qui aurait dû lire la luminosité d'un fond
 /// arbitraire (wallpaper) pour l'assombrir.
-pub const MODE_FOCUS: f32 = 19.0;
+pub const MODE_FOCUS: f32 = 20.0;
 
 impl LayerCB {
     /// Le calque est l'un des modèles 3D — le curseur modelé (mode 15), l'impact de son clic
-    /// (16), l'appareil et son ombre (17) — que seule la variante « modèles » du shader de calque
-    /// compile. Dans le même shader que les autres, leurs branches fixaient l'occupation de TOUS
-    /// les calques (168 VGPR sur RADV) ; les trois backends décident donc du shader d'un calque
-    /// par ce test, au moment de le dessiner (cf. le haut de `vk_shaders/layer.wgsl`).
+    /// (16), l'appareil et son ombre (17) — ou le verre à plat de Glass Lens (19), qui en reprend
+    /// les formes : seule la variante « modèles » du shader de calque les compile. Dans le même
+    /// shader que les autres, leurs branches fixaient l'occupation de TOUS les calques (168 VGPR
+    /// sur RADV) ; les trois backends décident donc du shader d'un calque par ce test, au moment de
+    /// le dessiner (cf. le haut de `vk_shaders/layer.wgsl`).
     pub fn needs_models(&self) -> bool {
-        self.mode > 14.5 && self.mode < 17.5
+        (self.mode > 14.5 && self.mode < 17.5) || self.mode > 18.5
     }
 }
 
@@ -1235,6 +1236,61 @@ pub fn cursor_sprite_cb(
     }
 }
 
+// ============ Verre à plat (mode 19) ============
+//
+// Glass Lens, 3D éteinte : la lentille de son modèle (`sculpt.rs`, `s_glass` dans les shaders)
+// vue de face, posée sur l'image comme le sprite plat (le quad projeté et le warp inverse du
+// mode 13), mais dessinée par le shader, qui réfracte la copie de l'image composée
+// (`CursorPlan::glass`) au travers d'un relief tiré des mêmes formes. Le PNG du thème ne sert plus
+// qu'au sélecteur.
+//
+// Emplacements du `LayerCB` au mode 19 :
+//   dst, quad_px  bbox du rect du modèle projeté (sortie 0..1, px)
+//   fx, src_prev  coins TL, TR puis BR, BL, en px locaux à la bbox (comme au mode 13)
+//   dst_prev      rect de clip « Clip to canvas » (sortie 0..1)
+//   mb.x          1 = warp projectif (caméra réelle)
+//   src.xy        l'unité du modèle en fractions de la sortie (x, y) : le décalage de la réfraction
+//   color.rg      coin haut-gauche du rect, repère du modèle (unités), comme au mode 15
+//   color.b       l'unité du modèle en px de sortie : l'antialiasing
+//   color.a       opacité
+//   radius_px     rapport w/h du rect (`sprite_size` des shaders)
+//   trail_a.x     le curseur sculpté (`SpriteShape::sculpt`)
+// Texture : la copie de l'image composée, t5/texture(5) (`texDof`) sous Windows et macOS, au
+// binding 1 (`texY`) sous Linux, comme pour le cristal du mode 15.
+
+/// Le verre à plat du curseur sculpté `name` posé en `placement` : la boîte du modèle a pour plus
+/// grand côté `size_px`, comme au mode 15. `None` pour un nom qui n'est pas un modèle.
+pub fn cursor_glass_cb(
+    placement: CursorPlacement,
+    size_px: f32,
+    name: &str,
+    alpha: f32,
+    clip: [f32; 4],
+    render_px: [f32; 2],
+) -> Option<LayerCB> {
+    let shape = crate::sculpt::sculpted_shape(name)?;
+    let [rw, rh] = render_px;
+    let sprite_px = [shape.size[0] * size_px, shape.size[1] * size_px];
+    let mut cb = cursor_sprite_cb(placement, sprite_px, shape.hotspot, alpha, clip, render_px);
+    if cb.mode < 12.5 {
+        // Écran droit (mode 7) : son rect, sous la forme du mode 13. Le warp bilinéaire d'un
+        // rect est exact.
+        let [w, h] = [cb.dst[2] * rw, cb.dst[3] * rh];
+        cb.quad_px = [w, h];
+        cb.fx = [0.0, 0.0, w, 0.0];
+        cb.src_prev = [w, h, 0.0, h];
+        cb.dst_prev = clip;
+    }
+    // L'unité telle que le plan la montre : le bord gauche du rect projeté (TL -> BL).
+    let unit_px = (cb.src_prev[2] - cb.fx[0]).hypot(cb.src_prev[3] - cb.fx[1]) / shape.size[1];
+    cb.mode = 19.0;
+    cb.src = [unit_px / rw, unit_px / rh, 0.0, 0.0];
+    cb.color = [shape.origin()[0], shape.origin()[1], unit_px, alpha];
+    cb.radius_px = shape.size[0] / shape.size[1];
+    cb.trail_a = [shape.sculpt as f32, 0.0, 0.0, 0.0];
+    Some(cb)
+}
+
 /// Gain de l'éclairage de la caméra réelle : une lampe posée sur la caméra, dont la lumière
 /// décroît avec le carré de la distance. 1 = la décroissance physique ; moins, pour que le
 /// contenu reste lisible. L'œil en orbite passe loin de l'axe : à 22° d'azimut, l'écart d'un bord
@@ -1873,6 +1929,10 @@ pub struct FrameGeometryInput<'a> {
 /// qui traversent.
 pub struct FrameGeometry {
     pub scene_preset: Option<String>,
+    /// A transparent camera must reveal the wallpaper, not hidden screen footage.
+    pub show_screen: bool,
+    /// Continuous PiP shadow weight through a layout change.
+    pub webcam_shadow: f32,
     pub mb_taps: f32,
     pub mb_amount: f32,
     pub source_t: f32,
@@ -1901,6 +1961,13 @@ pub struct FrameGeometry {
     pub padding_scale: f32,
     /// Coupe source de l'écran en UV texture (crop utilisateur + zoom).
     pub cut: [f32; 4],
+    /// La coupe que montrerait le même écran à plat : le repère du métrage (annotations, effets,
+    /// gimbal de l'éditeur). Égale à `cut`, sauf sous le remplissage incliné, où `cut` n'est plus
+    /// que la fenêtre zoomée qu'en montre la carte (`content_to_plane`).
+    pub content_cut: [f32; 4],
+    /// Remplissage du format sous un plan incliné : la carte penche dans son slot, fixe, et seul
+    /// le métrage bouge dedans. Son flou de mouvement reste donc par pixel (`screen_trail`).
+    pub fill_tilt: bool,
     /// Point de focus du zoom (résolu : suivi curseur et rampe compris) en 0..1 DANS la coupe
     /// dessinée `cut`, c'est-à-dire dans le plan que le mode 8 incline. Borné au plan : un focus
     /// que le cover a rogné retombe sur le bord. C'est lui qui fixe `z_focus` (`depth_mb`).
@@ -1943,8 +2010,13 @@ pub struct FrameGeometry {
     pub screen_mask: Option<ScreenMask>,
     /// Le projecteur actif, ou `None` quand rien ne l'allume (`focus_effect_sample_at` le rend
     /// déjà `None` pour un effet absent, éteint, ou hors de sa fenêtre). Sa seule présence décide
-    /// si le backend dessine le quad du mode 19 : un effet éteint ne coûte pas un draw.
+    /// si le backend dessine le quad du mode 20 : un effet éteint ne coûte pas un draw.
     pub focus: Option<crate::screen_motion::FocusEffectSample>,
+    /// The clip being composed is turned by 180°. Everything above is planned in display
+    /// space; only the screen layer's texture sampling turns, through `screen_src`.
+    pub screen_turn: bool,
+    /// `[u_max, v_max]` of the screen texture: the valid area `screen_src` mirrors within.
+    pub screen_uv_max: [f32; 2],
 }
 
 /// Le conteneur d'un layout en bloc (côte à côte, haut/bas) : un masque fixe, overflow hidden.
@@ -2026,6 +2098,18 @@ pub fn annotation_dst_in(anchor: [f32; 4], x: f32, y: f32, w: f32, h: f32) -> [f
 }
 
 impl FrameGeometry {
+    /// The texture rect to sample for a display-space screen rect. Upright: unchanged.
+    /// Turned: mirrored inside the valid area, which reverses both bounds — the shaders
+    /// interpolate linearly from `src.xy` to `src.zw`, so that IS the half turn. `cut` and
+    /// everything planned from it stay in display space.
+    pub fn screen_src(&self, uv: [f32; 4]) -> [f32; 4] {
+        if !self.screen_turn {
+            return uv;
+        }
+        let [um, vm] = self.screen_uv_max;
+        [um - uv[0], vm - uv[1], um - uv[2], vm - uv[3]]
+    }
+
     /// Le quad de l'écran incliné pour une boîte de `s_px` px, `None` quand l'écran est droit.
     /// LE point de passage de l'écran, de son ombre, du curseur et du masque de flou : tous
     /// doivent porter la même séparation base / dynamique, sinon ils se décollent.
@@ -2150,10 +2234,11 @@ impl FrameGeometry {
     /// Incliné, le plan a bougé quand ses coins ont bougé : sans mouvement, ceux de `tilt_trail`
     /// sont les siens au bit près, et le rendu reste celui d'avant, à l'octet.
     ///
-    /// Pas sous un masque de bloc : la case ne bouge pas, seul le métrage bouge dedans, et le
-    /// flou par pixel (modes 0 et 8) reste le bon.
+    /// Pas sous un masque de bloc ni sous le remplissage incliné : la case ou la carte ne bouge
+    /// pas, seul le métrage bouge dedans, et le flou par pixel (modes 0 et 8) reste le bon.
     pub fn screen_trail(&self, render_px: [f32; 2]) -> bool {
-        if self.mb_taps < 2.0 || self.mb_amount <= 0.001 || self.screen_mask.is_some() {
+        if self.mb_taps < 2.0 || self.mb_amount <= 0.001 || self.screen_mask.is_some() || self.fill_tilt
+        {
             return false;
         }
         match self.screen_tilt_in(render_px) {
@@ -2195,7 +2280,8 @@ impl FrameGeometry {
         let s_px = [self.s_dst[2] * render_px[0], self.s_dst[3] * render_px[1]];
         let flat = LayerCB {
             dst: [0.0, 0.0, 1.0, 1.0],
-            src: self.cut,
+            // Reread from the screen texture: a turned clip samples it with reversed bounds.
+            src: self.screen_src(self.cut),
             quad_px: s_px,
             radius_px: self.s_radius,
             mode: 18.0,
@@ -2733,14 +2819,31 @@ impl FrameGeometry {
             (self.s_dst[0] + self.s_dst[2] * 0.5) * rw,
             (self.s_dst[1] + self.s_dst[3] * 0.5) * rh,
         ];
+        // Sous le remplissage incliné, le plan ne montre que la fenêtre zoomée (`cut`) d'un
+        // métrage dont l'annotation donne les fractions (`content_cut`) : le grossissement et la
+        // boîte sont ceux du même écran à plat. Ailleurs, l'échelle vaut 1 au bit près.
+        let scale = self.content_scale();
+        let zoom_k = zoom_k * scale[1];
+        let content_px = [s_px[0] * scale[0], s_px[1] * scale[1]];
         // La marge se prend en fraction du contenu, comme sur le chemin droit : `zoom_k` px de
         // la boîte zoomée, soit un pixel de la boîte au repos. La projection l'emmène ensuite
         // avec le contenu qu'elle borde.
         let (mx, my) = (
-            PRIVACY_MASK_PAD_PX * zoom_k / s_px[0].max(1.0),
-            PRIVACY_MASK_PAD_PX * zoom_k / s_px[1].max(1.0),
+            PRIVACY_MASK_PAD_PX * zoom_k / content_px[0].max(1.0),
+            PRIVACY_MASK_PAD_PX * zoom_k / content_px[1].max(1.0),
         );
-        let (x0, y0, x1, y1) = (x - mx, y - my, x + w + mx, y + h + my);
+        let [x0, y0] = self.content_to_plane([x - mx, y - my]);
+        let [x1, y1] = self.content_to_plane([x + w + mx, y + h + my]);
+        // Rogné à la carte du remplissage : ce qu'elle ne montre pas n'a rien à cacher, et un
+        // masque hors d'elle flouterait le fond.
+        let (x0, y0, x1, y1) = if self.fill_tilt {
+            (x0.max(0.0), y0.max(0.0), x1.min(1.0), y1.min(1.0))
+        } else {
+            (x0, y0, x1, y1)
+        };
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
         let at = |fx: f32, fy: f32| {
             let (px, py) = quad.point_px(fx, fy);
             [centre[0] + px, centre[1] + py]
@@ -2818,7 +2921,10 @@ impl FrameGeometry {
         let s_px = [self.s_dst[2] * rw, self.s_dst[3] * rh];
         if let Some(quad) = self.screen_tilt(s_px).filter(|_| self.tilted() && rw > 0.0 && rh > 0.0) {
             let centre = self.screen_center_px(render_px);
+            // Les coins du métrage entier (`content_cut`), au-delà de la carte sous le
+            // remplissage incliné : le warp prolongé est exact, bilinéaire comme projectif.
             let at = |fx: f32, fy: f32| {
+                let [fx, fy] = self.content_to_plane([fx, fy]);
                 let (px, py) = quad.point_px(fx, fy);
                 [(centre[0] + px) / rw, (centre[1] + py) / rh]
             };
@@ -2830,12 +2936,39 @@ impl FrameGeometry {
         let [x, y, w, h] = self.s_dst;
         FootageQuad { corners: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]], projective: false }
     }
+
+    /// Largeur sur hauteur du métrage dans son propre plan : celles du rect qu'incline le tilt.
+    pub fn footage_aspect(&self, render_px: [f32; 2]) -> f32 {
+        let scale = self.content_scale();
+        self.s_dst[2] * render_px[0] * scale[0] / (self.s_dst[3] * render_px[1] * scale[1]).max(1e-6)
+    }
+
+    /// Un point du métrage, en fractions de `content_cut` (le repère des annotations, des effets
+    /// et du gimbal), en fractions du plan dessiné (`cut`). L'identité, au bit près, hors du
+    /// remplissage incliné.
+    fn content_to_plane(&self, f: [f32; 2]) -> [f32; 2] {
+        if self.content_cut == self.cut {
+            return f;
+        }
+        let (c, k) = (self.content_cut, self.cut);
+        let map = |f: f32, a0: f32, a1: f32, b0: f32, b1: f32| (a0 + f * (a1 - a0) - b0) / (b1 - b0).max(1e-6);
+        [map(f[0], c[0], c[2], k[0], k[2]), map(f[1], c[1], c[3], k[1], k[3])]
+    }
+
+    /// Combien de fois le métrage dépasse le plan dessiné, par axe : 1 hors du remplissage incliné.
+    fn content_scale(&self) -> [f32; 2] {
+        if self.content_cut == self.cut {
+            return [1.0; 2];
+        }
+        let (c, k) = (self.content_cut, self.cut);
+        [(c[2] - c[0]) / (k[2] - k[0]).max(1e-6), (c[3] - c[1]) / (k[3] - k[1]).max(1e-6)]
+    }
 }
 
 /// Le métrage dans l'image : ses coins TL, TR, BR, BL en fractions de la sortie, et la
 /// correspondance d'un point `(u, v)` du métrage à l'image, bilinéaire entre eux ou, sous la
 /// caméra réelle, l'homographie qu'ils définissent (`TiltedQuad::point_px`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FootageQuad {
     pub corners: [[f32; 2]; 4],
     pub projective: bool,
@@ -2952,26 +3085,37 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
     let (wcw, wch) = (input.webcam_visible_px[0], input.webcam_visible_px[1]);
     let (u_max, v_max) = (input.u_max, input.v_max);
     let (frame, cfg) = (input.frame, input.cfg);
-    let lp = input.live;
+    let mut lp = input.live;
     let scene = input.scene;
     let cursor = input.cursor;
+    let layout_time = input.timeline_t_override.unwrap_or(frame / FPS);
+    let sampled_layout = scene.and_then(|s| s.layout_at(layout_time));
+    // A cut has no layout velocity. Keep the previous zoom sample, but never trail
+    // the old layout into a new passage whose transition was intentionally disabled.
+    let previous_layout_time = if sampled_layout.as_ref().is_some_and(|s| s.hard_cut) {
+        layout_time
+    } else { layout_time - 1.0 / FPS };
+    let previous_layout = scene.and_then(|s| s.layout_at(previous_layout_time));
+    if let Some(shape) = sampled_layout.as_ref().and_then(|s| s.layout.webcam_shape.as_ref()) {
+        lp.webcam_shape = webcam_shape_code(shape);
+    }
 
         // Scène de l'app présente → placements du layout preset (ou, mieux, le rect résolu par
         // l'app dans `layout.webcam_rect`) ; sinon planning fixture (bench).
         let scene_preset: Option<String> =
-            scene.map(|s| s.layout.preset.clone());
+            sampled_layout.as_ref().map(|s| s.preset.to_owned()).or_else(|| scene.map(|s| s.layout.preset.clone()));
         // Webcam rect résolu par l'app (= `computeCompositeLayout`, source de vérité unique
         // entre preview et natif) : quand il est présent ET que la scène est posée, on l'utilise
         // COMME placement de base. Sinon, fallback sur `preset_placements` historique (PiP
         // codé en dur à 320 px + 40 px de marge — l'arrangement qui dérivait de la preview).
-        let app_webcam_rect: Option<[f32; 4]> = scene
-            .and_then(|s| s.layout.webcam_rect)
+        let app_webcam_rect: Option<[f32; 4]> = sampled_layout.as_ref().map(|s| s.layout.webcam_rect)
+            .unwrap_or_else(|| scene.and_then(|s| s.layout.webcam_rect))
             .map(|r| [r.x, r.y, r.width, r.height]);
         // Idem pour l'écran. Les deux rects viennent du MÊME appel `computeCompositeLayout`, donc
         // les consommer ensemble est la seule façon de garder le bloc écran+caméra cohérent :
         // n'en prendre qu'un revenait à mélanger la géométrie de l'app et un placement fixture.
-        let app_screen_rect: Option<[f32; 4]> = scene
-            .and_then(|s| s.layout.screen_rect)
+        let app_screen_rect: Option<[f32; 4]> = sampled_layout.as_ref().map(|s| Some(s.layout.screen_rect))
+            .unwrap_or_else(|| scene.and_then(|s| s.layout.screen_rect))
             .map(|r| [r.x, r.y, r.width, r.height]);
         let (mut p, mut pp) = match &scene_preset {
             Some(preset) => {
@@ -2997,6 +3141,15 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
             }
             None => (timeline(frame, cfg), timeline(frame - 1.0, cfg)),
         };
+        if let Some(previous) = previous_layout.as_ref() {
+            let r = previous.layout.screen_rect;
+            pp.screen.dst = [r.x, r.y, r.width, r.height];
+            if let Some(r) = previous.layout.webcam_rect {
+                pp.webcam.dst = [r.x, r.y, r.width, r.height];
+            } else {
+                pp.webcam.dst = [0.0; 4];
+            }
+        }
         // Motion blur écran : quand la scène (contrat de l'app) est posée, c'est elle qui pilote
         // (parité inspector : 1.0 + motion_blur*15 taps), sinon on retombe sur `cfg.mblur_n`
         // (le bench fixture continue d'utiliser ses taps explicites).
@@ -3022,7 +3175,9 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         let screen_motion_regions = scene
             .map(|s| &s.screen_motion_regions)
             .unwrap_or(&empty_screen_motion);
-        let webcam_reactive = scene.map(|s| s.layout.webcam_reactive_zoom).unwrap_or(false);
+                let webcam_reactive = sampled_layout.as_ref().map(|s| s.webcam_reactive_zoom)
+            .unwrap_or_else(|| scene.map(|s| s.layout.webcam_reactive_zoom as u8 as f32).unwrap_or(0.0));
+        let webcam_reactive_prev = previous_layout.as_ref().map(|s| s.webcam_reactive_zoom).unwrap_or(webcam_reactive);
         let source_t = input.timeline_t_override.unwrap_or(frame / FPS);
         // Les transitions se mesurent à l'écran (`ScreenClock`), la frame précédente aussi : une
         // frame d'écran plus tôt, ce qui donne au flou de mouvement du zoom la même traînée qu'à 1×,
@@ -3030,7 +3185,19 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         let clock = scene
             .map(|s| crate::regions::ScreenClock::new(&s.speed_regions, s.active_clip_index))
             .unwrap_or_default();
+        // Bornée au début du clip : la frame qui précède la première d'un clip n'est pas dans ce
+        // clip, elle tombe dans le trou d'un trim ou dans le clip d'avant. Les régions y valent
+        // ce qu'elles valent hors du clip (Full Camera coupée par un trim : 0), et le flou de
+        // mouvement traînait la caméra plein cadre jusqu'à son coin PiP sur la frame de la coupe.
+        // Comparé en f32, comme les bornes des régions : la première frame d'un clip tombe pile
+        // sur son début, et un début inexact en f32 (11.388) relu en f64 passait sous la borne.
         let source_t_prev = clock.source_at(clock.at(source_t) - 1.0 / FPS);
+        let source_t_prev = match scene.and_then(|s| s.clips.get(s.active_clip_index)) {
+            Some(clip) if source_t >= clip.source_start_sec as f32 => {
+                source_t_prev.max(clip.source_start_sec as f32)
+            }
+            _ => source_t_prev,
+        };
         // le focus "auto" (suivi curseur) réutilise la même piste que le rendu du curseur.
         let cursor_for_zoom = cursor;
         // `pp` porte le zoom de la frame précédente, pour le flou de mouvement ; celui du plan
@@ -3057,9 +3224,19 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         // focus auto) : un plan ne bouge que sous un pointeur qu'on voit. Preview et export
         // chargent la piste dans tous les cas (le focus auto la suit), cette porte fait le reste.
         let parallax_track = cursor_for_zoom.filter(|_| scene.is_some_and(|s| s.cursor.show));
-        let active_crop = scene.and_then(|scene| {
-            scene.crop_by_clip.get(scene.active_clip_index).copied().flatten()
-        });
+        // A turned clip is planned in what the viewer sees: its crop (stored in source
+        // coordinates) is mirrored here, its cursor track is mirrored where it is loaded, and
+        // only the screen layer's sampling maps back to the texture (`screen_src`).
+        let screen_turn = scene.is_some_and(|s| s.screen_turned());
+        let active_crop = scene
+            .and_then(|scene| scene.crop_by_clip.get(scene.active_clip_index).copied().flatten())
+            .map(|c| {
+                if screen_turn {
+                    SceneCrop { x: 1.0 - c.x - c.width, y: 1.0 - c.y - c.height, ..c }
+                } else {
+                    c
+                }
+            });
         if !zoom_regions.is_empty() {
             // L'orbite en focus auto lit le curseur dans l'image SOURCE recadrée — pas dans la
             // coupe zoomée, qu'un focus auto recentre sur lui — et ignore ce qu'une coupe retire.
@@ -3130,9 +3307,9 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         // avec le ease-in du zoom, tient 0,7 sur le span, remonte avec le ease-out. Une région à
         // échelle 1 ne zoome rien : elle laisse la caméra à sa taille. Ignoré pendant Full Camera
         // (voir ci-dessus).
-        let reactive_scale = |strength: f32, zoom: f32, progress: f32| -> f32 {
-            if webcam_reactive && progress <= 0.0 && zoom > 1.0 && strength.is_finite() {
-                (1.0 - 0.3 * strength.clamp(0.0, 1.0)).clamp(0.7, 1.0)
+        let reactive_scale = |strength: f32, zoom: f32, progress: f32, layout_weight: f32| -> f32 {
+            if layout_weight > 0.0 && progress <= 0.0 && zoom > 1.0 && strength.is_finite() {
+                (1.0 - 0.3 * strength.clamp(0.0, 1.0) * layout_weight).clamp(0.7, 1.0)
             } else {
                 1.0
             }
@@ -3146,9 +3323,9 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         // Seul `reactive_scale` (rétrécissement pendant un zoom, une valeur ANIMÉE par frame que
         // le rect statique de l'app ne capture pas) doit encore s'appliquer dans ce cas.
         let base_size_scale = if app_webcam_rect.is_some() { 1.0 } else { lp.webcam_size_scale };
-        let webcam_size_scale = base_size_scale * reactive_scale(zoom_strength, p.zoom, cam_progress);
+        let webcam_size_scale = base_size_scale * reactive_scale(zoom_strength, p.zoom, cam_progress, webcam_reactive);
         let webcam_size_scale_prev =
-            base_size_scale * reactive_scale(zoom_strength_prev, pp.zoom, cam_progress_prev);
+            base_size_scale * reactive_scale(zoom_strength_prev, pp.zoom, cam_progress_prev, webcam_reactive_prev);
 
         // padding : échelle globale du layout autour du centre du cadre (parité web frameRenderer :
         // paddingScale = 1 - padding*0.4 → padding 0 = plein cadre). S'applique à TOUS les presets :
@@ -3284,11 +3461,18 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         // ratio de boîte se lit sur `s_base` : `remap_box` met les deux axes à la même
         // échelle, donc la boîte finale a le même ratio et le cover ne dépend pas d'elle
         // (ce qui casserait la circularité coupe → boîte → coupe).
-        let cover_box_ar = scene.and_then(|s| {
-            s.layout
-                .screen_cover
-                .then_some((s_base[2] * rw) / (s_base[3] * rh).max(0.0001))
-        });
+        // A zoom already running inside a block keeps that viewport until it settles.
+        // Releasing its clip halfway into PiP would inflate the frame and then shrink it
+        // during the same zoom-out. This is derived from time, so seeks and exports agree.
+        let keep_screen_clip = zoom_strength > 0.0 && sampled_layout.as_ref()
+            .and_then(|s| s.keep_screen_clip_from_sec)
+            .is_some_and(|from| crate::regions::zoom_continues_since(zoom_regions, from, source_t, &clock));
+        let keep_screen_clip_prev = zoom_strength_prev > 0.0 && previous_layout.as_ref()
+            .and_then(|s| s.keep_screen_clip_from_sec)
+            .is_some_and(|from| crate::regions::zoom_continues_since(zoom_regions, from, source_t_prev, &clock));
+        let screen_cover = keep_screen_clip || sampled_layout.as_ref().map(|s| s.layout.screen_cover)
+            .unwrap_or_else(|| scene.map(|s| s.layout.screen_cover).unwrap_or(false));
+        let cover_box_ar = screen_cover.then_some((s_base[2] * rw) / (s_base[3] * rh).max(0.0001));
         // Remplissage du format (`screen_follow`) : la fenêtre du cover suit le curseur lissé,
         // en UV. Sans piste, elle reste centrée.
         let follow = cover_box_ar.is_some() && scene.is_some_and(|s| s.layout.screen_follow);
@@ -3296,28 +3480,43 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
             let (x, y) = cursor.filter(|_| follow)?.follow_at(t)?;
             Some([x * u_max, y * v_max])
         };
-        let cover = |uv: [f32; 4], at: Option<[f32; 2]>| -> [f32; 4] {
-            match (cover_box_ar, at) {
+        let previous_cover_box_ar = (keep_screen_clip_prev || previous_layout.as_ref()
+            .map(|sample| sample.layout.screen_cover).unwrap_or(screen_cover))
+            .then_some((s_base_prev[2] * rw) / (s_base_prev[3] * rh).max(0.0001));
+        let cover_for = |uv: [f32; 4], at: Option<[f32; 2]>, box_ar: Option<f32>| -> [f32; 4] {
+            match (box_ar, at) {
                 (Some(ar), Some(at)) => follow_cover_uv_rect(uv, [stw as f32, sth as f32], ar, at),
                 (Some(ar), None) => cover_uv_rect(uv, [stw as f32, sth as f32], ar),
                 (None, _) => uv,
             }
         };
+        let cover = |uv, at| cover_for(uv, at, cover_box_ar);
         // La coupe RÉFÉRENCE (zoom entier) est celle qui remplissait la boîte paddée avant
         // ce correctif ; la coupe DESSINÉE ne porte plus que le crop. `remap_box` reporte la
         // seconde à travers le mapping de la première, ce qui conserve le cadrage exact.
         // Le focus courant reste volontairement utilisé pour la frame précédente, comme avant.
+        //
+        // Sous un plan incliné (angle fixe ou caméra réelle), le remplissage penche la CARTE : la
+        // boîte est le slot, la coupe la fenêtre zoomée qu'il montre, et rien ne la rogne. Le slot
+        // n'y est pas un conteneur qu'on voit, comme dans un bloc : rogner à son rect droit le plan
+        // de l'enregistrement entier y coupait des coins à plat. Sous la caméra réelle, c'est sa
+        // visée qui cadre le zoom (`regions::resolve_focus` laisse la boîte zoomer sur son centre).
+        let fill_tilt =
+            follow && (zoom_camera > 0.0 || !crate::regions::is_identity_rotation(zoom_rotation));
+        let focus = if fill_tilt && zoom_camera > 0.0 { zoom_aim } else { p.focus };
         let cut_ref =
-            cover(screen_source_rect(u_max, v_max, active_crop, p.zoom, p.focus), follow_at(source_t));
-        let cut_ref_prev = cover(
-            screen_source_rect(u_max, v_max, active_crop, pp.zoom, p.focus),
-            follow_at(source_t_prev),
+            cover(screen_source_rect(u_max, v_max, active_crop, p.zoom, focus), follow_at(source_t));
+        let cut_ref_prev = cover_for(
+            screen_source_rect(u_max, v_max, active_crop, pp.zoom, focus),
+            follow_at(source_t_prev), previous_cover_box_ar,
         );
         // Sous le remplissage, la coupe dessinée est le crop ENTIER : la fenêtre bouge, et une
         // coupe dessinée qui ne la contiendrait plus laisserait un trou dans le slot. Le masque du
         // slot (`screen_mask`) rogne le reste.
         let crop_cut = screen_source_rect(u_max, v_max, active_crop, 1.0, p.focus);
-        let cut = if follow { crop_cut } else { cover(crop_cut, None) };
+        let flat_cut = if follow { crop_cut } else { cover(crop_cut, None) };
+        // Le remplissage incliné dessine la fenêtre zoomée elle-même : sa boîte est le slot.
+        let cut = if fill_tilt { cut_ref } else { flat_cut };
         // Ce que l'écran montre au repos : la fenêtre couverte, suivie ou non. Le curseur, les coins
         // et l'ombre se mesurent sur elle, pas sur la coupe entière que le remplissage dessine.
         let window = cover(crop_cut, follow_at(source_t));
@@ -3348,24 +3547,38 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         // même report dans la coupe (un cover la rogne). La mise au point suit le pointeur lissé
         // (l'orbite), pas le point visé : celui-ci reste au centre au zoom 1 et bute sur sa portée
         // au zoom, là où le spectateur regarde le pointeur.
-        let camera = (zoom_camera > 0.0).then(|| crate::camera::CameraPose {
-            weight: zoom_camera,
-            aim: focus_in_cut(u_max, v_max, active_crop, zoom_aim, cut),
-            orbit: focus_in_cut(u_max, v_max, active_crop, zoom_orbit, cut),
-            zoom: p.zoom,
-            press,
-        });
+        // Sous le remplissage incliné, la coupe est déjà la fenêtre zoomée : la caméra filme la
+        // carte au zoom 1, entière et contenue dans son slot depuis toute l'orbite
+        // (`camera::View::new`), et l'œil se place sur le pointeur dans l'enregistrement entier,
+        // où vit le poids de l'orbite (rapportée à la fenêtre, elle sauterait à l'entrée du zoom).
+        let pose = |weight: f32, aim: [f32; 2], orbit: [f32; 2], zoom: f32| {
+            if fill_tilt {
+                crate::camera::CameraPose {
+                    weight,
+                    aim: [0.5; 2],
+                    orbit: focus_in_cut(u_max, v_max, active_crop, orbit, crop_cut),
+                    zoom: 1.0,
+                    press,
+                }
+            } else {
+                crate::camera::CameraPose {
+                    weight,
+                    aim: focus_in_cut(u_max, v_max, active_crop, aim, cut),
+                    orbit: focus_in_cut(u_max, v_max, active_crop, orbit, cut),
+                    zoom,
+                    press,
+                }
+            }
+        };
+        let camera = (zoom_camera > 0.0).then(|| pose(zoom_camera, zoom_aim, zoom_orbit, p.zoom));
         // La caméra réelle de la frame d'avant, dès qu'elle y était active — y compris quand elle
         // ne l'est plus à celle-ci (fin de sa moitié d'une transition vers un angle fixe) ; `None`
         // quand elle ne l'était pas, et le mode 8 reprend alors la rotation d'avant.
-        let camera_prev = (zoom_camera_prev > 0.0).then(|| crate::camera::CameraPose {
-            weight: zoom_camera_prev,
-            aim: focus_in_cut(u_max, v_max, active_crop, zoom_aim_prev, cut),
-            orbit: focus_in_cut(u_max, v_max, active_crop, zoom_orbit_prev, cut),
-            zoom: pp.zoom,
-            press,
-        });
+        let camera_prev = (zoom_camera_prev > 0.0)
+            .then(|| pose(zoom_camera_prev, zoom_aim_prev, zoom_orbit_prev, pp.zoom));
         let focus_plane = match camera {
+            // Le pointeur sur la carte, là où l'orbite du remplissage n'est pas dans la coupe.
+            Some(_) if fill_tilt => focus_in_cut(u_max, v_max, active_crop, zoom_orbit, cut),
             Some(pose) => pose.orbit,
             None => focus_in_cut(u_max, v_max, active_crop, p.focus, cut),
         };
@@ -3582,7 +3795,8 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         // la boîte, pas suivre le cadre.
         let frame_min_px = rw.min(rh);
         let s_px = [s_dst[2] * rw, s_dst[3] * rh];
-        let app_screen_radius_frac = scene.and_then(|s| s.layout.screen_radius_frac);
+        let app_screen_radius_frac = sampled_layout.as_ref().map(|s| s.layout.screen_radius_frac)
+            .unwrap_or_else(|| scene.and_then(|s| s.layout.screen_radius_frac));
         let scene_roundness_frac = scene.map(|s| s.effects.roundness_frac);
         // ---- Le rayon des coins, en UN seul endroit ----
         //
@@ -3600,7 +3814,7 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         // chaque bordure garde son épaisseur tout autour de chaque coin. Sous le chrome de
         // fenêtre, les coins HAUTS du métrage restent carrés, à ras de la barre : l'arrondi du
         // haut se fait une seule fois, par le cadre (`screen_square_top`, `screen_top_lift_px`).
-        let outer_radius_of = |s_px: [f32; 2]| match (cfg.rounded, app_screen_radius_frac, scene_roundness_frac) {
+        let radius_for = |s_px: [f32; 2], app_radius: Option<f32>| match (cfg.rounded, app_radius, scene_roundness_frac) {
             (false, _, _) => 0.0,
             (true, _, _) if frame_kind != crate::scene::SceneFrame::None => {
                 let t = scene.map(roundness_slider_position).unwrap_or(0.0);
@@ -3614,17 +3828,33 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
             // Fixture/bench (pas de scène) : chemin inspector historique, inchangé.
             (true, None, None) => p.screen.radius * lp.radius_scale,
         };
+        let outer_radius_of = |s_px: [f32; 2]| {
+            let target = radius_for(s_px, app_screen_radius_frac);
+            sampled_layout.as_ref().and_then(|sample| sample.from_layout.map(|from| {
+                let initial = radius_for(s_px, from.screen_radius_frac);
+                initial + (target - initial) * sample.progress
+            })).unwrap_or(target)
+        };
         let s_radius = screen_corner_radius_px(outer_radius_of(s_px), s_px);
         // Layouts en bloc : le slot masque l'écran (`ScreenMask`), avec les coins de l'écran AU
         // REPOS — la boîte, elle, grandit avec le zoom. `screen_cover` est le drapeau du slot :
         // l'app le lève pour ces deux layouts, sur un clip qui a une caméra, et pour le
         // remplissage du format, qui exclut les cadres (`formatFillAvailability`). Un cadre sous
         // un slot est donc toujours dans un bloc : il y devient le conteneur, au repos autour.
-        let screen_mask = scene.is_some_and(|s| s.layout.screen_cover).then(|| {
+        // Le remplissage incliné n'a pas de masque : sa boîte est le slot, et la carte penche entière.
+        let screen_mask = (screen_cover && !fill_tilt).then(|| {
             let slot_px = [s_base[2] * rw, s_base[3] * rh];
+            let cover_mix = if keep_screen_clip { 1.0 }
+                else { sampled_layout.as_ref().map(|s| s.screen_cover_mix).unwrap_or(1.0) };
+            let slot_radius = screen_corner_radius_px(outer_radius_of(slot_px), slot_px);
             ScreenMask {
-                rect: s_base,
-                radius_px: screen_corner_radius_px(outer_radius_of(slot_px), slot_px),
+                // A free PiP has no clipping; its equivalent mask is the zoomed box.
+                // Morph between that box and the fixed block slot before dropping the mask.
+                // Keep settled geometry bit-exact: a + (b - a) can round away from b.
+                rect: if cover_mix >= 1.0 { s_base } else if cover_mix <= 0.0 { s_dst }
+                    else { lerp4(s_dst, s_base, cover_mix) },
+                radius_px: if cover_mix >= 1.0 { slot_radius } else if cover_mix <= 0.0 { s_radius }
+                    else { lerp(s_radius, slot_radius, cover_mix) },
                 square_top: frame_kind == crate::scene::SceneFrame::Window,
             }
         });
@@ -3657,8 +3887,13 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         // l'écran consommant déjà `screen_radius_frac` du même calcul. La table ci-dessous en
         // était une SECONDE, indépendante — fraction différente (0.12 vs 0.06 côté web) et sans
         // bornes — donc écran et caméra ne pouvaient pas s'accorder.
-        let app_webcam_radius_frac = scene.and_then(|s| s.layout.webcam_radius_frac);
-        // Le rayon de la bulle au repos — le point de départ du mouvement, et son point de retour.
+        let app_webcam_radius_frac = sampled_layout.as_ref().map(|s| s.layout.webcam_radius_frac)
+            .unwrap_or_else(|| scene.and_then(|s| s.layout.webcam_radius_frac));
+        // Full Camera dissout la forme en prenant le cadre : le rayon fond vers 0, donc le cercle
+        // devient un rect à coins de plus en plus francs puis un plein cadre net — aucun masque
+        // ne survit au plein écran. Il fond sur sa propre courbe, en retard sur le rect
+        // (`camera_fullscreen_shape_at`). `computeCameraFullscreenRect` (TS) le lerpe encore
+        // avec le progrès, mais ce rayon-là n'habille qu'une `<video>` cachée.
         let base_radius = w_nominal_min
             * match app_webcam_radius_frac {
                 Some(f) => f,
@@ -3729,7 +3964,17 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         //    `s_dst.xy + local × s_dst.wh`.
         let focus = authored_focus;
 
+        // An opaque full-frame camera used to cover the screen by accident. Cutout makes
+    // that footage visible again, so stop drawing it once either camera-only path settles.
+    let show_screen = !lp.has_webcam || (cam_progress < 1.0 && match sampled_layout.as_ref() {
+        Some(sample) => sample.preset != "camera-only" || sample.progress < 1.0,
+        None => scene_preset.as_deref() != Some("camera-only"),
+    });
     let mut geo = FrameGeometry {
+        show_screen,
+        webcam_shadow: sampled_layout.as_ref().map(|s| s.webcam_shadow)
+            .unwrap_or_else(|| if matches!(scene_preset.as_deref(), Some("dual-frame") | Some("vertical-stack") | Some("camera-only")) { 0.0 } else { 1.0 })
+            * input.scene.and_then(|scene| scene.effects.webcam_shadow).unwrap_or(0.6).clamp(0.0, 1.0) / 0.6,
         scene_preset,
         mb_taps,
         mb_amount,
@@ -3743,6 +3988,8 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         camera_prev,
         padding_scale,
         cut,
+        content_cut: flat_cut,
+        fill_tilt,
         focus_plane,
         // Sans scène (bench fixture), aucune zoom region, donc aucun tilt : rien à défocaliser.
         depth_of_field: scene.is_some_and(|s| s.effects.depth_of_field),
@@ -3762,6 +4009,8 @@ pub fn plan_frame(input: &FrameGeometryInput) -> FrameGeometry {
         shape_fade,
         window_frame,
         screen_mask,
+        screen_turn,
+        screen_uv_max: [u_max, v_max],
         focus,
     };
     // Le projecteur d'un zoom automatique, maintenant que le cadre existe : son centre se lit sur
@@ -3965,10 +4214,126 @@ fn click_impact_at(
     )
 }
 
+/// Pose un point de la piste (repère normalisé de l'écran) sur la sortie, à travers le zoom, le
+/// layout et le tilt de la frame : ce que partagent le curseur dessiné (`plan_cursor`) et les
+/// effets shader (`effect_pointer`), pour qu'un effet voie la pointe là où le curseur se dessine.
+struct CursorPlacer<'a> {
+    g: &'a FrameGeometry,
+    track: &'a crate::cursor::CursorTrack,
+    uv_max: [f32; 2],
+    render_px: [f32; 2],
+    /// Le rect d'écran non incliné, en px.
+    s_px: [f32; 2],
+    tilt: Option<crate::regions::TiltedQuad>,
+    /// Centre du plan en px de sortie.
+    quad_center_px: [f32; 2],
+    model3d: bool,
+}
+
+impl<'a> CursorPlacer<'a> {
+    fn new(g: &'a FrameGeometry, input: &CursorPlanInput<'a>, model3d: bool) -> Self {
+        let [rw, rh] = input.render_px;
+        let s_px = [g.s_dst[2] * rw, g.s_dst[3] * rh];
+        CursorPlacer {
+            g,
+            track: input.track,
+            uv_max: [input.u_max, input.v_max],
+            render_px: input.render_px,
+            s_px,
+            tilt: g.screen_tilt(s_px),
+            quad_center_px: [(g.s_dst[0] + g.s_dst[2] * 0.5) * rw, (g.s_dst[1] + g.s_dst[3] * 0.5) * rh],
+            model3d,
+        }
+    }
+
+    /// La pointe à `t`, posée sur le point cliqué brut à chaque clic (`pinned_at`), pas sur la piste
+    /// lissée qui traîne derrière la souris. Sprite plat comme modèle 3D : le rebond, l'anneau
+    /// d'impact et `ctx.clicks` se centrent sur ce point brut, la pointe doit s'y trouver.
+    fn at(&self, t: f32) -> Option<(f32, f32)> {
+        self.track.pinned_at(t)
+    }
+
+    /// `None` hors de la coupe courante (zoom serré, hors écran).
+    fn place(&self, cxy: Option<(f32, f32)>, dst: [f32; 4]) -> Option<CursorPlacement> {
+        let [rw, rh] = self.render_px;
+        let [fx, fy] = cursor_plane_point(self.g.cut, self.uv_max, cxy?)?;
+        Some(match self.tilt.as_ref() {
+            Some(&quad) => CursorPlacement::Tilted {
+                plane_pt: [fx, fy],
+                quad,
+                center_px: self.quad_center_px,
+                screen_px: self.s_px,
+                render_px: [rw, rh],
+            },
+            // Le curseur modélisé a toujours besoin d'un plan : sur écran droit, un plan
+            // IDENTITÉ taillé dans `dst`. À rotation nulle `rotated_quad_corners_px` rend les
+            // coins exacts (±w/2, ±h/2, échelle 1) : même caméra, même mode 15.
+            None if self.model3d => {
+                let screen_px = [dst[2] * rw, dst[3] * rh];
+                CursorPlacement::Tilted {
+                    plane_pt: [fx, fy],
+                    quad: crate::regions::rotated_quad_corners_px(
+                        screen_px[0],
+                        screen_px[1],
+                        [0.0; 3],
+                        [0.0; 3],
+                    ),
+                    center_px: [(dst[0] + dst[2] * 0.5) * rw, (dst[1] + dst[3] * 0.5) * rh],
+                    screen_px,
+                    render_px: [rw, rh],
+                }
+            }
+            None => CursorPlacement::Upright { center: [dst[0] + fx * dst[2], dst[1] + fy * dst[3]] },
+        })
+    }
+}
+
+/// Ce que les effets shader lisent du pointeur (`ctx.cursor`, `ctx.clicks`), en 0..1 de SORTIE,
+/// zoom, layout et tilt appliqués : ce qu'un effet ne peut pas recalculer lui-même.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EffectPointer {
+    /// La pointe, là où le curseur se dessine ; `None` quand l'enregistrement l'a cachée
+    /// (`visible: false`) ou qu'elle sort de la coupe.
+    pub cursor: Option<[f32; 2]>,
+    /// Les clics des `shader_fx::CLICK_WINDOW_S` dernières secondes, du plus récent au plus ancien,
+    /// au plus `shader_fx::MAX_CLICKS` : le point de la pointe AU MOMENT du clic, et l'âge en
+    /// secondes.
+    pub clicks: Vec<([f32; 2], f32)>,
+}
+
+/// La pointe et les clics récents pour les effets, que le curseur soit dessiné ou non. Masqué par
+/// l'utilisateur (`cursor.show`, l'auto-hide, `hideCursor` d'un zoom), il reste la pointe de
+/// l'enregistrement : un effet peut suivre la souris, ou remplacer le curseur par son propre
+/// dessin. Seuls l'enregistrement qui la cache et la coupe qui la laisse dehors l'en privent.
+pub fn effect_pointer(g: &FrameGeometry, input: &CursorPlanInput) -> EffectPointer {
+    let model3d = input.live.cursor_model3d
+        && modelled_sprite(input.scene, input.track.type_at(input.t)).is_some();
+    let placer = CursorPlacer::new(g, input, model3d);
+    let cursor = input
+        .track
+        .visible_at(input.t)
+        .then(|| placer.place(placer.at(input.t), g.s_dst))
+        .flatten()
+        .map(|p| p.upright_center());
+    let clicks = input
+        .track
+        .clicks_with_points(input.t - crate::shader_fx::CLICK_WINDOW_S, input.t)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .take(crate::shader_fx::MAX_CLICKS)
+        .filter_map(|(tc, p)| Some((placer.place(Some(p), g.s_dst)?.upright_center(), input.t - tc)))
+        .collect();
+    EffectPointer { cursor, clicks }
+}
+
 /// `None` = rien à dessiner cette frame : curseur masqué, pointeur hors du rect source
 /// courant (zoom serré, hors écran), ou sprite réduit à rien au creux d'un click bounce
 /// extrême — un état normal en lecture, pas une erreur.
 pub fn plan_cursor(g: &FrameGeometry, input: &CursorPlanInput) -> Option<CursorPlan> {
+    if !g.show_screen {
+        return None;
+    }
     let (rw, rh) = (input.render_px[0], input.render_px[1]);
 
     // Caché par l'application (`visible: false`) : rien de ce plan n'est dessiné, ni le sprite,
@@ -3981,56 +4346,14 @@ pub fn plan_cursor(g: &FrameGeometry, input: &CursorPlanInput) -> Option<CursorP
         return None;
     }
 
-    let s_px = [g.s_dst[2] * rw, g.s_dst[3] * rh];
-    let tilt = g.screen_tilt(s_px);
-    let quad_center_px = [
-        (g.s_dst[0] + g.s_dst[2] * 0.5) * rw,
-        (g.s_dst[1] + g.s_dst[3] * 0.5) * rh,
-    ];
     let cursor_type = input.track.type_at(input.t);
-    let model_sprite =
-        modelled_sprite(input.scene, cursor_type).filter(|_| input.live.cursor_model3d);
+    let sprite = modelled_sprite(input.scene, cursor_type);
+    let model_sprite = sprite.filter(|_| input.live.cursor_model3d);
     let model3d = model_sprite.is_some();
-    let place = |cxy: Option<(f32, f32)>, dst: [f32; 4]| -> Option<CursorPlacement> {
-        cxy.and_then(|p| {
-            let [fx, fy] = cursor_plane_point(g.cut, [input.u_max, input.v_max], p)?;
-            Some(match tilt.as_ref() {
-                Some(&quad) => CursorPlacement::Tilted {
-                    plane_pt: [fx, fy],
-                    quad,
-                    center_px: quad_center_px,
-                    screen_px: s_px,
-                    render_px: [rw, rh],
-                },
-                // Le curseur modélisé a toujours besoin d'un plan : sur écran droit, un plan
-                // IDENTITÉ taillé dans `dst`. À rotation nulle `rotated_quad_corners_px` rend les
-                // coins exacts (±w/2, ±h/2, échelle 1) : même caméra, même mode 15.
-                None if model3d => {
-                    let screen_px = [dst[2] * rw, dst[3] * rh];
-                    CursorPlacement::Tilted {
-                        plane_pt: [fx, fy],
-                        quad: crate::regions::rotated_quad_corners_px(
-                            screen_px[0],
-                            screen_px[1],
-                            [0.0; 3],
-                            [0.0; 3],
-                        ),
-                        center_px: [(dst[0] + dst[2] * 0.5) * rw, (dst[1] + dst[3] * 0.5) * rh],
-                        screen_px,
-                        render_px: [rw, rh],
-                    }
-                }
-                None => CursorPlacement::Upright {
-                    center: [dst[0] + fx * dst[2], dst[1] + fy * dst[3]],
-                },
-            })
-        })
-    };
-    // Le curseur modélisé touche le plan à chaque clic : il se pose sur le point cliqué brut
-    // (`pinned_at`), pas sur la piste lissée qui traîne derrière la souris. Le sprite plat garde
-    // la piste telle quelle, son rendu est celui d'avant.
-    let at = |t: f32| if model3d { input.track.pinned_at(t) } else { input.track.at(t) };
-    let placement = place(at(input.t), g.s_dst)?;
+    let placer = CursorPlacer::new(g, input, model3d);
+    let (s_px, tilt, quad_center_px) = (placer.s_px, placer.tilt, placer.quad_center_px);
+    let place = |cxy: Option<(f32, f32)>, dst: [f32; 4]| placer.place(cxy, dst);
+    let placement = place(placer.at(input.t), g.s_dst)?;
 
     let lp = input.live;
     // `cursor_bounce_scale` est le clickBounce brut (0..5) : au-delà de 1/0.24 ≈ 4.17, le creux
@@ -4069,7 +4392,7 @@ pub fn plan_cursor(g: &FrameGeometry, input: &CursorPlanInput) -> Option<CursorP
     // La traînée ne remonte pas dans une phase cachée : à sa réapparition, le curseur ne vient pas
     // de là où il était caché.
     let trail_from = |t: f32| {
-        let prev = if input.track.visible_at(t) { place(at(t), g.s_dst_prev) } else { None };
+        let prev = if input.track.visible_at(t) { place(placer.at(t), g.s_dst_prev) } else { None };
         prev.unwrap_or(placement)
     };
     // La traînée indépendante (V2.7.2) prend la main sur la fenêtre d'obturation : une image ne
@@ -4245,7 +4568,10 @@ pub fn plan_cursor(g: &FrameGeometry, input: &CursorPlanInput) -> Option<CursorP
             cursor_pose(input.track, input.t, lp.cursor_bounce_scale, pointing)
         }),
         impacts,
-        glass: model_sprite.and_then(|s| s.sculpt.as_deref()).is_some_and(crate::sculpt::refracts),
+        glass: match model_sprite {
+            Some(s) => s.sculpt.as_deref().is_some_and(crate::sculpt::refracts),
+            None => sprite.and_then(|s| s.glass.as_deref()).is_some_and(|n| crate::sculpt::sculpted_shape(n).is_some()),
+        },
     })
 }
 
@@ -4949,12 +5275,13 @@ mod tests {
         assert!(BackgroundKey::of(None, blur, fallback, size).is_some(), "fond de repli");
     }
 
-    /// Les modèles 3D, et eux seuls, passent par la variante « modèles » du shader de calque.
+    /// Les modèles 3D et le verre à plat qui en reprend les formes, eux seuls, passent par la
+    /// variante « modèles » du shader de calque.
     #[test]
     fn only_the_3d_models_need_the_models_shader() {
-        for mode in 0..=18 {
+        for mode in 0..=19 {
             let cb = super::LayerCB { mode: mode as f32, ..Default::default() };
-            assert_eq!(cb.needs_models(), (15..=17).contains(&mode), "mode {mode}");
+            assert_eq!(cb.needs_models(), (15..=17).contains(&mode) || mode == 19, "mode {mode}");
         }
     }
 
@@ -5017,6 +5344,308 @@ mod tests {
 
     use super::*;
 
+    fn layout_region(preset: &str, start: f32, end: f32, camera: Option<crate::scene::SceneRect>) -> crate::scene::SceneLayoutRegion {
+        crate::scene::SceneLayoutRegion {
+            clip_index: 0, start_sec: start, end_sec: end, preset: preset.to_owned(),
+            layout: crate::scene::ResolvedClipLayout {
+                screen_rect: crate::scene::SceneRect { x: 0.1, y: 0.1, width: 0.8, height: 0.8 },
+                webcam_rect: camera, screen_radius_frac: None, webcam_radius_frac: Some(0.0),
+                webcam_shape: Some("rectangle".to_owned()), screen_cover: false,
+            },
+            webcam_reactive_zoom: false, from_layout: None, from_preset: None, from_webcam_reactive_zoom: None,
+            keep_screen_clip_from_sec: None, transition_start_sec: start, transition_sec: 0.0,
+        }
+    }
+
+    #[test]
+    fn layout_partition_controls_real_frame_geometry() {
+        let mut scene = golden_scene();
+        scene.output.width = 1170;
+        scene.output.height = 658;
+        let full = crate::scene::SceneRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 };
+        scene.layout_regions = vec![layout_region("camera-only", 0.0, 5.0, Some(full)),
+            layout_region("no-webcam", 5.0, 10.0, None)];
+        let cfg = crate::config::all().pop().expect("compositor config");
+        let mut input = golden_input(&scene, &cfg);
+        input.live.has_webcam = true;
+        input.timeline_t_override = Some(2.0);
+        let camera = plan_frame(&input);
+        assert_eq!(camera.scene_preset.as_deref(), Some("camera-only"));
+        assert!((camera.w_dst[2] - 1.0).abs() < 0.001);
+        assert!((camera.w_dst[3] - 1.0).abs() < 0.001);
+        assert_eq!(camera.w_radius, 0.0);
+        assert!(!camera.show_screen, "camera-only must hide the footage even with a transparent camera");
+        input.live.has_webcam = false;
+        assert!(plan_frame(&input).show_screen, "footage without a camera must keep its screen");
+        input.live.has_webcam = true;
+        input.timeline_t_override = Some(5.0);
+        let screen = plan_frame(&input);
+        assert_eq!(screen.scene_preset.as_deref(), Some("no-webcam"));
+        assert_eq!(screen.w_dst[2], 0.0);
+        assert_eq!(screen.w_dst[3], 0.0);
+        assert!(screen.show_screen);
+    }
+
+    #[test]
+    fn a_layout_passage_keeps_zoom_inside_its_slot_and_restores_pip_overflow() {
+        for preset in ["dual-frame", "vertical-stack"] {
+            for frame in [crate::scene::SceneFrame::None, crate::scene::SceneFrame::Window,
+                crate::scene::SceneFrame::Laptop, crate::scene::SceneFrame::Phone,
+                crate::scene::SceneFrame::Monitor] {
+                let mut scene = zoomed_golden_scene();
+                scene.effects.frame = frame;
+                let mut block = layout_region(preset, 0.0, 3.0, None);
+                block.layout.screen_cover = true;
+                let pip = layout_region("picture-in-picture", 3.0, 10.0, None);
+                let slot = block.layout.screen_rect;
+                scene.layout_regions = vec![block, pip];
+                let cfg = crate::config::all().pop().expect("compositor config");
+                let mut input = golden_input(&scene, &cfg);
+                input.timeline_t_override = Some(1.5);
+                let inside = plan_frame(&input);
+                let mask = inside.screen_mask.expect("the active block passage owns the mask");
+                assert_eq!(mask.rect, [slot.x, slot.y, slot.width, slot.height]);
+                let pixels = [inside.s_dst[2] * input.render_px[0], inside.s_dst[3] * input.render_px[1]];
+                let (drawn, _, _, _) = inside.mask_flat_screen(inside.s_dst, inside.cut, pixels, inside.s_radius, input.render_px);
+                assert!(contains(mask.rect, drawn, 1e-5), "{preset}: zoom escaped the slot");
+                input.timeline_t_override = Some(3.5);
+                let outside = plan_frame(&input);
+                assert!(outside.screen_mask.is_none(), "PiP must restore zoom overflow");
+            }
+        }
+    }
+
+    #[test]
+    fn layout_transition_is_source_anchored_and_never_crosses_clip_identity() {
+        let mut scene = golden_scene();
+        let full = crate::scene::SceneRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 };
+        let mut region = layout_region("camera-only", 3.0, 10.0, Some(full));
+        let mut from = region.layout.clone();
+        from.webcam_rect = Some(crate::scene::SceneRect { x: 0.8, y: 0.8, width: 0.2, height: 0.2 });
+        region.from_layout = Some(from);
+        region.transition_start_sec = 3.0;
+        region.transition_sec = 0.2;
+        scene.layout_regions = vec![region];
+        assert!((scene.layout_at(3.1).unwrap().layout.webcam_rect.unwrap().width - 0.6).abs() < 0.001);
+        assert_eq!(scene.layout_at(3.5).unwrap().layout.webcam_rect.unwrap().width, 1.0);
+        let cfg = crate::config::all().pop().expect("compositor config");
+        let mut input = golden_input(&scene, &cfg);
+        input.live.has_webcam = true;
+        input.timeline_t_override = Some(3.1);
+        assert!(plan_frame(&input).show_screen, "the incoming camera has not covered the screen yet");
+        input.timeline_t_override = Some(3.5);
+        assert!(!plan_frame(&input).show_screen, "the settled camera-only passage hides the footage");
+        assert!(scene.layout_at(10.0).is_none());
+        let other = scene.for_clip_window(1, 0.0, 10.0);
+        assert!(other.layout_at(3.1).is_none());
+        let trimmed = scene.for_clip_window(0, 3.5, 7.0);
+        assert_eq!(trimmed.layout_at(3.5).unwrap().layout.webcam_rect.unwrap().width, 1.0);
+    }
+
+    #[test]
+    fn hard_layout_cuts_do_not_trail_the_previous_layout() {
+        use crate::scene::SceneRect;
+        let cfg = crate::config::all().pop().expect("compositor config");
+        let full = SceneRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 };
+        for explicit_from in [false, true] {
+            let mut scene = golden_scene();
+            scene.effects.motion_blur = 1.0;
+            let source = layout_region("picture-in-picture", 0.0, 3.0,
+                Some(SceneRect { x: 0.7, y: 0.7, width: 0.2, height: 0.2 }));
+            let mut target = layout_region("camera-only", 3.0, 10.0, Some(full));
+            target.layout.screen_rect = full;
+            target.from_layout = explicit_from.then(|| source.layout.clone());
+            target.transition_sec = 0.0;
+            scene.layout_regions = vec![source, target];
+            assert!(scene.layout_at(3.0).unwrap().hard_cut);
+            let mut input = golden_input(&scene, &cfg);
+            input.timeline_t_override = Some(3.0);
+            let g = plan_frame(&input);
+            assert!(g.mb_amount > 0.0);
+            assert_eq!(g.s_dst, g.s_dst_prev, "a hard cut must not smear the old screen");
+            assert_eq!(g.w_dst, g.w_dst_prev, "a hard cut must not smear the old camera");
+        }
+    }
+
+    #[test]
+    fn animated_layout_changes_keep_the_previous_frame_for_motion_blur() {
+        use crate::scene::SceneRect;
+        let cfg = crate::config::all().pop().expect("compositor config");
+        let mut scene = golden_scene();
+        scene.effects.motion_blur = 1.0;
+        let full = SceneRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 };
+        let source = layout_region("picture-in-picture", 0.0, 3.0,
+            Some(SceneRect { x: 0.7, y: 0.7, width: 0.2, height: 0.2 }));
+        let mut target = layout_region("camera-only", 3.0, 10.0, Some(full));
+        target.layout.screen_rect = full;
+        target.from_layout = Some(source.layout.clone());
+        target.transition_sec = 0.2;
+        scene.layout_regions = vec![source, target];
+        assert!(!scene.layout_at(3.1).unwrap().hard_cut);
+        let mut input = golden_input(&scene, &cfg);
+        input.timeline_t_override = Some(3.1);
+        let g = plan_frame(&input);
+        assert_ne!(g.s_dst, g.s_dst_prev, "an animated screen keeps its motion trail");
+        assert_ne!(g.w_dst, g.w_dst_prev, "an animated camera keeps its motion trail");
+    }
+
+    #[test]
+    fn layout_animation_does_not_puff_the_footage_during_an_existing_zoom() {
+        use crate::scene::SceneRect;
+        let mut scene = golden_scene();
+        scene.effects.frame = crate::scene::SceneFrame::Phone;
+        scene.crop_by_clip = vec![None];
+        let mut zoom = zoomed_golden_scene().zoom_regions.remove(0);
+        zoom.start_sec = 0.963;
+        zoom.end_sec = 1.301;
+        zoom.scale = 1.8;
+        let mut later_zoom = zoom.clone();
+        later_zoom.start_sec = 5.0;
+        later_zoom.end_sec = 6.0;
+        scene.zoom_regions = vec![zoom, later_zoom];
+        let screen = SceneRect { x: 0.114792, y: 0.077604, width: 0.770416, height: 0.292708 };
+        let mut block = layout_region("vertical-stack", 0.0, 1.129, None);
+        block.layout.screen_rect = screen;
+        block.layout.screen_cover = true;
+        let mut pip = layout_region("picture-in-picture", 1.129, 2.163, None);
+        pip.layout.screen_rect = SceneRect { y: 0.353646, ..screen };
+        pip.from_layout = Some(block.layout.clone());
+        pip.transition_sec = 0.2;
+        pip.keep_screen_clip_from_sec = Some(1.129);
+        let mut no_camera = layout_region("no-webcam", 2.163, 10.0, None);
+        no_camera.layout.screen_rect = pip.layout.screen_rect;
+        no_camera.from_layout = Some(pip.layout.clone());
+        no_camera.transition_sec = 0.1345;
+        no_camera.keep_screen_clip_from_sec = Some(1.129);
+        scene.layout_regions = vec![block, pip, no_camera];
+        let cfg = crate::config::all().pop().expect("compositor config");
+        let sample = |t| {
+            let mut input = golden_input(&scene, &cfg);
+            input.render_px = [1298.0, 1920.0];
+            input.timeline_t_override = Some(t);
+            plan_frame(&input)
+        };
+        // Same footage size at both endpoints: moving from top to centre must not inflate it.
+        for frame in 0..=180 {
+            let t = 1.129 + frame as f32 / 120.0;
+            let g = sample(t);
+            assert!((g.frame_box()[2] - screen.width).abs() < 0.0001,
+                "at {t}: the footage grew to {} instead of {}", g.frame_box()[2], screen.width);
+            assert!((g.frame_box()[3] - screen.height).abs() < 0.0001,
+                "at {t}: the footage height pulsed");
+        }
+        assert!(sample(1.25).s_dst[2] > screen.width + 0.1, "the existing zoom still runs inside");
+        let next = sample(5.5);
+        assert!(next.screen_mask.is_none(), "a later independent PiP zoom must stay free");
+        assert!(next.s_dst[2] > screen.width + 0.1);
+    }
+
+    #[test]
+    fn layout_animation_preserves_camera_roundness_while_it_disappears() {
+        use crate::scene::SceneRect;
+        let cfg = crate::config::all().pop().expect("compositor config");
+        for radius in [0.0, 0.06, 0.3, 0.5] {
+            for appearing in [false, true] {
+                let mut scene = golden_scene();
+                let mut camera = layout_region("picture-in-picture", 0.0, 3.0,
+                    Some(SceneRect { x: 0.7, y: 0.6, width: 0.2, height: 0.2 * 16.0 / 9.0 }));
+                camera.layout.webcam_radius_frac = Some(radius);
+                let mut hidden = layout_region("no-webcam", 0.0, 3.0, None);
+                hidden.layout.webcam_radius_frac = None;
+                let (source, mut target) = if appearing { (hidden, camera) } else { (camera, hidden) };
+                target.start_sec = 3.0;
+                target.end_sec = 10.0;
+                target.transition_start_sec = 3.0;
+                target.transition_sec = 0.2;
+                target.from_layout = Some(source.layout.clone());
+                scene.layout_regions = vec![source, target];
+                for progress in [0.05, 0.25, 0.5, 0.75, 0.95] {
+                    let mut input = golden_input(&scene, &cfg);
+                    input.render_px = [1920.0, 1080.0];
+                    input.timeline_t_override = Some(3.0 + 0.2 * progress);
+                    let g = plan_frame(&input);
+                    let side = (g.w_dst[2] * 1920.0).min(g.w_dst[3] * 1080.0);
+                    assert!(side > 0.0);
+                    assert!((g.w_radius / side - radius).abs() < 0.0001,
+                        "roundness {radius}, appearing {appearing}, progress {progress}: got {}", g.w_radius / side);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_layout_pair_has_continuous_footage_at_both_transition_edges() {
+        use crate::scene::{SceneFrame, SceneRect};
+        let presets = ["picture-in-picture", "dual-frame", "vertical-stack", "camera-only", "no-webcam"];
+        let resolved = |preset: &str, start: f32, end: f32| {
+            let block = matches!(preset, "dual-frame" | "vertical-stack");
+            let camera = match preset {
+                "no-webcam" => None,
+                "camera-only" => Some(SceneRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }),
+                "picture-in-picture" => Some(SceneRect { x: 0.7, y: 0.65, width: 0.15, height: 0.15 * 16.0 / 9.0 }),
+                _ => Some(SceneRect { x: 0.65, y: 0.2, width: 0.25, height: 0.6 }),
+            };
+            let mut region = layout_region(preset, start, end, camera);
+            region.layout.screen_rect = if block {
+                SceneRect { x: 0.1, y: 0.2, width: 0.45, height: 0.6 }
+            } else { SceneRect { x: 0.1, y: 0.1, width: 0.8, height: 0.8 } };
+            region.layout.screen_cover = block;
+            region.layout.screen_radius_frac = block.then_some(0.06);
+            region.layout.webcam_radius_frac = Some(if preset == "picture-in-picture" { 0.5 } else { 0.0 });
+            region.webcam_reactive_zoom = preset == "picture-in-picture";
+            region
+        };
+        let cfg = crate::config::all().pop().expect("compositor config");
+        for from in presets {
+            for to in presets {
+                if from == to { continue; }
+                for frame in [SceneFrame::None, SceneFrame::Window, SceneFrame::Laptop] {
+                    for zoom in [1.0, 2.0] {
+                        let mut scene = zoomed_golden_scene();
+                        scene.effects.frame = frame;
+                        scene.zoom_regions[0].scale = zoom;
+                        let source = resolved(from, 0.0, 3.0);
+                        let mut target = resolved(to, 3.0, 10.0);
+                        target.from_layout = Some(source.layout.clone());
+                        target.from_preset = Some(from.to_owned());
+                        target.from_webcam_reactive_zoom = Some(source.webcam_reactive_zoom);
+                        target.transition_sec = 0.2;
+                        scene.layout_regions = vec![source, target];
+                        let sample = |t| {
+                            let mut input = golden_input(&scene, &cfg);
+                            input.render_px = [1920.0, 1080.0];
+                            input.timeline_t_override = Some(t);
+                            plan_frame(&input)
+                        };
+                        for edge in [3.0, 3.2] {
+                            let a = sample(edge - 0.00001);
+                            let b = sample(edge + 0.00001);
+                            let visible = |g: &FrameGeometry| {
+                                g.mask_flat_screen(g.s_dst, g.cut,
+                                    [g.s_dst[2] * 1920.0, g.s_dst[3] * 1080.0], g.s_radius, [1920.0, 1080.0])
+                            };
+                            let (ad, au, _, ar) = visible(&a);
+                            let (bd, bu, _, br) = visible(&b);
+                            for k in 0..4 {
+                                assert!((ad[k] - bd[k]).abs() < 0.0001,
+                                    "{from} → {to}, {frame:?}, zoom {zoom}, edge {edge}: footage jumped {ad:?} → {bd:?}");
+                                assert!((au[k] - bu[k]).abs() < 0.0001,
+                                    "{from} → {to}, edge {edge}: crop jumped {au:?} → {bu:?}");
+                                if a.w_dst[2].max(b.w_dst[2]) > 0.0001 {
+                                    assert!((a.w_dst[k] - b.w_dst[k]).abs() < 0.0001,
+                                        "{from} → {to}, edge {edge}: camera jumped");
+                                }
+                            }
+                            assert!((ar - br).abs() < 0.1, "{from} → {to}, edge {edge}: corners jumped {ar} → {br}");
+                            assert!((a.webcam_shadow - b.webcam_shadow).abs() < 0.0001,
+                                "{from} → {to}: camera shadow jumped");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// La scène de référence du golden : un cas qui exerce le padding, le crop, le zoom,
     /// une caméra PiP décalée, un rayon et une inclinaison nulle.
     fn golden_scene() -> Scene {
@@ -5056,6 +5685,19 @@ mod tests {
             timeline_t_override: Some(1.5),
             // Distinct de `source_t` et de `frame / FPS` : un croisement des trois se verrait.
             programme_time: Some(2.25),
+        }
+    }
+
+    #[test]
+    fn webcam_shadow_preserves_old_scenes_and_scales_independently() {
+        let mut scene = golden_scene();
+        let cfg = crate::config::all().pop().expect("compositor config");
+        let baseline = plan_frame(&golden_input(&scene, &cfg));
+        for (strength, scale) in [(0.0, 0.0), (0.3, 0.5), (0.6, 1.0), (0.9, 1.5)] {
+            scene.effects.webcam_shadow = Some(strength);
+            let frame = plan_frame(&golden_input(&scene, &cfg));
+            assert!((frame.webcam_shadow - baseline.webcam_shadow * scale).abs() < 1e-5);
+            assert_eq!(frame.w_dst, baseline.w_dst);
         }
     }
 
@@ -5178,6 +5820,74 @@ mod tests {
         // Et sans zoom, l'ancre EST la boîte écran : `s_ann` ne doit pas devenir un rect
         // parallèle qui dériverait de `s_dst` pour d'autres raisons (padding, cover, crop).
         assert_eq!(a.s_ann, a.s_dst, "sans zoom, ancre et boîte écran coïncident");
+    }
+
+    /// Full Camera coupée par un trim (source 15 → 16) : la première frame après la coupe garde
+    /// la caméra plein cadre ET sa frame précédente aussi. Celle-ci tombait dans le trou du trim,
+    /// où aucun morceau de la région ne vit, donc au coin PiP : le flou de mouvement traînait la
+    /// caméra du plein cadre au coin sur cette frame-là (passe e2e de v2.1.0-rc.1).
+    #[test]
+    fn the_first_frame_after_a_cut_inside_full_camera_has_no_trail() {
+        let cfg = crate::config::all().pop().expect("au moins une config");
+        let scene = Scene::from_json(
+            r##"{
+            "clips":[{"screenPath":"/s.mp4","webcamPath":"/w.mp4","sourceStartSec":0,"sourceEndSec":15,"webcamOffsetSec":0,"hasAudio":true},
+                     {"screenPath":"/s.mp4","webcamPath":"/w.mp4","sourceStartSec":16,"sourceEndSec":20,"webcamOffsetSec":0,"hasAudio":true}],
+            "layout":{"preset":"picture-in-picture","webcamSize":0.44,"webcamShape":"circle","webcamMirror":false,
+                      "webcamPosition":{"cx":0.8577,"cy":0.8159},"webcamReactiveZoom":false},
+            "effects":{"padding":0.51,"blur":false,"shadow":0.35,"roundnessFrac":0.0255,"motionBlur":0.35},
+            "background":{"kind":"color","color":"#1e1e2e"},
+            "zoomRegions":[],
+            "cameraFullscreenRegions":[{"clipIndex":0,"startSec":13,"endSec":15,"continuesAfter":true},
+                                       {"clipIndex":1,"startSec":16,"endSec":18,"continuesBefore":true}],
+            "cursor":{"show":true,"size":7.76,"smoothing":0,"motionBlur":0.35,"clickBounce":1,"clipToBounds":false,"theme":"default"},
+            "output":{"width":1170,"height":658,"fps":60}
+        }"##,
+        )
+        .expect("scène coupée")
+        .for_clip_window(1, 16.0, 20.0);
+        let mut input = golden_input(&scene, &cfg);
+        // Une frame écran à 60 i/s qui tombe juste après la coupe, comme 16.0008 s dans la passe.
+        input.timeline_t_override = Some(16.0008);
+        let g = plan_frame(&input);
+
+        assert_eq!(g.w_dst, [0.0, 0.0, 1.0, 1.0], "la caméra reste plein cadre à travers le trim");
+        assert_eq!(g.w_dst_prev, g.w_dst, "pas de traînée depuis le trou du trim");
+    }
+
+    /// La même coupe, mais la première frame du clip tombe PILE sur son début, comme à l'export
+    /// (`walk_composited_timeline` pose `target_source_time as f32`), et ce début n'est pas exact
+    /// en f32 : `11.388f32` relu en f64 vaut 11.38799953…, sous le début du clip. La borne de la
+    /// frame précédente ne s'appliquait donc pas, alors que la phase Full Camera, comparée en
+    /// f32, voyait déjà la caméra plein cadre : frame 600 traînée vers le coin PiP à l'export et
+    /// dans `getFrames` (passe e2e macOS de v2.1.0-rc.3).
+    #[test]
+    fn the_first_frame_of_a_clip_starting_inside_full_camera_has_no_trail() {
+        let cfg = crate::config::all().pop().expect("au moins une config");
+        let scene = Scene::from_json(
+            r##"{
+            "clips":[{"screenPath":"/s.mp4","webcamPath":"/w.mp4","sourceStartSec":0,"sourceEndSec":10.001,"webcamOffsetSec":0,"hasAudio":true},
+                     {"screenPath":"/s.mp4","webcamPath":"/w.mp4","sourceStartSec":11.388,"sourceEndSec":27.12,"webcamOffsetSec":0,"hasAudio":true}],
+            "layout":{"preset":"picture-in-picture","webcamSize":0.44,"webcamShape":"circle","webcamMirror":false,
+                      "webcamPosition":{"cx":0.8577,"cy":0.8159},"webcamReactiveZoom":false},
+            "effects":{"padding":0.51,"blur":false,"shadow":0.35,"roundnessFrac":0.0255,"motionBlur":0.2},
+            "background":{"kind":"color","color":"#1e1e2e"},
+            "zoomRegions":[],
+            "cameraFullscreenRegions":[{"clipIndex":0,"startSec":8.006,"endSec":10.001,"continuesAfter":true},
+                                       {"clipIndex":1,"startSec":11.388,"endSec":14.061,"continuesBefore":true}],
+            "cursor":{"show":true,"size":7.76,"smoothing":0,"motionBlur":0.35,"clickBounce":1,"clipToBounds":false,"theme":"default"},
+            "output":{"width":1080,"height":1920,"fps":60}
+        }"##,
+        )
+        .expect("scène coupée")
+        .for_clip_window(1, 11.388, 27.12);
+        assert!(f64::from(11.388f32) < 11.388, "le cas suppose un début inexact en f32");
+        let mut input = golden_input(&scene, &cfg);
+        input.timeline_t_override = Some(11.388f64 as f32);
+        let g = plan_frame(&input);
+
+        assert_eq!(g.w_dst, [0.0, 0.0, 1.0, 1.0], "la caméra reste plein cadre à travers le trim");
+        assert_eq!(g.w_dst_prev, g.w_dst, "pas de traînée depuis le trou du trim");
     }
 
     /// La caméra en orbite, en focus auto : celle qui bouge avec le pointeur. Sans piste, elle
@@ -6841,6 +7551,20 @@ mod tests {
     /// Un clip 16:9 dans une sortie 9:16 remplie (`screenCover` + `screenFollow`) : la boîte écran
     /// est la zone paddée entière, `follow` décide si la fenêtre suit le pointeur.
     fn fill_plan(follow: bool, pointer: Option<(f32, f32)>) -> FrameGeometry {
+        fill_plan_with(follow, pointer, "[]")
+    }
+
+    /// `fill_plan`, avec ces `zoomRegions`.
+    fn fill_plan_with(follow: bool, pointer: Option<(f32, f32)>, zoom_regions: &str) -> FrameGeometry {
+        fill_plan_track(follow, pointer.map(|(x, y)| parked_track(x, y)), zoom_regions)
+    }
+
+    /// `fill_plan_with`, sur cette piste curseur.
+    fn fill_plan_track(
+        follow: bool,
+        track: Option<&'static crate::cursor::CursorTrack>,
+        zoom_regions: &str,
+    ) -> FrameGeometry {
         let scene = Scene::from_json(&format!(
             r##"{{
             "clips":[{{"screenPath":"/s.mp4","webcamPath":"","sourceStartSec":0,"sourceEndSec":10,"webcamOffsetSec":0,"hasAudio":false}}],
@@ -6849,8 +7573,8 @@ mod tests {
                       "screenCover":true,"screenFollow":{follow}}},
             "effects":{{"padding":0.5,"blur":false,"shadow":0.5,"roundnessFrac":0.02,"motionBlur":0}},
             "background":{{"kind":"color","color":"#1e1e2e"}},
-            "zoomRegions":[],
-            "cursor":{{"show":false,"size":1,"smoothing":0,"motionBlur":0,"clickBounce":1,"clipToBounds":false,"theme":"default"}},
+            "zoomRegions":{zoom_regions},
+            "cursor":{{"show":true,"size":1,"smoothing":0,"motionBlur":0,"clickBounce":1,"clipToBounds":false,"theme":"default"}},
             "cropByClip":[null],
             "output":{{"width":1080,"height":1920,"fps":60}}
         }}"##
@@ -6859,7 +7583,7 @@ mod tests {
         let cfg = crate::config::all().pop().expect("au moins une config");
         let mut input = golden_input(&scene, &cfg);
         input.render_px = [1080.0, 1920.0];
-        input.cursor = pointer.map(|(x, y)| parked_track(x, y));
+        input.cursor = track;
         plan_frame(&input)
     }
 
@@ -6949,6 +7673,132 @@ mod tests {
             shown.is_some_and(|f| (0.0..=1.0).contains(&f.center[0])),
             "la cible est visible, le projecteur devrait l'être aussi : {shown:?}"
         );
+    }
+    /// Le remplissage sous un plan incliné, angle fixe ou caméra en orbite : c'est la CARTE qui
+    /// penche, entière, ses quatre coins arrondis. Son slot n'est pas un conteneur qu'on voit,
+    /// comme celui d'un bloc : y rogner le plan de l'enregistrement entier coupait des coins à plat
+    /// (v2.0.0 à v2.1.0).
+    ///
+    /// * aucun masque ne rogne le plan, et sa boîte est le slot ;
+    /// * la carte montre ce qu'un zoom à plat y montre : la même fenêtre zoomée ;
+    /// * le plan tient dans la sortie, centré sur le slot ;
+    /// * à plat, rien ne change : le slot masque toujours la boîte zoomée.
+    #[test]
+    fn a_tilted_zoom_tilts_the_whole_filled_card() {
+        let render = [1080.0f32, 1920.0];
+        let zoom = |rotation: &str| {
+            format!(r#"[{{"clipIndex":0,"startSec":0.0,"endSec":5.0,"scale":2.0,"focusX":0.3,"focusY":0.6,"rotation":{rotation}}}]"#)
+        };
+        let pointer = Some((0.85, 0.8));
+        // La fenêtre que la carte montre, en UV : le slot reporté par s_dst → cut.
+        let seen = |g: &FrameGeometry| -> [f32; 4] {
+            let (s, d, c) = (g.s_ann, g.s_dst, g.cut);
+            let x = |f: f32| c[0] + (f - d[0]) / d[2] * (c[2] - c[0]);
+            let y = |f: f32| c[1] + (f - d[1]) / d[3] * (c[3] - c[1]);
+            [x(s[0]), y(s[1]), x(s[0] + s[2]), y(s[1] + s[3])]
+        };
+        for (rotation, flat_rotation) in [
+            (r#""iso""#, "null"),
+            (r#""right""#, "null"),
+            (ORBIT, r#"null,"focusMode":"auto""#),
+        ] {
+            let flat = fill_plan_with(true, pointer, &zoom(flat_rotation));
+            assert!(!flat.tilted(), "{rotation} : garde, le zoom à plat est droit");
+            assert!(flat.screen_mask.is_some(), "{rotation} : à plat, le slot masque la boîte zoomée");
+            assert!(!contains(flat.s_ann, flat.s_dst, 1e-3), "{rotation} : garde, la boîte à plat déborde");
+
+            let g = fill_plan_with(true, pointer, &zoom(rotation));
+            assert!(g.tilted(), "{rotation} : garde, l'écran doit pencher");
+            assert_eq!(g.screen_mask, None, "{rotation} : un rect droit rogne la carte inclinée");
+            for k in 0..4 {
+                assert!((g.s_dst[k] - g.s_ann[k]).abs() < 1e-5, "{rotation} : boîte {:?}, slot {:?}", g.s_dst, g.s_ann);
+            }
+            let (w, wf) = (seen(&g), seen(&flat));
+            for k in 0..4 {
+                assert!((w[k] - wf[k]).abs() < 1e-4, "{rotation} : fenêtre {w:?}, à plat {wf:?}");
+            }
+
+            let s_px = [g.s_dst[2] * render[0], g.s_dst[3] * render[1]];
+            let quad = g.screen_tilt(s_px).expect("incliné");
+            let c = g.screen_center_px(render);
+            let slot_c = [(g.s_ann[0] + g.s_ann[2] * 0.5) * render[0], (g.s_ann[1] + g.s_ann[3] * 0.5) * render[1]];
+            let mut mean = [0.0f32; 2];
+            for &(x, y) in &quad.corners {
+                let (x, y) = (c[0] + x, c[1] + y);
+                assert!((0.0..=render[0]).contains(&x) && (0.0..=render[1]).contains(&y), "{rotation} : coin ({x}, {y}) hors de la sortie");
+                mean = [mean[0] + x * 0.25, mean[1] + y * 0.25];
+            }
+            let off = (mean[0] - slot_c[0]).hypot(mean[1] - slot_c[1]);
+            assert!(off < 0.1 * s_px[0].min(s_px[1]), "{rotation} : carte à {off} px du slot");
+
+            let cb = tilted_screen_cb(&quad, s_px, c, g.cut, g.focus_plane, g.s_radius, 0.0, false, render, g.screen_mask, None);
+            assert_eq!(cb.color[3], 0.0, "{rotation} : aucun slot ne rogne le plan");
+            assert!(cb.radius_px > 1.0, "{rotation} : coins arrondis attendus, rayon {}", cb.radius_px);
+        }
+    }
+
+    /// Sous le remplissage incliné, la carte ne montre que la fenêtre zoomée : un flou posé sur
+    /// le métrage (ses fractions sont celles de l'enregistrement entier) couvre toujours le
+    /// contenu qu'il cache, là où le curseur, passé par la coupe, le voit. Le gimbal de l'éditeur
+    /// (`footage_quad`) pose ce point au même endroit, et l'aspect est celui de l'enregistrement.
+    #[test]
+    fn a_privacy_mask_covers_its_content_on_a_tilted_filled_card() {
+        let render = [1080.0f32, 1920.0];
+        let p = (0.85f32, 0.8f32);
+        let uv_max = [1.0, 1080.0 / 1088.0];
+        for rotation in [r#""iso""#, ORBIT] {
+            let zoom = format!(r#"[{{"clipIndex":0,"startSec":0.0,"endSec":5.0,"scale":2.0,"focusX":0.85,"focusY":0.8,"rotation":{rotation}}}]"#);
+            let g = fill_plan_with(true, Some(p), &zoom);
+            assert!(g.fill_tilt, "{rotation} : garde, remplissage incliné");
+            let s_px = [g.s_dst[2] * render[0], g.s_dst[3] * render[1]];
+            let quad = g.screen_tilt(s_px).expect("incliné");
+            let c = g.screen_center_px(render);
+            // Où le contenu en `p` est dessiné, par la coupe comme le curseur.
+            let plane = cursor_plane_point(g.cut, uv_max, p).expect("garde : le point est sur la carte");
+            let (sx, sy) = quad.point_px(plane[0], plane[1]);
+            let seen = [c[0] + sx, c[1] + sy];
+
+            let mut a = blur_annotation("");
+            (a.w, a.h) = (0.04, 0.04);
+            (a.x, a.y) = (p.0 - 0.02, p.1 - 0.02);
+            let m = g.privacy_mask(&a, render).expect("masque");
+            let pts = m.warp.expect("incliné").map(|[x, y]| [m.dst[0] * render[0] + x, m.dst[1] * render[1] + y]);
+            let cross = |a: [f32; 2], b: [f32; 2], q: [f32; 2]| (b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0]);
+            let sides: Vec<f32> = (0..4).map(|i| cross(pts[i], pts[(i + 1) % 4], seen)).collect();
+            assert!(
+                sides.iter().all(|&s| s >= 0.0) || sides.iter().all(|&s| s <= 0.0),
+                "{rotation} : le masque {pts:?} rate le contenu, dessiné en {seen:?}"
+            );
+            // Le grain grandit avec le contenu, comme à plat.
+            assert!(m.strength > 1.5, "{rotation} : force {}", m.strength);
+
+            // Le gimbal : le métrage entier, que la carte ne montre qu'en partie.
+            let f = g.footage_quad(render);
+            assert!(f.corners.iter().any(|q| q[0] < 0.0 || q[0] > 1.0 || q[1] < 0.0 || q[1] > 1.0), "{rotation} : gimbal réduit à la carte, {:?}", f.corners);
+            let ar = g.footage_aspect(render);
+            assert!((ar - 1920.0 / 1080.0).abs() < 1e-2, "{rotation} : aspect {ar}");
+        }
+    }
+
+    /// Le flou de mouvement de la carte inclinée du remplissage reste par pixel : la carte est
+    /// fixe dans son slot, seul le métrage bouge dedans. Le flou rigide (mode 18) l'étalait le
+    /// long du chemin du contenu, bords et coins compris.
+    #[test]
+    fn a_tilted_filled_card_keeps_a_per_pixel_motion_blur() {
+        let moving: &'static crate::cursor::CursorTrack = Box::leak(Box::new(crate::cursor::CursorTrack::new(
+            (0..=150).map(|i| (i as f32 / 30.0, 0.2 + 0.6 * i as f32 / 150.0, 0.5)).collect(),
+            vec![],
+            vec![],
+        )));
+        let render = [1080.0f32, 1920.0];
+        let zoom = format!(r#"[{{"clipIndex":0,"startSec":0.0,"endSec":5.0,"scale":2.0,"focusX":0.5,"focusY":0.5,"rotation":{ORBIT}}}]"#);
+        // Le pointeur en mouvement : la fenêtre suivie glisse d'une frame à l'autre.
+        let mut g = fill_plan_track(true, Some(moving), &zoom);
+        (g.mb_taps, g.mb_amount) = (8.0, 0.5);
+        assert!(g.fill_tilt, "garde : remplissage incliné");
+        assert_ne!(g.s_dst_prev, g.s_dst, "garde : le métrage bouge dans la carte");
+        assert!(!g.screen_trail(render), "flou rigide sur une carte fixe");
+        assert!(g.tilt_pixel_trail(render).is_some(), "le flou par pixel suit le métrage");
     }
 
     /// `slot_scene` à 1,5 s (zoom tenu), pointeur garé en `pointer` (la caméra en orbite le suit).
@@ -7199,6 +8049,124 @@ mod tests {
         for (x, y) in abs(&m).iter().zip(abs(&f).iter()) {
             assert!((x[0] - y[0]).abs() < 0.5 && (x[1] - y[1]).abs() < 0.5, "incliné : coin {x:?} au lieu de {y:?}");
         }
+    }
+
+    /// A single-clip scene at zoom 1 with the cursor shown, its clip `rotation` (0 or 180)
+    /// and its crop (`null` or a crop object, verbatim JSON).
+    fn turn_scene(rotation: u16, crop: &str) -> Scene {
+        let mut scene = Scene::from_json(&format!(
+            r##"{{
+            "clips":[{{"screenPath":"/s.mp4","webcamPath":"","sourceStartSec":0,"sourceEndSec":10,"webcamOffsetSec":0,"hasAudio":false}}],
+            "layout":{{"preset":"no-webcam","webcamSize":1,"webcamShape":"rounded","webcamMirror":false,"webcamPosition":null,
+                      "webcamReactiveZoom":false}},
+            "effects":{{"padding":0.5,"blur":false,"shadow":0.5,"roundnessFrac":0.02,"motionBlur":0}},
+            "background":{{"kind":"color","color":"#1e1e2e"}},
+            "zoomRegions":[],
+            "cursor":{{"show":true,"size":1,"smoothing":0,"motionBlur":0,"clickBounce":1,"clipToBounds":false,"theme":"default"}},
+            "cropByClip":[{crop}],
+            "output":{{"width":1920,"height":1080,"fps":60}}
+        }}"##
+        ))
+        .expect("turn scene");
+        scene.rotation_by_clip = vec![rotation];
+        scene
+    }
+
+    #[test]
+    fn upright_clip_keeps_screen_src_identity() {
+        let g = framed_plan(&turn_scene(0, "null"));
+        assert!(!g.screen_turn);
+        assert_eq!(g.screen_src(g.cut), g.cut);
+        // An absent field is upright too.
+        let mut absent = turn_scene(0, "null");
+        absent.rotation_by_clip.clear();
+        let g = framed_plan(&absent);
+        assert!(!g.screen_turn);
+        assert_eq!(g.screen_src(g.cut), g.cut);
+    }
+
+    #[test]
+    fn turned_clip_reverses_the_source_bounds_inside_the_valid_area() {
+        let g = framed_plan(&turn_scene(180, "null"));
+        assert!(g.screen_turn);
+        assert_eq!(g.screen_uv_max, [1920.0 / 1920.0, 1080.0 / 1088.0]);
+        // The display-space cut is the upright one: only the sampling turns.
+        assert_eq!(g.cut, framed_plan(&turn_scene(0, "null")).cut);
+        let [a0, b0, a1, b1] = g.screen_src(g.cut);
+        assert!(a0 > a1 && b0 > b1, "bounds reversed: {:?}", [a0, b0, a1, b1]);
+        for v in [a0, a1] {
+            assert!((0.0..=g.screen_uv_max[0]).contains(&v), "u {v}");
+        }
+        for v in [b0, b1] {
+            assert!((0.0..=g.screen_uv_max[1]).contains(&v), "v {v}");
+        }
+        // Full frame: the whole valid area, corner to opposite corner.
+        assert!((a0 - 1.0).abs() < 1e-6 && a1.abs() < 1e-6, "u {a0}..{a1}");
+        assert!((b0 - 1080.0 / 1088.0).abs() < 1e-6 && b1.abs() < 1e-6, "v {b0}..{b1}");
+    }
+
+    #[test]
+    fn turned_crop_selects_the_same_source_pixels() {
+        let crop = r#"{"x":0.1,"y":0.2,"width":0.5,"height":0.3}"#;
+        let g = framed_plan(&turn_scene(180, crop));
+        // Planned in display space: the crop is mirrored, x 0.4..0.9, y 0.5..0.8.
+        let (um, vm) = (g.screen_uv_max[0], g.screen_uv_max[1]);
+        assert!((g.cut[0] / um - 0.4).abs() < 1e-5 && (g.cut[2] / um - 0.9).abs() < 1e-5, "cut {:?}", g.cut);
+        assert!((g.cut[1] / vm - 0.5).abs() < 1e-5 && (g.cut[3] / vm - 0.8).abs() < 1e-5, "cut {:?}", g.cut);
+        // ...and the texture rect sampled is exactly the stored crop, reversed.
+        let [a0, b0, a1, b1] = g.screen_src(g.cut);
+        assert!((a1 / um - 0.1).abs() < 1e-5 && (a0 / um - 0.6).abs() < 1e-5, "u {a0}..{a1}");
+        assert!((b1 / vm - 0.2).abs() < 1e-5 && (b0 / vm - 0.5).abs() < 1e-5, "v {b0}..{b1}");
+        // The screen box keeps the crop's shape either way.
+        assert_eq!(g.s_dst, framed_plan(&turn_scene(0, crop)).s_dst);
+    }
+
+    #[test]
+    fn screen_trail_rereads_a_turned_clip_turned() {
+        let g = framed_plan(&turn_scene(180, "null"));
+        assert_eq!(g.screen_trail_cb(RENDER, false).src, g.screen_src(g.cut));
+        let upright = framed_plan(&turn_scene(0, "null"));
+        assert_eq!(upright.screen_trail_cb(RENDER, false).src, upright.cut);
+    }
+
+    #[test]
+    fn cursor_of_a_turned_clip_lands_on_the_turned_content() {
+        let cfg = crate::config::all().pop().expect("au moins une config");
+        let center = |rotation: u16, track: &'static crate::cursor::CursorTrack| -> ([f32; 2], [f32; 4]) {
+            let scene = turn_scene(rotation, "null");
+            let g = framed_plan(&scene);
+            let mut live = live_params_from_scene(&scene);
+            live.cursor_model3d = false;
+            let plan = plan_cursor(
+                &g,
+                &CursorPlanInput {
+                    render_px: RENDER,
+                    u_max: 1.0,
+                    v_max: 1080.0 / 1088.0,
+                    cfg: &cfg,
+                    live,
+                    scene: Some(&scene),
+                    track,
+                    t: 1.5,
+                },
+            )
+            .expect("cursor in view");
+            match plan.placement {
+                CursorPlacement::Upright { center } => (center, g.s_dst),
+                _ => panic!("upright screen, flat sprite"),
+            }
+        };
+        let (x, y) = (0.2f32, 0.3f32);
+        // Upright: the cursor sits at (x, y) of the screen box.
+        let (c, d) = center(0, parked_track(x, y));
+        let want = [d[0] + x * d[2], d[1] + y * d[3]];
+        assert!((c[0] - want[0]).abs() < 1e-5 && (c[1] - want[1]).abs() < 1e-5, "{c:?} vs {want:?}");
+        // Turned: the track is turned where it is loaded, so the cursor sits where the turned
+        // picture shows that source point, (1 - x, 1 - y) of the screen box.
+        let turned: &'static crate::cursor::CursorTrack = Box::leak(Box::new(parked_track(x, y).turned()));
+        let (c, d) = center(180, turned);
+        let want = [d[0] + (1.0 - x) * d[2], d[1] + (1.0 - y) * d[3]];
+        assert!((c[0] - want[0]).abs() < 1e-5 && (c[1] - want[1]).abs() < 1e-5, "{c:?} vs {want:?}");
     }
 
     /// Le curseur est sur le métrage : le slot le rogne aussi.
@@ -8473,7 +9441,9 @@ mod tests {
     /// Écran droit plein cadre, sans zoom : le curseur y tombe toujours dans le rect source.
     fn full_frame_geometry() -> FrameGeometry {
         FrameGeometry {
+            show_screen: true,
             scene_preset: None,
+            webcam_shadow: 1.0,
             mb_taps: 1.0,
             mb_amount: 0.0,
             source_t: 0.0,
@@ -8486,6 +9456,8 @@ mod tests {
             camera_prev: None,
             padding_scale: 1.0,
             cut: [0.0, 0.0, 1.0, 1.0],
+            content_cut: [0.0, 0.0, 1.0, 1.0],
+            fill_tilt: false,
             focus_plane: [0.5, 0.5],
             depth_of_field: false,
             s_dst: [0.0, 0.0, 1.0, 1.0],
@@ -8503,6 +9475,8 @@ mod tests {
             screen_mask: None,
             // Aucun projecteur : cette fixture sert au curseur, qui n'en dépend pas.
             focus: None,
+            screen_turn: false,
+            screen_uv_max: [1.0, 1.0],
         }
     }
 
@@ -8848,6 +9822,7 @@ mod tests {
                     hotspot_x: hx,
                     hotspot_y: hy,
                     sculpt: None,
+                    glass: None,
                 },
             );
         }
@@ -9080,6 +10055,7 @@ mod tests {
             hotspot_x: 0.1947,
             hotspot_y: 0.0656,
             sculpt: Some("studio-ink/arrow".into()),
+            glass: None,
         };
         themed.cursor.cursor_sprites.insert("arrow".into(), themed_arrow.clone());
         assert_eq!(
@@ -9091,6 +10067,56 @@ mod tests {
         // Sans aucun sprite résolu, il n'y a pas de modèle à dessiner.
         let bare = zoomed_golden_scene();
         assert!(model_plan([0.0; 3], &bare, &track, 0.3, true).expect("plan").model.is_none());
+    }
+
+    /// Glass Lens est de verre 3D éteinte aussi : le plan demande la copie de l'image composée
+    /// sans modèle (le verre à plat), puis avec lui (sa lentille sculptée). Le thème par défaut
+    /// n'a rien à réfracter.
+    #[test]
+    fn the_glass_lens_is_glass_with_and_without_3d() {
+        let track = still_track(vec![]);
+        let mut scene = model_scene();
+        scene.cursor.theme = "glass-lens".into();
+        let arrow = crate::scene::SceneCursorSprite {
+            path: "glass-lens/arrow.png".into(),
+            hotspot_x: 0.3045,
+            hotspot_y: 0.0255,
+            sculpt: Some("glass-lens/arrow".into()),
+            glass: Some("glass-lens/arrow".into()),
+        };
+        scene.cursor.cursor_sprites.insert("arrow".into(), arrow);
+        let flat = model_plan([0.0; 3], &scene, &track, 0.3, false).expect("plan");
+        assert!(flat.model.is_none() && flat.glass, "3D éteinte : le verre à plat");
+        let modelled = model_plan([0.0; 3], &scene, &track, 0.3, true).expect("plan");
+        assert!(modelled.model.is_some() && modelled.glass, "3D : la lentille sculptée");
+        let plain = model_plan([0.0; 3], &model_scene(), &track, 0.3, false).expect("plan");
+        assert!(!plain.glass);
+    }
+
+    /// Le verre à plat (mode 19) pose la boîte du modèle sculpté comme le sprite plat pose le
+    /// sien : son hotspot au point visé, son plus grand côté à `size_px`, ses coins sous la forme
+    /// du mode 13 et le clip dans `dst_prev`. Il porte le modèle et l'unité qui règle la
+    /// réfraction ; un nom qui n'est pas un modèle n'a pas de verre.
+    #[test]
+    fn the_flat_glass_layer_sits_the_model_box_on_the_hotspot() {
+        let render = [1920.0, 1080.0];
+        let (clip, center) = ([0.1, 0.2, 0.7, 0.6], [0.5, 0.4]);
+        let place = CursorPlacement::Upright { center };
+        let cb = cursor_glass_cb(place, 100.0, "glass-lens/arrow", 0.8, clip, render).expect("modèle");
+        let shape = crate::sculpt::sculpted_shape("glass-lens/arrow").unwrap();
+        assert_eq!(cb.mode, 19.0);
+        assert!(cb.needs_models());
+        assert_eq!((cb.dst_prev, cb.trail_a[0], cb.color[3]), (clip, shape.sculpt as f32, 0.8));
+        let [w, h] = [shape.size[0] * 100.0, shape.size[1] * 100.0];
+        assert!((cb.quad_px[0] - w).abs() < 1e-3 && (cb.quad_px[1] - h).abs() < 1e-3);
+        assert_eq!(cb.fx, [0.0, 0.0, cb.quad_px[0], 0.0]);
+        assert_eq!(cb.src_prev, [cb.quad_px[0], cb.quad_px[1], 0.0, cb.quad_px[1]]);
+        let tip = [cb.dst[0] * render[0] + shape.hotspot[0] * w, cb.dst[1] * render[1] + shape.hotspot[1] * h];
+        assert!((tip[0] - center[0] * render[0]).abs() < 1e-2, "{tip:?}");
+        assert!((tip[1] - center[1] * render[1]).abs() < 1e-2, "{tip:?}");
+        assert!((cb.color[2] - 100.0).abs() < 1e-3);
+        assert!((cb.src[0] - 100.0 / render[0]).abs() < 1e-6 && (cb.src[1] - 100.0 / render[1]).abs() < 1e-6);
+        assert!(cursor_glass_cb(place, 100.0, "studio-ink/text", 0.8, clip, render).is_none());
     }
 
     /// Les poses d'essai, pour chaque état de `MODEL_STATES` : au repos, posé, tourné.
@@ -9505,6 +10531,105 @@ mod tests {
             assert_eq!(back.taps, 1, "model3d {model3d} : traînée venue de la phase cachée");
         }
         assert!(!plan(true, 1.08).expect("visible").impacts.is_empty(), "garde : l'anneau du clic");
+    }
+
+    /// La piste des deux tests suivants : deux clics, à 1,0 s et à 1,2 s, puis la pointe s'en va.
+    /// `hidden_from` : l'instant où l'enregistrement cache la pointe (`visible: false`).
+    fn clicked_track(hidden_from: Option<f32>) -> crate::cursor::CursorTrack {
+        let mut visibility = vec![(0.0, true)];
+        visibility.extend(hidden_from.map(|t| (t, false)));
+        crate::cursor::CursorTrack::new_with_visibility(
+            vec![(0.0, 0.3, 0.6), (1.0, 0.3, 0.6), (1.2, 0.5, 0.4), (2.0, 0.8, 0.2), (6.0, 0.8, 0.2)],
+            vec![1.0, 1.2],
+            vec![],
+            visibility,
+        )
+    }
+
+    fn cursor_input<'a>(
+        scene: &'a Scene,
+        cfg: &'a crate::config::Cfg,
+        track: &'a crate::cursor::CursorTrack,
+        t: f32,
+    ) -> CursorPlanInput<'a> {
+        CursorPlanInput {
+            render_px: [1920.0, 1080.0],
+            u_max: 1.0,
+            v_max: 1.0,
+            cfg,
+            live: LiveParams::default(),
+            scene: Some(scene),
+            track,
+            t,
+        }
+    }
+
+    /// Les effets shader lisent la pointe et les clics récents en uv de SORTIE : un clic garde le
+    /// point où la pointe était quand il a eu lieu, le plus récent vient en premier, un clic sort
+    /// de la liste après la fenêtre, et la pointe est là où le curseur se dessine.
+    #[test]
+    fn effects_get_the_pointer_and_the_recent_clicks() {
+        let scene = model_scene();
+        let cfg = crate::config::all().pop().expect("cfg");
+        let fg = full_frame_geometry();
+        let track = clicked_track(None);
+        let fx = |t: f32| effect_pointer(&fg, &cursor_input(&scene, &cfg, &track, t));
+        assert!(fx(0.5).clicks.is_empty(), "pas encore de clic");
+        let (first, second) = (fx(1.0).cursor.expect("pointe"), fx(1.2).cursor.expect("pointe"));
+        let clicks = fx(1.5).clicks;
+        assert_eq!(clicks.len(), 2);
+        assert_eq!((clicks[0].0, clicks[1].0), (second, first), "le plus récent d'abord, au point du clic");
+        assert!((clicks[0].1 - 0.3).abs() < 1e-4 && (clicks[1].1 - 0.5).abs() < 1e-4, "{clicks:?}");
+        assert_ne!(fx(2.5).cursor, Some(second), "la pointe a bougé depuis");
+        assert_eq!(fx(1.1 + crate::shader_fx::CLICK_WINDOW_S).clicks.len(), 1, "le premier est sorti");
+        let drawn = plan_cursor(&fg, &cursor_input(&scene, &cfg, &track, 2.5)).expect("visible");
+        assert_eq!(fx(2.5).cursor, Some(drawn.placement.upright_center()), "là où le curseur se dessine");
+    }
+
+    /// Le sprite plat aussi se pose sur le clic brut : à fort lissage, le ressort traîne loin derrière
+    /// une souris qui clique dès l'arrivée, mais la pointe dessinée, `ctx.cursor` et `ctx.clicks`
+    /// tombent sur le même pixel pendant le contact.
+    #[test]
+    fn the_flat_cursor_lands_on_the_click_under_smoothing() {
+        const TC: f32 = 1.5;
+        let scene = model_scene();
+        let cfg = crate::config::all().pop().expect("cfg");
+        let fg = full_frame_geometry();
+        let raw = approach_track([0.08, 0.05], [0.7, 0.6], [0.2, 0.9], 2.0, 0.0, TC);
+        for smoothing in [0.0, 0.3, 0.67, 1.0] {
+            let track = raw.smoothed(smoothing);
+            for ms in [0, 40, 100] {
+                let input = cursor_input(&scene, &cfg, &track, TC + ms as f32 / 1000.0);
+                let fx = effect_pointer(&fg, &input);
+                let (cursor, click) = (fx.cursor.expect("pointe"), fx.clicks[0].0);
+                let drawn = plan_cursor(&fg, &input).expect("visible").placement.upright_center();
+                let off = |a: [f32; 2], b: [f32; 2]| ((a[0] - b[0]) * 1920.0).hypot((a[1] - b[1]) * 1080.0);
+                assert!(off(cursor, click) < 0.5, "lissage {smoothing}, {ms} ms : {} px", off(cursor, click));
+                assert!(off(drawn, click) < 0.5, "lissage {smoothing}, {ms} ms : {} px", off(drawn, click));
+            }
+        }
+    }
+
+    /// Masqué par l'utilisateur, le curseur n'est plus dessiné, mais les effets gardent la pointe
+    /// et les clics : un halo suit toujours la souris, une onde part toujours du clic. Quand c'est
+    /// l'enregistrement qui cache la pointe, les effets la perdent, et gardent les clics d'avant.
+    #[test]
+    fn a_hidden_cursor_still_hands_effects_the_pointer_and_the_clicks() {
+        let shown = model_scene();
+        let mut hidden = model_scene();
+        hidden.cursor.show = false;
+        let cfg = crate::config::all().pop().expect("cfg");
+        let fg = full_frame_geometry();
+        let track = clicked_track(None);
+        assert!(plan_cursor(&fg, &cursor_input(&hidden, &cfg, &track, 1.5)).is_none(), "rien à dessiner");
+        let seen = effect_pointer(&fg, &cursor_input(&hidden, &cfg, &track, 1.5));
+        assert_eq!(seen, effect_pointer(&fg, &cursor_input(&shown, &cfg, &track, 1.5)));
+        assert!(seen.cursor.is_some() && seen.clicks.len() == 2, "{seen:?}");
+
+        let recorded_hidden = clicked_track(Some(1.3));
+        let after = effect_pointer(&fg, &cursor_input(&shown, &cfg, &recorded_hidden, 1.5));
+        assert_eq!(after.cursor, None, "l'enregistrement a caché la pointe");
+        assert_eq!(after.clicks, seen.clicks, "les clics d'avant restent");
     }
 
     /// Sous un angle fixe, l'écran tourne autour du centre de sa boîte ZOOMÉE, réduit de son

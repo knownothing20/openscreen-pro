@@ -126,8 +126,8 @@ async fn create_async(want: Backend) -> Result<Gpu> {
         })
         .await
         .context(match want {
-            Backend::Hardware => "aucun adaptateur graphique compatible",
-            Backend::Cpu => "aucun rasteriseur logiciel Vulkan (lavapipe) sur cet hote",
+            Backend::Hardware => "no compatible graphics adapter",
+            Backend::Cpu => "no Vulkan software rasterizer (lavapipe) on this host",
         })?;
     let info = adapter.get_info();
     let got = classify(&info);
@@ -163,7 +163,7 @@ async fn create_async(want: Backend) -> Result<Gpu> {
     // tombe sur lavapipe rendait a quelques fps sans que rien -- ni log, ni rapport
     // de bug -- ne permette de l'etablir a distance.
     eprintln!(
-        "[d3d] adaptateur Vulkan : {} ({:?}, {:?}) -> backend {:?}, export dmabuf {}",
+        "[d3d] Vulkan adapter: {} ({:?}, {:?}) -> backend {:?}, dmabuf export {}",
         info.name,
         info.device_type,
         info.backend,
@@ -212,7 +212,7 @@ fn forced_backend() -> Option<Backend> {
     let raw = std::env::var(FORCE_VAR).ok()?;
     let parsed = parse_forced_backend(&raw);
     if parsed.is_none() {
-        eprintln!("[d3d] {FORCE_VAR}={raw} ignore (attendu : hardware|cpu)");
+        eprintln!("[d3d] {FORCE_VAR}={raw} ignored (expected: hardware|cpu)");
     }
     parsed
 }
@@ -250,7 +250,7 @@ impl Gpu {
             Ok(gpu) => return Ok(gpu),
             Err(err) => err,
         };
-        eprintln!("[d3d] backend materiel indisponible ({hw_err:#}) -- repli sur le backend CPU");
+        eprintln!("[d3d] hardware backend unavailable ({hw_err:#}) -- falling back to the CPU backend");
         create_backend(Backend::Cpu).map_err(|cpu_err| {
             // Le diagnostic MATERIEL en tete : c'est lui qui est actionnable
             // ("installez Mesa"), pas "lavapipe indisponible" qui ne dit rien.
@@ -269,6 +269,29 @@ impl Gpu {
     /// (`Gpu::probe()`) parce que `compositor-view-napi` l'appelle ainsi.
     pub fn probe() -> Option<Backend> {
         probe()
+    }
+
+    /// Le device de TOUS les tests unitaires du crate : cree une fois par `create_auto`,
+    /// jamais detruit. `None` (et le test se saute) sans adaptateur Vulkan.
+    ///
+    /// Un device par test faisait planter la suite en SIGSEGV, environ une fois sur deux
+    /// sur la CI. Le Vulkan-Loader 1.4.341 (celui d'Ubuntu 26.04, donc d'`ubuntu-latest`
+    /// depuis le 30/10/2026) parcourt la liste globale des devices a chaque
+    /// `vkSetDebugUtilsObjectNameEXT` (wgpu nomme chaque objet en debug) et a chaque
+    /// `vkGetDeviceProcAddr`, pendant que `vkDestroyDevice` d'un autre thread libere un
+    /// noeud de cette liste sous un autre verrou : `loader_get_icd_and_device` lit alors
+    /// un `loader_device` libere. Corrige en amont par KhronosGroup/Vulkan-Loader#1866,
+    /// pas dans 1.4.341. Un seul device jamais detruit ne laisse aucune destruction
+    /// courir pendant que les tests travaillent, sans les serialiser.
+    #[cfg(test)]
+    pub fn shared_for_tests() -> Option<&'static Gpu> {
+        static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
+        GPU.get_or_init(|| {
+            Gpu::create_auto(false)
+                .map_err(|e| eprintln!("no Vulkan adapter ({e:#})"))
+                .ok()
+        })
+        .as_ref()
     }
 }
 

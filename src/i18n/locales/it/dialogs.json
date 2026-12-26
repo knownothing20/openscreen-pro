@@ -78,28 +78,37 @@
 	"fileDialogs": {
 		"saveGif": "Salva GIF esportata",
 		"saveVideo": "Salva video esportato",
-		"selectVideo": "Seleziona file video",
+		"selectVideoOrImage": "Seleziona video o immagine",
 		"selectAudio": "Seleziona file audio",
 		"saveProject": "Salva progetto OpenScreen",
 		"openProject": "Apri progetto OpenScreen",
 		"gifImage": "Immagine GIF",
 		"mp4Video": "Video MP4",
-		"videoFiles": "File video",
+		"videoAndImageFiles": "Video e immagini",
 		"audioFiles": "File audio",
 		"openscreenProject": "Progetto OpenScreen",
-		"allFiles": "Tutti i file"
+		"allFiles": "Tutti i file",
+		"selectRecordingsFolder": "Seleziona cartella registrazioni"
+	},
+	"recording": {
+		"lowDiskSpace": "Spazio su disco insufficiente per avviare la registrazione (solo {{availableMb}} MB disponibili). Libera spazio o scegli un'altra cartella per le registrazioni, quindi riprova.",
+		"folderUnavailable": "Impossibile raggiungere la cartella registrazioni {{path}}. Ricollega la sua unità o scegli un'altra cartella in modalità Registra.",
+		"captureInterrupted": "L'acquisizione dello schermo si è interrotta inaspettatamente dopo {{duration}}. La parte registrata fino a quel momento è stata salvata.",
+		"captureLost": "L'acquisizione dello schermo si è interrotta inaspettatamente e non è stato registrato nulla di utilizzabile.",
+		"audioLost": "Non è stato possibile registrare parte dell'audio, quindi la registrazione è stata salvata senza."
+	},
+	"regionUnavailable": "Registrazione dell’area non disponibile. Acquisizione a schermo intero bloccata. Controlla il modulo di acquisizione di Windows.",
+	"postRecording": {
+		"edit": "Modifica",
+		"message": "La registrazione è stata salvata.",
+		"title": "Registrazione completata",
+		"save": "Salva",
+		"detail": "File: {{fileName}}\nSalva: mostra il file nella cartella e resta pronto per un'altra registrazione\nModifica: apri l'editor per continuare"
 	},
 	"windowRegionName": "Area finestra {{width}}×{{height}}",
+	"windowLayoutChanged": "Window layout changed. Preview and confirm the crop again.",
 	"windowChanged": "Ripristina la finestra e seleziona di nuovo.",
 	"windowStopped": "Finestra ridotta, chiusa o ridimensionata. Salvataggio.",
 	"regionName": "Area {{width}}×{{height}}",
-	"regionInvalid": "Seleziona di nuovo l’area su un solo schermo.",
-	"regionUnavailable": "Registrazione dell’area non disponibile. Acquisizione a schermo intero bloccata. Controlla il modulo di acquisizione di Windows.",
-	"postRecording": {
-		"title": "Registrazione completata",
-		"message": "La registrazione è stata salvata.",
-		"detail": "File: {{fileName}}\nSalva: mostra il file nella cartella e resta pronto per un'altra registrazione\nModifica: apri l'editor per continuare",
-		"save": "Salva",
-		"edit": "Modifica"
-	}
+	"regionInvalid": "Seleziona di nuovo l’area su un solo schermo."
 }

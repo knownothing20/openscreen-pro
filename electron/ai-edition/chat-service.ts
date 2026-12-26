@@ -1,4 +1,4 @@
-// In-memory chat service. ponytail: chat sessions live in a nested Map; the
+// Agent chat service. Sessions are cached by project and persisted locally; the
 // agentic loop itself lives in `deep-agent/service.ts` and is a port of
 // axcut's AxcutDeepAgentService (LangGraph stateful thread via
 // `createDeepAgent`). The IPC bridge streams `text` deltas + `toolStart` /
@@ -7,6 +7,7 @@
 
 import { randomUUID } from "node:crypto";
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
+import type { ChatExecutionStep, ToolExecutionStep } from "../../src/lib/ai-edition/chatExecution";
 import {
 	type AxcutTimelineOperation,
 	applyTimelineOperation,
@@ -17,9 +18,16 @@ import {
 	documentSchema,
 } from "../../src/lib/ai-edition/schema";
 import type {
+	ShaderEffectChecker,
+	ShaderEffectImageStore,
+} from "../../src/lib/ai-edition/shaderEffects";
+import type { StylePreset } from "../../src/lib/ai-edition/stylePresets";
+import type {
+	AgentTurnUsage,
 	AiEditionChatMessage,
 	AiEditionChatResult,
 	AiEditionToolCallSummary,
+	SegmentationSupport,
 } from "../../src/native/contracts";
 import {
 	applyCompaction,
@@ -30,12 +38,52 @@ import {
 	compactionSplitIndex,
 	DEFAULT_BUDGET_TOKENS,
 } from "./chat-compaction";
+import { createExecutionTracker } from "./chat-execution";
+import { ChatPersistence } from "./chat-persistence";
 import type { CursorTelemetryReader } from "./deep-agent/service";
 import type { DocumentService } from "./document-service";
 import type { LlmConfigStore } from "./llm-config-store";
 import { PROVIDER_DEFINITIONS } from "./provider-registry";
 
 const sessionsByProject = new Map<string, Map<string, ChatSession>>();
+let persistence: ChatPersistence | null = null;
+
+/** Called once in the main process. Reconfiguration simulates a restart in tests. */
+export function configureChatPersistence(projectsRoot: string): void {
+	persistence = new ChatPersistence(projectsRoot);
+	sessionsByProject.clear();
+	messageCheckpointsBySession.clear();
+}
+
+function persistProject(projectId: string): void {
+	const sessions = sessionsByProject.get(projectId);
+	// No cache entry means the project was deleted, possibly mid-turn: writing
+	// now would recreate the history its deletion just removed.
+	if (!persistence || !sessions) return;
+	// Off the event loop and best effort: the cache stays the source of truth
+	// while the app runs, and a chat file must never fail a chat turn.
+	persistence.write(projectId, [...sessions.values()]).catch((error) => {
+		console.warn(`[ai-edition] could not save chat history for ${projectId}:`, error);
+	});
+}
+
+/** Projects whose sidecar removal is still queued: their file holds deleted sessions. */
+const deletingProjects = new Set<string>();
+
+export function deleteProjectChat(projectId: string): Promise<void> {
+	sessionsByProject.delete(projectId);
+	for (const key of messageCheckpointsBySession.keys()) {
+		if (key.startsWith(projectId + "::")) messageCheckpointsBySession.delete(key);
+	}
+	if (!persistence) return Promise.resolve();
+	deletingProjects.add(projectId);
+	return persistence.delete(projectId).finally(() => deletingProjects.delete(projectId));
+}
+
+/** Lets queued chat-history writes reach the disk before the app exits. */
+export function flushChatPersistence(): Promise<void> {
+	return persistence?.flush() ?? Promise.resolve();
+}
 
 // ponytail: per-message checkpoints, stored as an ordered list per session
 // (insertion order == the session's message order). Each entry captures the
@@ -86,9 +134,7 @@ function findCheckpointForMessage(
 
 // ponytail: drop every checkpoint at or after the given user message id.
 // Called after a rewind truncates the message list, so future checkpoints
-// stay aligned with the surviving messages. We compare against the
-// session's current message order; if the target message is gone we drop
-// all checkpoints created after the surviving tail.
+// stay aligned with the surviving messages.
 function dropCheckpointsFrom(
 	projectId: string,
 	sessionId: string,
@@ -97,13 +143,10 @@ function dropCheckpointsFrom(
 	const key = sessionKey(projectId, sessionId);
 	const list = messageCheckpointsBySession.get(key);
 	if (!list) return;
-	const session = sessionsByProject.get(projectId)?.get(sessionId);
-	const surviving = session?.messages.find((m) => m.id === fromUserMessageId);
-	const cutIndex = surviving ? list.findIndex((c) => c.userMessageId === fromUserMessageId) : -1;
+	const cutIndex = list.findIndex((c) => c.userMessageId === fromUserMessageId);
 	if (cutIndex === -1) {
-		// ponytail: target message vanished (e.g. already rewound past it).
-		// Drop the entire session's checkpoints — they all reference a
-		// lineage that's no longer valid.
+		// ponytail: no checkpoint for the target means its lineage is already
+		// gone. Drop the entire session's checkpoints rather than guess.
 		messageCheckpointsBySession.delete(key);
 		return;
 	}
@@ -116,7 +159,7 @@ function dropCheckpointsFrom(
 // ponytail: what compaction leaves behind. `coveredCount` counts the leading
 // transcript messages the summary stands in for — the transcript itself is
 // never rewritten, so the user keeps every message they wrote while the model
-// gets the shortened list. Sessions are in-memory only; deleting the messages
+// gets the shortened list. Deleting the messages
 // the renderer shows would be unrecoverable, and nothing in the UI would say
 // it happened.
 interface SessionCompaction {
@@ -181,7 +224,8 @@ function toSummary(s: ChatSession): ChatSessionSummary {
 function getProjectSessions(projectId: string): Map<string, ChatSession> {
 	let m = sessionsByProject.get(projectId);
 	if (!m) {
-		m = new Map();
+		const stored = deletingProjects.has(projectId) ? [] : (persistence?.read(projectId) ?? []);
+		m = new Map(stored.map((session) => [session.id, session]));
 		sessionsByProject.set(projectId, m);
 	}
 	return m;
@@ -192,8 +236,7 @@ function defaultSessionTitle(index: number): string {
 }
 
 export function listSessions(projectId: string): ChatSessionSummary[] {
-	const m = sessionsByProject.get(projectId);
-	if (!m) return [];
+	const m = getProjectSessions(projectId);
 	return Array.from(m.values())
 		.map(toSummary)
 		.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -211,14 +254,14 @@ export function createSession(projectId: string, title?: string): ChatSessionSum
 		messages: [],
 	};
 	m.set(id, session);
+	persistProject(projectId);
 	return toSummary(session);
 }
 
 export function selectSession(projectId: string, sessionId: string): ChatSession | null {
-	const m = sessionsByProject.get(projectId);
-	const s = m?.get(sessionId);
+	const s = getProjectSessions(projectId).get(sessionId);
 	if (!s) return null;
-	// ponytail: shallow-copy messages so the caller can't mutate the live array.
+	// Return copies and expose a rewind id only while its checkpoint still exists.
 	// The compaction boundary stays behind: it is main-process bookkeeping, and
 	// every caller of this wants the transcript as the user sees it.
 	return {
@@ -226,7 +269,13 @@ export function selectSession(projectId: string, sessionId: string): ChatSession
 		projectId: s.projectId,
 		title: s.title,
 		createdAt: s.createdAt,
-		messages: [...s.messages],
+		messages: s.messages.map((message) => ({
+			...message,
+			checkpointId:
+				message.checkpointId && findCheckpointForMessage(projectId, sessionId, message.checkpointId)
+					? message.checkpointId
+					: null,
+		})),
 	};
 }
 
@@ -235,22 +284,28 @@ export function renameSession(
 	sessionId: string,
 	title: string,
 ): ChatSessionSummary | null {
-	const m = sessionsByProject.get(projectId);
-	const s = m?.get(sessionId);
+	const s = getProjectSessions(projectId).get(sessionId);
 	if (!s) return null;
 	const trimmed = title.trim();
-	if (trimmed) s.title = trimmed;
+	if (trimmed && trimmed !== s.title) {
+		s.title = trimmed;
+		persistProject(projectId);
+	}
 	return toSummary(s);
 }
 
 export function deleteSession(projectId: string, sessionId: string): boolean {
-	const m = sessionsByProject.get(projectId);
-	if (!m?.has(sessionId)) return false;
+	const m = getProjectSessions(projectId);
+	if (!m.has(sessionId)) return false;
 	m.delete(sessionId);
+	messageCheckpointsBySession.delete(sessionKey(projectId, sessionId));
+	persistProject(projectId);
 	return true;
 }
 
 export interface ChatEventSink {
+	usage?: (usage: AgentTurnUsage) => void;
+	executionStep?: (step: ChatExecutionStep) => void;
 	/** Streamed text delta from the model. */
 	text?: (delta: string) => void;
 	/** Streamed delta from the model's reasoning block (Anthropic/MiniMax
@@ -264,12 +319,24 @@ export interface ChatEventSink {
 	toolEnd?: (name: string, ok: boolean, summary?: string) => void;
 	/** The agent loop hit a fatal error (provider 4xx, network, parse). */
 	error?: (message: string) => void;
+	document?: (document: AxcutDocument) => void;
 }
 
 export interface ChatRunEnv {
+	signal?: AbortSignal;
 	/** Reads recorded cursor telemetry for an asset. Built in `electron/ipc/
 	 *  handlers.ts`, where the path allow-list lives. */
 	cursor?: CursorTelemetryReader;
+	/** Whether this machine can cut out the camera background, asked of the compositor. */
+	cameraSegmentation?: () => SegmentationSupport;
+	/** The compositor's check of an agent-written effect's WGSL. */
+	checkShaderEffect?: ShaderEffectChecker;
+	/** The copy kept of the image an agent-written effect reads. */
+	storeEffectImage?: ShaderEffectImageStore;
+	/** The user's saved style presets (`StylePresetService.list`). */
+	stylePresets?: () => Promise<StylePreset[]>;
+	/** Runtime-only model retry override used by bounded measurement harnesses. */
+	maxRetries?: number;
 }
 
 // ponytail: zero-config noop for sink callbacks that the caller did not provide.
@@ -277,11 +344,14 @@ const noop = () => undefined;
 
 /** ponytail: zero-config sink that swallows every event. */
 const NOOP_SINK: Required<ChatEventSink> = {
+	usage: noop,
+	executionStep: noop,
 	text: noop,
 	thinking: noop,
 	toolStart: noop,
 	toolEnd: noop,
 	error: noop,
+	document: noop,
 };
 
 export async function runChat(
@@ -356,11 +426,12 @@ export async function runChat(
 		? structuredClone(workingDocument)
 		: null;
 	if (documentForCheckpoint) {
-		recordMessageCheckpoint(projectId, sessionId, userMessage.id, documentForCheckpoint);
+		recordMessageCheckpoint(projectId, session.id, userMessage.id, documentForCheckpoint);
 	}
 	userMessage.checkpointId = documentForCheckpoint ? userMessage.id : null;
 
 	session.messages.push(userMessage);
+	persistProject(projectId);
 
 	const editsAllowed = config.allowAgentEdits !== false;
 
@@ -380,24 +451,65 @@ export async function runChat(
 
 	const appliedToolCalls: AiEditionToolCallSummary[] = [];
 
+	const originatingSession = session;
+	const isOriginValid = () =>
+		sessionsByProject.get(projectId) === sessions &&
+		sessions.get(originatingSession.id) === originatingSession &&
+		originatingSession.messages.includes(userMessage);
+	let pendingSave: ReturnType<typeof setTimeout> | undefined;
+	const execution = createExecutionTracker((step) => {
+		if (!isOriginValid()) return;
+		userMessage.executionSteps = execution.snapshot();
+		emit.executionStep(step);
+		// A start is written at once: restart recovery can only stop a step it can read.
+		if (step.kind === "tool" && step.status === "running") persistProject(projectId);
+		else if (!pendingSave)
+			pendingSave = setTimeout(() => {
+				pendingSave = undefined;
+				if (isOriginValid()) persistProject(projectId);
+			}, 200);
+	});
+	let acceptingEvents = true;
+	const canEmit = () => acceptingEvents && !env.signal?.aborted;
 	const agentSink = {
-		text: (delta: string) => emit.text(delta),
-		thinking: (delta: string) => emit.thinking(delta),
+		executionStep: (step: ToolExecutionStep) => {
+			if (acceptingEvents && isOriginValid()) execution.tool(step);
+		},
+		document: (document: AxcutDocument) => {
+			if (editsAllowed && canEmit()) emit.document(document);
+		},
+		text: (delta: string) => {
+			if (canEmit()) emit.text(delta);
+		},
+		thinking: (delta: string) => {
+			if (canEmit()) {
+				emit.thinking(delta);
+				execution.thinking(delta);
+			}
+		},
+		usage: (usage: AgentTurnUsage) => {
+			if (canEmit()) emit.usage(usage);
+		},
 		toolStart: (name: string, args: unknown) => {
-			emit.toolStart(name, args);
+			if (canEmit()) emit.toolStart(name, args);
 		},
 		toolEnd: (name: string, ok: boolean, summary?: string) => {
+			if (!canEmit()) return;
 			emit.toolEnd(name, ok, summary);
 			if (ok && summary) {
 				appliedToolCalls.push({ name, summary });
 			}
 		},
-		error: (message: string) => emit.error(message),
+		error: (message: string) => {
+			if (canEmit()) emit.error(message);
+		},
 	};
 
 	const { invokeOpenScreenAgent } = await import("./deep-agent/service");
 
+	const startedAt = performance.now();
 	const result = await invokeOpenScreenAgent({
+		signal: env.signal,
 		document: workingDocument ?? emptyDocumentForTextOnly(projectId),
 		model: {
 			provider: config.provider,
@@ -405,46 +517,86 @@ export async function runChat(
 			apiKey: apiKey ?? undefined,
 			baseUrl: config.baseUrl,
 			reasoningEffort: config.reasoningEffort,
+			maxRetries: env.maxRetries,
 		},
 		history,
 		userMessage: message,
 		sink: agentSink,
 		editsAllowed,
 		cursor: env.cursor,
+		cameraSegmentation: env.cameraSegmentation,
+		checkShaderEffect: env.checkShaderEffect,
+		storeEffectImage: env.storeEffectImage,
+		stylePresets: env.stylePresets,
 	});
 
-	if (!result.text) {
+	const executionSteps = execution.finish(Boolean(result.cancelled));
+	if (pendingSave) clearTimeout(pendingSave);
+	acceptingEvents = false;
+	const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+	// The project was deleted while the agent ran: its sessions are gone, so a
+	// reply recorded now would be reported as sent and then never be seen again.
+	if (sessionsByProject.get(projectId) !== sessions) {
+		return { success: false, error: "The project was deleted while the agent was replying." };
+	}
+
+	// Bind the turn to the actual session and user message captured above, even
+	// when the caller supplied a stale id or selected another session meanwhile.
+	if (sessions.get(session.id) !== session) {
+		return { success: false, error: "The chat session was deleted while the agent was replying." };
+	}
+	const originatingMessage = session.messages.find((entry) => entry.id === userMessage.id);
+	// Rewind preserves message ids but replaces survivors with copies. Identity
+	// also rejects a turn whose own user message was the rewind target.
+	if (originatingMessage !== userMessage) {
+		return { success: false, error: "The chat was rewound while the agent was replying." };
+	}
+
+	if (!result.text && !result.cancelled) {
 		// ponytail: surface the deep-agent's diagnostic so the user can see
 		// *why* the model produced no text (e.g. MiniMax streaming only
 		// thinking blocks, or a non-text content shape that our extractor
 		// missed). Falls back to the generic message when the agent didn't
 		// provide a reason.
+		originatingMessage.usage = result.usage;
+		originatingMessage.durationMs = durationMs;
+		persistProject(projectId);
 		return {
 			success: false,
 			error: result.reason ?? "Empty response from model.",
+			// The message is stored all the same, and can be rewound to retry it.
+			userMessageId: userMessage.id,
+			userMessageCheckpointId: userMessage.checkpointId ?? undefined,
+			userMessage: originatingMessage,
 		};
 	}
 
+	delete userMessage.executionSteps;
 	const assistantMessage: AiEditionChatMessage = {
+		executionSteps,
 		id: randomUUID(),
 		role: "assistant",
 		content: result.text,
+		stopped: result.cancelled || undefined,
+		usage: result.usage,
+		durationMs,
 		createdAt: new Date().toISOString(),
 		toolCalls: appliedToolCalls.length ? appliedToolCalls : undefined,
 	};
 	session.messages.push(assistantMessage);
+	persistProject(projectId);
 
 	return {
 		success: true,
 		assistantMessage,
-		// ponytail: belt and braces on `editsAllowed`. This returned document is
-		// the ONLY path to disk (ChatStripPanel → applyAgentDocument → saveDocument),
-		// so it is where a write that somehow escaped the executor's guard would
-		// still land. Cheap, and it makes the setting's guarantee structural
-		// rather than dependent on one predicate holding everywhere.
+		cancelled: result.cancelled,
+		// Return the accumulated edits even on Stop. The panel applies this once
+		// at the end of the turn, preserving one save and one undo step per turn.
 		document: result.mutated && editsAllowed ? result.document : undefined,
 		toolCalls: appliedToolCalls.length ? appliedToolCalls : undefined,
 		userMessageCheckpointId: userMessage.checkpointId ?? undefined,
+		userMessageId: userMessage.id,
 	};
 }
 
@@ -468,7 +620,7 @@ export function rewindToMessage(
 			success: false;
 			error: string;
 	  } {
-	const session = sessionsByProject.get(projectId)?.get(sessionId);
+	const session = getProjectSessions(projectId).get(sessionId);
 	if (!session) return { success: false, error: "Chat session not found." };
 	const messageIndex = session.messages.findIndex((m) => m.id === messageId);
 	if (messageIndex === -1) {
@@ -489,7 +641,9 @@ export function rewindToMessage(
 		};
 	}
 
-	const survived = session.messages.slice(0, messageIndex + 1).map((m) => ({
+	// The rewound message goes too: its text goes back to the composer, and left
+	// in the history unanswered, the next turn would carry it out again.
+	const survived = session.messages.slice(0, messageIndex).map((m) => ({
 		...m,
 		toolCalls: m.toolCalls ? [...m.toolCalls] : undefined,
 	}));
@@ -501,12 +655,21 @@ export function rewindToMessage(
 		session.compaction = undefined;
 	}
 	dropCheckpointsFrom(projectId, sessionId, target.checkpointId);
+	for (const message of session.messages) {
+		if (
+			message.checkpointId &&
+			!findCheckpointForMessage(projectId, sessionId, message.checkpointId)
+		) {
+			message.checkpointId = null;
+		}
+	}
+	persistProject(projectId);
 
 	return {
 		success: true,
 		prompt: target.content,
 		document: cp.document,
-		messages: [...survived],
+		messages: selectSession(projectId, sessionId)?.messages ?? [],
 	};
 }
 
@@ -530,11 +693,10 @@ export async function runTimelineOperation(
 	conversationMessage: string,
 	documents: DocumentService,
 ): Promise<{ success: true; result: TimelineOperationResult } | { success: false; error: string }> {
-	let session = sessionsByProject.get(projectId)?.get(sessionId);
-	const created = !session;
-	if (created) {
+	let session = getProjectSessions(projectId).get(sessionId);
+	if (!session) {
 		const summary = createSession(projectId);
-		session = selectSession(projectId, summary.id) ?? undefined;
+		session = getProjectSessions(projectId).get(summary.id);
 		if (!session) return { success: false, error: "Could not create session." };
 	}
 
@@ -568,6 +730,7 @@ export async function runTimelineOperation(
 			createdAt: new Date().toISOString(),
 		};
 		session.messages.push(assistantMessage);
+		persistProject(projectId);
 	}
 
 	return {
@@ -587,7 +750,7 @@ export async function compactSessionNow(
 	sessionId: string,
 	llmConfig: LlmConfigStore,
 ): Promise<{ summaryMessageId: string | null; summary: string; session: ChatSession } | null> {
-	const session = sessionsByProject.get(projectId)?.get(sessionId);
+	const session = getProjectSessions(projectId).get(sessionId);
 	if (!session) return null;
 	const config = llmConfig.getConfig();
 	if (!config) return null;
@@ -610,8 +773,10 @@ export async function compactSessionNow(
 		model: config.model,
 		baseUrl: config.baseUrl,
 		reasoningEffort: config.reasoningEffort,
+		throwOnError: true,
 	});
 	if (!ok) return null;
+	persistProject(projectId);
 	return {
 		summaryMessageId: ok.summaryMessageId,
 		summary: ok.summary,
@@ -628,7 +793,7 @@ export function getSessionContextUsage(
 	sessionId: string,
 	budgetTokens: number = DEFAULT_BUDGET_TOKENS,
 ): { usedTokens: number; budgetTokens: number; ratio: number; fillPercent: number } | null {
-	const session = sessionsByProject.get(projectId)?.get(sessionId);
+	const session = getProjectSessions(projectId).get(sessionId);
 	if (!session) return null;
 	// Measured on what the model is given, not on the transcript -- after a
 	// compaction those differ, and the number that matters is the one that
@@ -669,7 +834,7 @@ export function getSessionBudget(
 	sessionId: string,
 	budgetTokens: number = DEFAULT_BUDGET_TOKENS,
 ): SessionBudgetSnapshot | null {
-	const s = sessionsByProject.get(projectId)?.get(sessionId);
+	const s = getProjectSessions(projectId).get(sessionId);
 	if (!s) return null;
 	// Same window the model is actually sent — see `getSessionContextUsage`.
 	const snap = budgetSnapshot(modelHistory(s), budgetTokens);
@@ -690,7 +855,7 @@ export async function compactSession(
 	sessionId: string,
 	llmConfig: LlmConfigStore,
 ): Promise<{ summaryMessageId: string | null; summary: string } | null> {
-	const session = sessionsByProject.get(projectId)?.get(sessionId);
+	const session = getProjectSessions(projectId).get(sessionId);
 	if (!session) return null;
 	const config = llmConfig.getConfig();
 	if (!config) return null;
@@ -710,6 +875,7 @@ export async function compactSession(
 		baseUrl: config.baseUrl,
 		reasoningEffort: config.reasoningEffort,
 	});
+	if (ok) persistProject(projectId);
 	return ok;
 }
 
@@ -753,6 +919,7 @@ async function tryCompactSession(opts: {
 	model: string;
 	baseUrl?: string;
 	reasoningEffort?: string;
+	throwOnError?: boolean;
 }): Promise<{ summaryMessageId: string | null; summary: string } | null> {
 	const { session, plan, apiKey, provider, model, baseUrl, reasoningEffort } = opts;
 	const oldMessages = plan.payload.slice(0, plan.splitIndex);
@@ -779,7 +946,10 @@ async function tryCompactSession(opts: {
 		if (!summary) {
 			return null;
 		}
-	} catch {
+	} catch (error) {
+		// A button press must reach the renderer's failure toast; `null` means
+		// there was not enough history, not that the provider could not be reached.
+		if (opts.throwOnError) throw error;
 		// ponytail: a failed summarize must not break the chat turn — leave
 		// the session as-is and let the next turn try again.
 		return null;

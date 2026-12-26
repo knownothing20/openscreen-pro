@@ -1,63 +1,15 @@
 {
-	"cameraMotion": {
-		"title": "Chuyển động camera",
-		"positionX": "Vị trí ngang",
-		"positionY": "Vị trí dọc",
-		"size": "Kích thước",
-		"roundness": "Bo góc",
-		"opacity": "Độ mờ",
-		"toPip": "Quay lại hình trong hình",
-		"toFullscreen": "Toàn màn hình",
-		"easing": "Làm mượt"
-	},
-	"screenMotion": {
-		"title": "Chuyển động màn hình",
-		"positionX": "Vị trí ngang",
-		"positionY": "Vị trí dọc",
-		"scale": "Tỉ lệ",
-		"rotationX": "Độ nghiêng (X)",
-		"rotationY": "Độ xoay (Y)",
-		"rotationZ": "Độ lăn (Z)",
-		"easing": "Làm mượt",
-		"focus": {
-			"title": "Lấy nét",
-			"shape": "Hình dạng",
-			"angle": "Góc",
-			"size": "Vùng rõ",
-			"softness": "Độ mờ viền",
-			"dimming": "Độ tối",
-			"target": "Tâm",
-			"centerX": "Tâm ngang",
-			"centerY": "Tâm dọc"
-		},
-		"transform": {
-			"title": "Biến đổi"
-		}
-	},
-	"easingNames": {
-		"linear": "Tuyến tính",
-		"quadratic": "Bậc hai",
-		"cubic": "Bậc ba",
-		"quintic": "Bậc năm",
-		"spring": "Lò xo"
-	},
-	"marker": {
-		"seek": "Đi tới dấu mốc tại {{time}}",
-		"edit": "Đổi tên dấu mốc",
-		"delete": "Xóa dấu mốc",
-		"labelPlaceholder": "Nhãn dấu mốc"
-	},
 	"buttons": {
 		"addZoom": "Thêm thu phóng tại thời điểm hiện tại",
 		"autoFocusAll": "Lấy nét tự động cho mọi thu phóng",
 		"autoFocusAllTip": "Mọi thu phóng đều theo con trỏ. Tắt: bạn chọn điểm lấy nét cho từng thu phóng.",
 		"clearTimeline": "Xóa mọi thu phóng, đoạn cắt, thay đổi tốc độ, chú thích và Camera Toàn màn hình. Clip, âm thanh và phụ đề được giữ lại.",
 		"addTrim": "Thêm cắt: xóa một đoạn video tại thời điểm hiện tại",
-		"split": "Split",
 		"addAnnotation": "Thêm văn bản, mũi tên, hình ảnh hoặc làm mờ tại thời điểm hiện tại",
 		"addSpeed": "Thêm thay đổi tốc độ tại thời điểm hiện tại",
 		"addCameraFullscreen": "Thêm Camera Toàn màn hình: hiển thị camera toàn màn hình tại thời điểm hiện tại",
-		"addScreenMotion": "Thêm Chuyển động màn hình: di chuyển màn hình tại thời điểm hiện tại"
+		"addScreenMotion": "Thêm Chuyển động màn hình: di chuyển màn hình tại thời điểm hiện tại",
+		"split": "Split"
 	},
 	"hints": {
 		"pressZoom": "Nhấn {{key}} để thêm thu phóng",
@@ -83,6 +35,15 @@
 		"emptyText": "Văn bản trống",
 		"cameraFullscreen": "Camera Toàn màn hình",
 		"cameraFullscreenItem": "Camera Toàn màn hình {{index}}"
+	},
+	"trails": {
+		"zoomIn": "Phóng to: khung hình phóng to dần cho đến khi bắt đầu thu phóng",
+		"zoomOut": "Thu nhỏ: khung hình thu nhỏ lại sau khi kết thúc thu phóng",
+		"zoomInCut": "Một đoạn cắt xóa {{seconds}} giây của phần phóng to. Bản xuất sẽ nhảy tại điểm cắt.",
+		"zoomOutCut": "Một đoạn cắt xóa {{seconds}} giây của phần thu nhỏ. Bản xuất sẽ nhảy tại điểm cắt.",
+		"zoomInJunction": "Một điểm nối giữa các clip xóa {{seconds}} giây của phần phóng to. Bản xuất sẽ nhảy tại điểm nối.",
+		"zoomOutJunction": "Một điểm nối giữa các clip xóa {{seconds}} giây của phần thu nhỏ. Bản xuất sẽ nhảy tại điểm nối.",
+		"pan": "Lia máy: khung hình chuyển thẳng sang lần thu phóng tiếp theo"
 	},
 	"emptyState": {
 		"noVideo": "Chưa tải video",
@@ -149,18 +110,90 @@
 		"importFileHint": "Nhập nhạc hoặc tệp âm thanh",
 		"recording": "Đang ghi",
 		"recordingHint": "Thuyết minh cùng video — video vẫn phát trong khi bạn ghi âm",
+		"pause": "Tạm dừng",
+		"resume": "Tiếp tục",
+		"paused": "Đã tạm dừng",
+		"pausedHint": "Bản ghi âm và video đã tạm dừng. Nhấn Tiếp tục để ghi tiếp.",
 		"stop": "Dừng",
 		"micDenied": "Quyền truy cập micrô bị từ chối",
 		"recordingUnavailable": "Không thể ghi âm ở đây",
+		"emptyRecording": "Không ghi được âm thanh. Hãy kiểm tra micrô trong phần cài đặt thiết bị rồi thử lại.",
 		"saveFailed": "Không thể lưu bản ghi",
 		"importFailed": "Không thể nhập tệp âm thanh"
 	},
-	"focusShapes": {
-		"radial": "Đèn rọi",
-		"linear": "Dải"
+	"tracks": {
+		"annotation": "Lớp chú thích {{index}}",
+		"dragHint": "Kéo sang trái hoặc phải để di chuyển theo thời gian. Kéo lên hoặc xuống để đổi lớp; lớp cao hơn hiển thị phía trước."
+	},
+	"layouts": {
+		"title": "Bố cục",
+		"changeHere": "Đổi bố cục tại đây",
+		"wholeVideo": "Toàn bộ video",
+		"sharedSettings": "Cài đặt webcam · toàn bộ video",
+		"fromUntil": "Từ {{start}} đến {{end}}",
+		"noCamera": "Đoạn này không có webcam; chỉ hiển thị màn hình.",
+		"removeChange": "Xóa thay đổi này",
+		"moveBoundary": "Di chuyển thay đổi tại {{time}}",
+		"picture-in-picture": "Hình trong hình",
+		"dual-frame": "Cạnh nhau",
+		"vertical-stack": "Trên / dưới",
+		"camera-only": "Chỉ camera",
+		"no-webcam": "Chỉ màn hình"
+	},
+	"cameraMotion": {
+		"toFullscreen": "Toàn màn hình",
+		"toPip": "Quay lại hình trong hình",
+		"size": "Kích thước",
+		"opacity": "Độ mờ",
+		"positionX": "Vị trí ngang",
+		"roundness": "Bo góc",
+		"positionY": "Vị trí dọc",
+		"title": "Chuyển động camera",
+		"easing": "Làm mượt"
+	},
+	"screenMotion": {
+		"focus": {
+			"target": "Tâm",
+			"shape": "Hình dạng",
+			"angle": "Góc",
+			"softness": "Độ mờ viền",
+			"centerX": "Tâm ngang",
+			"title": "Lấy nét",
+			"centerY": "Tâm dọc",
+			"dimming": "Độ tối",
+			"size": "Vùng rõ"
+		},
+		"transform": {
+			"title": "Biến đổi"
+		},
+		"positionY": "Vị trí dọc",
+		"title": "Chuyển động màn hình",
+		"positionX": "Vị trí ngang",
+		"rotationZ": "Độ lăn (Z)",
+		"rotationX": "Độ nghiêng (X)",
+		"rotationY": "Độ xoay (Y)",
+		"easing": "Làm mượt",
+		"scale": "Tỉ lệ"
+	},
+	"easingNames": {
+		"cubic": "Bậc ba",
+		"linear": "Tuyến tính",
+		"quintic": "Bậc năm",
+		"spring": "Lò xo",
+		"quadratic": "Bậc hai"
+	},
+	"marker": {
+		"labelPlaceholder": "Nhãn dấu mốc",
+		"delete": "Xóa dấu mốc",
+		"seek": "Đi tới dấu mốc tại {{time}}",
+		"edit": "Đổi tên dấu mốc"
 	},
 	"focusTargets": {
-		"animation": "Theo chuyển động",
-		"fixed": "Điểm cố định"
+		"fixed": "Điểm cố định",
+		"animation": "Theo chuyển động"
+	},
+	"focusShapes": {
+		"linear": "Dải",
+		"radial": "Đèn rọi"
 	}
 }

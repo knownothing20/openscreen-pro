@@ -57,7 +57,12 @@ import {
 } from "@/components/video-editor/types";
 import { useI18n, useScopedT } from "@/contexts/I18nContext";
 import { resolveCaptionLane } from "@/lib/ai-edition/captions/settings";
-import { collapseTracksToPills, trackGroupId } from "@/lib/ai-edition/document/audioTracks";
+import {
+	AUDIO_FADE_MAX_MS,
+	collapseTracksToPills,
+	trackGroupId,
+} from "@/lib/ai-edition/document/audioTracks";
+import { layoutRuns, setLayoutPreset } from "@/lib/ai-edition/document/layout";
 import {
 	createMarker,
 	mergeMarkers,
@@ -127,8 +132,9 @@ import {
 	collectAutoZoomSuggestionsForDocument,
 } from "@/lib/ai-edition/timeline/apply-auto-zooms";
 import { assetCameraSource, hasAnyClipWithCamera } from "@/lib/ai-edition/timeline/camera";
+import { isStillAsset } from "@/lib/ai-edition/timeline/clip-parts";
 import { breatheCut } from "@/lib/ai-edition/timeline/cut-breath";
-import { formatMs } from "@/lib/ai-edition/timeline/format";
+import { formatMs, formatSec } from "@/lib/ai-edition/timeline/format";
 import { removedRawSpans } from "@/lib/ai-edition/timeline/programme-time";
 import { DEFAULT_SHORTCUT_OVERLAY } from "@/lib/ai-edition/timeline/shortcutOverlay";
 import { type StepSuggestion, suggestSteps } from "@/lib/ai-edition/timeline/stepSuggestions";
@@ -182,6 +188,8 @@ import {
 import { ROUNDNESS_SLIDER_MAX_PX } from "@/native/paramUnits";
 import { documentHasOpeningSticker, wallpaperAcceptsMotion } from "@/native/sceneDescription";
 import { ASPECT_RATIO_PRESETS, type AspectRatio } from "@/utils/aspectRatioUtils";
+import { getPlatform } from "@/utils/platformUtils";
+import { useClickSound } from "../../hooks/useClickSound";
 import { useCanSegmentCamera } from "../../native/hooks/useSegmentationSupport";
 import { CaptionsPane } from "./CaptionsPane";
 import { ColorField } from "./ColorField";
@@ -190,6 +198,7 @@ import styles from "./NewEditorShell.module.css";
 import { useRecordedCursorTypes } from "./recordedCursorTypes";
 import { useTranscriptionLabel } from "./TranscriptionStatus";
 import { transcriptionBusyLabel } from "./transcriptionBusyLabel";
+import { LayoutPicker } from "./v4/LayoutPicker";
 
 interface PaneProps {
 	title: string;
@@ -208,70 +217,78 @@ function Pane({ title, icon, helpText, actions, onClose, children }: PaneProps) 
 	const tc = useScopedT("common");
 	const helpLabel = ts("panes.help");
 	const [helpOpen, setHelpOpen] = useState(false);
+	// Its own provider, like `Toggle`: a pane renders without the app's root one in the tests,
+	// and every icon-only control inside it has a tooltip.
 	return (
-		<div className={`${styles.pane} ${styles.isActive}`}>
-			<header
-				className={styles.paneHead}
-				style={{
-					position: "relative",
-					...(onClose ? { paddingRight: "var(--sp-4)" } : {}),
-				}}
-			>
-				{icon ? (
-					<span style={{ display: "inline-flex", alignItems: "center", color: "var(--muted)" }}>
-						{icon}
-					</span>
-				) : null}
-				<h2>{title}</h2>
-				<span style={{ marginLeft: "auto", display: "inline-flex", gap: 4, alignItems: "center" }}>
-					{actions}
-					<button
-						type="button"
-						className={styles.iconBtn}
-						title={helpLabel}
-						aria-label={helpLabel}
-						aria-expanded={helpOpen}
-						onClick={() => setHelpOpen((v) => !v)}
-					>
-						<HelpCircle size={16} />
-					</button>
-					{onClose ? (
-						<button
-							type="button"
-							className={styles.iconBtn}
-							title={tc("actions.close")}
-							aria-label={tc("actions.close")}
-							onClick={onClose}
-						>
-							<X size={16} />
-						</button>
+		<TooltipProvider>
+			<div className={`${styles.pane} ${styles.isActive}`}>
+				<header
+					className={styles.paneHead}
+					style={{
+						position: "relative",
+						...(onClose ? { paddingRight: "var(--sp-4)" } : {}),
+					}}
+				>
+					{icon ? (
+						<span style={{ display: "inline-flex", alignItems: "center", color: "var(--muted)" }}>
+							{icon}
+						</span>
 					) : null}
-				</span>
-				{helpOpen ? (
-					<div
-						role="note"
-						style={{
-							position: "absolute",
-							top: "calc(100% + 4px)",
-							right: 8,
-							zIndex: 60,
-							maxWidth: 240,
-							padding: "10px 12px",
-							background: "var(--surface)",
-							border: "1px solid var(--border)",
-							borderRadius: "var(--r-md)",
-							boxShadow: "var(--elev-pop)",
-							color: "var(--fg-2)",
-							font: "400 12px/1.5 var(--font-body)",
-						}}
-						onClick={() => setHelpOpen(false)}
+					<h2>{title}</h2>
+					<span
+						style={{ marginLeft: "auto", display: "inline-flex", gap: 4, alignItems: "center" }}
 					>
-						{helpText}
-					</div>
-				) : null}
-			</header>
-			<div className={styles.paneBody}>{children}</div>
-		</div>
+						{actions}
+						<Tooltip content={helpLabel}>
+							<button
+								type="button"
+								className={styles.iconBtn}
+								aria-label={helpLabel}
+								aria-expanded={helpOpen}
+								onClick={() => setHelpOpen((v) => !v)}
+							>
+								<HelpCircle size={16} />
+							</button>
+						</Tooltip>
+						{onClose ? (
+							<Tooltip content={tc("actions.close")}>
+								<button
+									type="button"
+									className={styles.iconBtn}
+									aria-label={tc("actions.close")}
+									onClick={onClose}
+								>
+									<X size={16} />
+								</button>
+							</Tooltip>
+						) : null}
+					</span>
+					{helpOpen ? (
+						<div
+							role="note"
+							style={{
+								position: "absolute",
+								top: "calc(100% + 4px)",
+								right: 8,
+								zIndex: 60,
+								maxWidth: 240,
+								padding: "10px 12px",
+								background: "var(--surface)",
+								border: "1px solid var(--border)",
+								borderRadius: "var(--r-md)",
+								boxShadow: "var(--elev-pop)",
+								color: "var(--fg-2)",
+								font: "400 12px/1.5 var(--font-body)",
+							}}
+							onClick={() => setHelpOpen(false)}
+						>
+							{helpText}
+						</div>
+					) : null}
+				</header>
+				<div className={styles.paneBody}>{children}</div>
+			</div>
+		</TooltipProvider>
 	);
 }
 
@@ -620,11 +637,17 @@ export function WallpaperPicker({
 	onPickFile,
 }: WallpaperPickerProps) {
 	const ts = useScopedT("settings");
-	// Seeded from what is actually in use, so the picker opens on the tab the user is
-	// already in rather than always on Image.
-	const [tab, setTab] = useState<"image" | "color" | "gradient">(
-		() => classifyWallpaper(value).kind,
-	);
+	// Opens on the tab of what is in use, and follows it when the wallpaper changes kind: the
+	// pane can mount before the project's wallpaper arrives, and a seed taken once read the
+	// default image, so a reopened project with a solid colour showed Image. Browsing a tab
+	// changes no wallpaper, so it is never undone.
+	const kind = classifyWallpaper(value).kind;
+	const [tab, setTab] = useState<"image" | "color" | "gradient">(kind);
+	const [shownKind, setShownKind] = useState(kind);
+	if (kind !== shownKind) {
+		setShownKind(kind);
+		setTab(kind);
+	}
 	// A drag in the colour wheel previews live; the write happens when the picker closes.
 	const live = onLiveChange ?? onChange;
 	const commit = () => void onCommit?.();
@@ -667,16 +690,17 @@ export function WallpaperPicker({
 			{tab === "image" ? (
 				<div className={styles.bgGrid}>
 					{/* First, so it is found without scrolling past the bundled set. */}
-					<button
-						type="button"
-						className={`${styles.bgThumb} ${styles.bgAdd}`}
-						aria-label={ts("background.uploadCustom")}
-						title={ts("background.uploadCustom")}
-						disabled={!hasDocument}
-						onClick={onPickFile}
-					>
-						<ImagePlus size={15} />
-					</button>
+					<Tooltip content={ts("background.uploadCustom")}>
+						<button
+							type="button"
+							className={`${styles.bgThumb} ${styles.bgAdd}`}
+							aria-label={ts("background.uploadCustom")}
+							disabled={!hasDocument}
+							onClick={onPickFile}
+						>
+							<ImagePlus size={15} />
+						</button>
+					</Tooltip>
 					{customUrls.map((url) => (
 						<button
 							type="button"
@@ -1343,8 +1367,14 @@ const TranscriptClipBlock = memo(function TranscriptClipBlock({
 			// their own typing bubbles here natively — React's `stopPropagation` only ever
 			// stopped the synthetic tree. Their text is theirs.
 			if (event.target instanceof HTMLInputElement) return;
+			// Default-deny: the block is contentEditable only to carry a caret, so no native
+			// edit may land in it. Not only the two families handled below: Ctrl/Cmd+B, I and U
+			// reach here as `formatBold`, `formatItalic` and `formatUnderline`, and let through
+			// they styled the DOM behind `words`' back (#1038). Undo loses nothing: Ctrl/Cmd+Z
+			// goes to the document undo (keydown, or the Edit menu on macOS), never to the
+			// browser's text history, which has nothing of this block's edits in it anyway.
+			event.preventDefault();
 			if (event.inputType.startsWith("delete")) {
-				event.preventDefault();
 				cutNativeSelection(event.inputType === "deleteContentForward" ? "forward" : "backward");
 				return;
 			}
@@ -1353,10 +1383,7 @@ const TranscriptClipBlock = memo(function TranscriptClipBlock({
 			// instead is a field beside the word the caret was on, whose commit creates a real
 			// word to hold them. So the gesture is the document one — put the caret somewhere
 			// and type — without the DOM ever getting ahead of `words`.
-			if (event.inputType.startsWith("insert")) {
-				event.preventDefault();
-				openInsertion(event.data ?? "");
-			}
+			if (event.inputType.startsWith("insert")) openInsertion(event.data ?? "");
 		};
 		editor.addEventListener("beforeinput", onBeforeInput);
 		return () => editor.removeEventListener("beforeinput", onBeforeInput);
@@ -1491,23 +1518,31 @@ const TranscriptClipBlock = memo(function TranscriptClipBlock({
 				) : null}
 			</span>
 			{words.length === 0 ? (
-				<p
-					style={{
-						margin: 0,
-						padding: "4px 4px",
-						font: "400 12px/1.5 var(--font-body)",
-						color: "var(--muted)",
-						fontStyle: "italic",
-					}}
-				>
-					{busy ? (busyLabel ?? ts("transcript.transcribing")) : ts("transcript.noClipTranscript")}
-				</p>
+				// A still is never transcribed, so the regenerate advice does not apply to it.
+				asset && isStillAsset(asset) && !busy ? null : (
+					<p
+						style={{
+							margin: 0,
+							padding: "4px 4px",
+							font: "400 12px/1.5 var(--font-body)",
+							color: "var(--muted)",
+							fontStyle: "italic",
+						}}
+					>
+						{busy
+							? (busyLabel ?? ts("transcript.transcribing"))
+							: ts("transcript.noClipTranscript")}
+					</p>
+				)
 			) : (
 				<div
 					ref={editorRef}
 					role="textbox"
 					tabIndex={0}
 					contentEditable={!busy}
+					// Ctrl/Cmd+Z here undoes the document: the browser's text history never sees
+					// a transcript edit (see `undo.ts`).
+					data-document-undo="true"
 					aria-busy={busy}
 					aria-readonly={busy}
 					suppressContentEditableWarning
@@ -1805,7 +1840,11 @@ const TranscriptWord = memo(function TranscriptWord({
 				data-end-sec={cw.word.endSec}
 				data-inserted="true"
 				data-skip-id={cw.trimIds[0] ?? undefined}
-				style={{ display: "inline", opacity: removed ? 0.6 : 1 }}
+				style={{
+					display: "inline",
+					position: hover ? "relative" : undefined,
+					opacity: removed ? 0.6 : 1,
+				}}
 				onMouseEnter={() => setHover(true)}
 				onMouseLeave={() => setHover(false)}
 				onDoubleClick={(e) => {
@@ -1855,7 +1894,7 @@ const TranscriptWord = memo(function TranscriptWord({
 				data-start-sec={cw.word.startSec}
 				data-end-sec={cw.word.endSec}
 				data-blanked="true"
-				style={{ display: "inline" }}
+				style={{ display: "inline", position: hover ? "relative" : undefined }}
 				onMouseEnter={() => setHover(true)}
 				onMouseLeave={() => setHover(false)}
 				onDoubleClick={(e) => {
@@ -1900,6 +1939,9 @@ const TranscriptWord = memo(function TranscriptWord({
 			title={corrected ? ts("transcript.correctedWord", { original }) : undefined}
 			style={{
 				display: "inline",
+				// Anchors the hover chip (`WordChipButton`). Only while hovered: a long transcript
+				// would otherwise be thousands of positioned spans.
+				position: hover ? "relative" : undefined,
 				// A cut word stays the loudest thing about itself: when a word is both cut and
 				// corrected, the strike-through wins and the correction mark steps aside.
 				color: removed ? "var(--danger)" : corrected ? "var(--accent)" : "var(--fg)",
@@ -1928,13 +1970,10 @@ const TranscriptWord = memo(function TranscriptWord({
 			    filler_or_hesitation reason when generating suggestions). */}
 			{cw.word.text}{" "}
 			{removed && hover && cw.trimIds.length > 0 ? (
-				<button
-					type="button"
-					contentEditable={false}
-					title={ts("transcript.restoreWord", { word: cw.word.text })}
-					aria-label={ts("transcript.restoreWord", { word: cw.word.text })}
-					onClick={(e) => {
-						e.stopPropagation();
+				<WordChipButton
+					label={ts("transcript.restoreWord", { word: cw.word.text })}
+					tone="var(--danger)"
+					onPress={() =>
 						// build a minimal TrimRun stub — only the ids are
 						// read by onRestore.
 						onRestore({
@@ -1943,26 +1982,11 @@ const TranscriptWord = memo(function TranscriptWord({
 							startWordIndex: 0,
 							endWordIndex: 0,
 							durationSec: 0,
-						});
-					}}
-					style={{
-						display: "inline-flex",
-						alignItems: "center",
-						justifyContent: "center",
-						width: 18,
-						height: 18,
-						marginLeft: 4,
-						padding: 0,
-						border: 0,
-						borderRadius: 4,
-						background: "var(--danger)",
-						color: "white",
-						cursor: "pointer",
-						verticalAlign: "middle",
-					}}
+						})
+					}
 				>
 					<Trash2 size={12} strokeWidth={1.9} aria-hidden="true" />
-				</button>
+				</WordChipButton>
 			) : null}
 			{/* A cut word's bin already restores it — showing the revert beside it would put
 			    two undos for two different things one pixel apart. */}
@@ -1986,7 +2010,14 @@ function RevertWordButton({ label, onRevert }: { label: string; onRevert: () => 
 
 /** The one hover control shape the word stream uses, in whichever colour says what it does.
  *  `contentEditable={false}` keeps it out of the enclosing editable block, and the click is
- *  stopped so it never reaches the seek handler underneath. */
+ *  stopped so it never reaches the seek handler underneath.
+ *
+ *  Laid over the stream, just past the word, rather than in it (#1012). In the flow it
+ *  reflowed the paragraph on every hover, and after a word ending its line it wrapped to
+ *  the start of the next one: reaching it meant leaving the word, which took it away. So
+ *  the host word must be `position: relative` while it shows one. The gap before the chip
+ *  is the button's own padding, not a margin: a margin is a strip that belongs to neither,
+ *  and crossing it un-hovers the word. */
 function WordChipButton({
 	label,
 	tone,
@@ -1999,33 +2030,43 @@ function WordChipButton({
 	children: ReactNode;
 }) {
 	return (
-		<button
-			type="button"
-			contentEditable={false}
-			title={label}
-			aria-label={label}
-			onClick={(e) => {
-				e.stopPropagation();
-				onPress();
-			}}
-			style={{
-				display: "inline-flex",
-				alignItems: "center",
-				justifyContent: "center",
-				width: 18,
-				height: 18,
-				marginLeft: 4,
-				padding: 0,
-				border: 0,
-				borderRadius: 4,
-				background: tone,
-				color: "white",
-				cursor: "pointer",
-				verticalAlign: "middle",
-			}}
-		>
-			{children}
-		</button>
+		<Tooltip content={label}>
+			<button
+				type="button"
+				contentEditable={false}
+				aria-label={label}
+				onClick={(e) => {
+					e.stopPropagation();
+					onPress();
+				}}
+				style={{
+					position: "absolute",
+					left: "100%",
+					top: "50%",
+					transform: "translateY(-50%)",
+					display: "flex",
+					padding: "0 0 0 4px",
+					border: 0,
+					background: "transparent",
+					cursor: "pointer",
+				}}
+			>
+				<span
+					style={{
+						display: "inline-flex",
+						alignItems: "center",
+						justifyContent: "center",
+						width: 18,
+						height: 18,
+						borderRadius: 4,
+						background: tone,
+						color: "white",
+					}}
+				>
+					{children}
+				</span>
+			</button>
+		</Tooltip>
 	);
 }
 
@@ -2915,45 +2956,6 @@ export function VideoEffectsPane() {
 
 // ─── Layout (webcam)──────────────────────────────────────────────
 
-// Each preset draws itself (viewBox 0 0 32 22): the recording as an outline, the camera filled.
-const WEBCAM_PRESETS = [
-	{
-		value: "picture-in-picture",
-		labelKey: "layout.pictureInPicture",
-		icon: (
-			<>
-				<rect x="1.5" y="1.5" width="29" height="19" rx="3" />
-				<rect x="19.5" y="11" width="8.5" height="6.5" rx="1.5" fill="currentColor" stroke="none" />
-			</>
-		),
-	},
-	{
-		value: "dual-frame",
-		labelKey: "layout.dualFrame",
-		icon: (
-			<>
-				<rect x="1.5" y="3.5" width="18" height="15" rx="2.5" />
-				<rect x="21.5" y="3.5" width="9" height="15" rx="2.5" fill="currentColor" stroke="none" />
-			</>
-		),
-	},
-	{
-		value: "vertical-stack",
-		labelKey: "layout.verticalStack",
-		icon: (
-			<>
-				<rect x="6.5" y="1.5" width="19" height="11" rx="2" />
-				<rect x="6.5" y="14" width="19" height="6.5" rx="2" fill="currentColor" stroke="none" />
-			</>
-		),
-	},
-	{
-		value: "no-webcam",
-		labelKey: "layout.noWebcam",
-		icon: <rect x="1.5" y="1.5" width="29" height="19" rx="3" />,
-	},
-] as const;
-
 // Webcam size (% of frame width) that maps to the native compositor's default PiP webcam
 // (fixture a_side = 320px @ 1920 ≈ 16.7%). `webcamSizePreset / this` = the native size scale
 // (1 = fixture default), so the slider reads as a direct multiplier on the shipped webcam.
@@ -3052,13 +3054,26 @@ const CAMERA_BACKGROUND_MODES: Array<{
 ];
 
 export function LayoutPane() {
+	const te = useScopedT("editor");
 	const canSegmentCamera = useCanSegmentCamera();
 	const ts = useScopedT("settings");
+	const tt = useScopedT("timeline");
 	const { settings, set, setLive, commit, hasDocument } = useEditorSettings();
 	const { pick: handlePickWebcamWallpaper, input: webcamWallpaperInput } = useWallpaperFileInput(
 		(dataUrl) => set({ webcamWallpaper: dataUrl }),
 	);
 	const document = useProjectStore((s) => s.document);
+	const currentTime = useProjectStore((s) => s.currentTimeSec);
+	const saveDocument = useProjectStore((s) => s.saveDocument);
+	const runs = useMemo(() => (document ? layoutRuns(document) : []), [document]);
+	const hasLayoutChanges =
+		Boolean(document?.layoutRegions?.length) ||
+		runs.length > 1 ||
+		Boolean(runs[0]?.member.legacyCamera);
+	const lastPassage = runs.at(-1);
+	const passage =
+		runs.find((r) => currentTime >= r.start && currentTime < r.end) ??
+		(lastPassage && currentTime >= lastPassage.end ? lastPassage : undefined);
 	// A project can hold clips with no camera attached at all (plain imports or a
 	// recording made without a webcam). Keep the saved camera preference for later, but
 	// make the disabled control describe whether this project has any camera at all.
@@ -3077,9 +3092,25 @@ export function LayoutPane() {
 		[document],
 	);
 	const effectiveLayoutPreset = resolveWebcamLayoutPreset(
-		settings.webcamLayoutPreset,
+		hasLayoutChanges && passage ? passage.member.preset : settings.webcamLayoutPreset,
 		hasAnyCamera,
 	);
+	const passageHasCamera =
+		!hasLayoutChanges || !passage
+			? hasAnyCamera
+			: Boolean(
+					document?.timeline.clips.some(
+						(clip) =>
+							clip.timelineEndSec > passage.start &&
+							clip.timelineStartSec < passage.end &&
+							document.assets.some(
+								(asset) =>
+									asset.id === clip.assetId &&
+									asset.cameraTrack?.visible &&
+									asset.cameraTrack.sourcePath,
+							),
+					),
+				);
 
 	// Synchro initiale : cf. NativeCompositorOverlay (`pushAllNativeParams`).
 	// the mask shape picker only makes sense for Picture-in-Picture.
@@ -3126,41 +3157,38 @@ export function LayoutPane() {
 	};
 	return (
 		<Pane title={ts("layout.title")} icon={<Camera size={16} />} helpText={helpText}>
-			{/* The heading names the current layout: the tiles below only draw theirs. */}
 			<div className={styles.sectionLabel}>
 				{ts("layout.preset")}
-				<span className={styles.sectionLabelValue}>
-					{ts(
-						WEBCAM_PRESETS.find((p) => p.value === effectiveLayoutPreset)?.labelKey ??
-							"layout.noWebcam",
-					)}
-				</span>
+				<span className={styles.sectionLabelValue}>{tt(`layouts.${effectiveLayoutPreset}`)}</span>
 			</div>
-			<div style={{ padding: "0 var(--sp-4) 12px" }}>
-				<ChoiceRow<(typeof WEBCAM_PRESETS)[number]["value"]>
-					label={ts("layout.preset")}
-					tiles
-					options={WEBCAM_PRESETS.map((p) => ({
-						value: p.value,
-						label: ts(p.labelKey),
-						icon: (
-							<svg
-								viewBox="0 0 32 22"
-								width={32}
-								height={22}
-								fill="none"
-								stroke="currentColor"
-								strokeWidth="1.75"
-								aria-hidden="true"
-							>
-								{p.icon}
-							</svg>
-						),
-					}))}
-					value={effectiveLayoutPreset}
-					disabled={layoutControlsDisabled}
-					onChange={(preset) => void set({ webcamLayoutPreset: preset })}
-				/>
+			<div className={styles.label} style={{ marginBottom: 8 }}>
+				{!hasLayoutChanges
+					? tt("layouts.wholeVideo")
+					: passage &&
+						tt("layouts.fromUntil", {
+							start: formatSec(passage.start),
+							end: formatSec(passage.end),
+						})}
+			</div>
+			<LayoutPicker
+				iconOnly
+				label={ts("layout.preset")}
+				value={effectiveLayoutPreset}
+				hasCamera={passageHasCamera}
+				disabled={!hasDocument || (hasLayoutChanges && !passage)}
+				onSelect={(preset) => {
+					if (!document) return;
+					if (hasLayoutChanges) {
+						if (!passage) return;
+						void saveDocument(setLayoutPreset(document, passage.ids[0], preset), { history: true });
+					} else void set({ webcamLayoutPreset: preset });
+				}}
+			/>
+			{hasLayoutChanges && !passageHasCamera ? (
+				<p className={styles.label}>{tt("layouts.noCamera")}</p>
+			) : null}
+			<div className={styles.sectionLabel} style={{ marginTop: 16 }}>
+				{tt("layouts.sharedSettings")}
 			</div>
 			<div className={styles.paneRow}>
 				<span className={styles.label}>{ts("layout.mirrorWebcam")}</span>
@@ -3189,6 +3217,16 @@ export function LayoutPane() {
 			) : null}
 			{isPip ? (
 				<>
+					{/* A cutout camera has no bubble, so no shadow to tune. */}
+					{settings.webcamBackgroundMode !== "transparent"
+						? namedLevelRow(
+								ts("effects.shadow"),
+								SHADOW_LEVELS.map((level) => ({ value: level.value, label: ts(level.labelKey) })),
+								settings.webcamShadowIntensity,
+								layoutControlsDisabled,
+								(webcamShadowIntensity) => void set({ webcamShadowIntensity }),
+							)
+						: null}
 					<div className={styles.sectionLabel}>{ts("layout.webcamShape")}</div>
 					<div style={{ padding: "0 var(--sp-4) 12px" }}>
 						<ChoiceRow<WebcamMask>
@@ -3366,6 +3404,54 @@ export function LayoutPane() {
 					) : null}
 				</>
 			) : null}
+			{getPlatform() === "win32" && hasAnyCamera && (
+				<>
+					<div className={styles.sectionLabel}>{te("enhance.camera")}</div>
+					<div className={styles.sliderGrid}>
+						{(
+							[
+								["fill", te("enhance.fill"), 0],
+								["soften", te("enhance.soften"), 0],
+								["warmth", te("enhance.warmth"), -100],
+								["saturation", te("enhance.saturation"), -100],
+							] as const
+						).map(([key, label, min]) => (
+							<SliderCell
+								key={key}
+								label={label}
+								value={Math.round(settings.webcamTone[key] * 100)}
+								min={min}
+								max={100}
+								defaultValue={0}
+								suffix="%"
+								disabled={layoutControlsDisabled}
+								onChange={(next) =>
+									setLive({ webcamTone: { ...settings.webcamTone, [key]: next / 100 } })
+								}
+								onCommit={() => void commit()}
+							/>
+						))}
+					</div>
+					<div className="flex flex-wrap gap-2 px-4 pb-3 text-xs">
+						<button
+							type="button"
+							className={`${styles.btn} ${styles.btnSecondary}`}
+							onClick={() =>
+								void set({ webcamTone: { fill: 0.3, soften: 0.35, warmth: 0.1, saturation: 0.05 } })
+							}
+						>
+							{te("enhance.natural")}
+						</button>
+						<button
+							type="button"
+							className={`${styles.btn} ${styles.btnSecondary}`}
+							onClick={() => void set({ webcamTone: DEFAULT_EDITOR_SETTINGS.webcamTone })}
+						>
+							{te("enhance.reset")}
+						</button>
+					</div>
+				</>
+			)}
 			<div className={styles.sectionLabel}>{ts("layout.webcamFraming")}</div>
 			<WebcamFraming
 				label={ts("layout.webcamFraming")}
@@ -3712,11 +3798,20 @@ export function AudioPane() {
 					onCommit={() => void commit()}
 				/>
 			</div>
+			<div className={styles.paneRow}>
+				<span className={styles.label}>{ts("audio.muteRecording")}</span>
+				<Toggle
+					checked={settings.recordingMuted}
+					disabled={!hasDocument}
+					ariaLabel={ts("audio.muteRecording")}
+					onChange={(v) => void set({ recordingMuted: v })}
+				/>
+			</div>
 			<button
 				type="button"
 				className={styles.secondaryBtn}
 				disabled={!hasDocument}
-				onClick={() => void set({ audioGainDb: 0 })}
+				onClick={() => void set({ audioGainDb: 0, recordingMuted: false })}
 			>
 				{ts("audio.reset")}
 			</button>
@@ -3732,11 +3827,6 @@ type TimelineApi = ReturnType<typeof useTimeline>;
 // with the file name, then the volume (a local live value during the drag,
 // committed as one undo step on release), then a delete button styled like the
 // region panes' (position and mute are edited on the lane itself).
-// Longest fade the inspector offers. Past a few seconds a fade stops reading as
-// a fade and starts reading as a level change, and the track's own span caps it
-// anyway (`resolveFadeSecs` reduces one that does not fit).
-const FADE_MAX_MS = 5000;
-
 /**
  * Per-track controls for the selected imported audio track (issue #350). Shown by
  * the inspector in place of the facet when an audio track is selected (see
@@ -3832,7 +3922,7 @@ export function AudioTrackPane({ tl, onClose }: { tl: TimelineApi; onClose?: () 
 					label={ts("audioTrack.fadeIn")}
 					value={liveFadeIn ?? track.fadeInMs}
 					min={0}
-					max={FADE_MAX_MS}
+					max={AUDIO_FADE_MAX_MS}
 					step={50}
 					decimals={0}
 					suffix=" ms"
@@ -3852,7 +3942,7 @@ export function AudioTrackPane({ tl, onClose }: { tl: TimelineApi; onClose?: () 
 					label={ts("audioTrack.fadeOut")}
 					value={liveFadeOut ?? track.fadeOutMs}
 					min={0}
-					max={FADE_MAX_MS}
+					max={AUDIO_FADE_MAX_MS}
 					step={50}
 					decimals={0}
 					suffix=" ms"
@@ -4185,6 +4275,7 @@ export function CursorPane() {
 		[settings.cursorTheme],
 	);
 	const recordedTypes = useRecordedCursorTypes();
+	const clickSound = useClickSound();
 	// Each kind the video shows, pictured by the first of its states it shows.
 	const recordedKinds = CURSOR_KIND_IDS.flatMap((kind) => {
 		const type = CURSOR_KINDS[kind].find((state) => recordedTypes?.has(state));
@@ -4271,23 +4362,23 @@ export function CursorPane() {
 						{cursorThemeOptions.map((option) => {
 							const isActive = settings.cursorTheme === option.id;
 							return (
-								<button
-									type="button"
-									key={option.id}
-									className={`${styles.cursorCell} ${isActive ? styles.isActive : ""}`}
-									title={option.name}
-									aria-label={option.name}
-									aria-pressed={isActive}
-									disabled={!hasDocument}
-									onClick={() => void set({ cursor: { theme: option.id } })}
-								>
-									<img
-										src={option.previewUrl}
-										alt=""
-										className={styles.cursorSprite}
-										draggable={false}
-									/>
-								</button>
+								<Tooltip key={option.id} content={option.name}>
+									<button
+										type="button"
+										className={`${styles.cursorCell} ${isActive ? styles.isActive : ""}`}
+										aria-label={option.name}
+										aria-pressed={isActive}
+										disabled={!hasDocument}
+										onClick={() => void set({ cursor: { theme: option.id } })}
+									>
+										<img
+											src={option.previewUrl}
+											alt=""
+											className={styles.cursorSprite}
+											draggable={false}
+										/>
+									</button>
+								</Tooltip>
 							);
 						})}
 					</div>
@@ -4343,31 +4434,34 @@ export function CursorPane() {
 									const shown = !settings.cursor.asArrow.includes(kind);
 									const label = cursorKindLabels[kind];
 									return (
-										<button
-											type="button"
+										<Tooltip
 											key={kind}
-											className={`${styles.cursorCell} ${shown ? styles.isActive : styles.cursorCellOff}`}
-											title={shown ? label : ts("cursor.typeAsArrow", { type: label })}
-											aria-label={label}
-											aria-pressed={shown}
-											disabled={!hasDocument}
-											onClick={() =>
-												void set({
-													cursor: {
-														asArrow: CURSOR_KIND_IDS.filter((k) =>
-															k === kind ? shown : settings.cursor.asArrow.includes(k),
-														),
-													},
-												})
-											}
+											content={shown ? label : ts("cursor.typeAsArrow", { type: label })}
 										>
-											<img
-												src={safeAssetUrl(cursorSprites[type].assetPath)}
-												alt=""
-												className={styles.cursorSprite}
-												draggable={false}
-											/>
-										</button>
+											<button
+												type="button"
+												className={`${styles.cursorCell} ${shown ? styles.isActive : styles.cursorCellOff}`}
+												aria-label={label}
+												aria-pressed={shown}
+												disabled={!hasDocument}
+												onClick={() =>
+													void set({
+														cursor: {
+															asArrow: CURSOR_KIND_IDS.filter((k) =>
+																k === kind ? shown : settings.cursor.asArrow.includes(k),
+															),
+														},
+													})
+												}
+											>
+												<img
+													src={safeAssetUrl(cursorSprites[type].assetPath)}
+													alt=""
+													className={styles.cursorSprite}
+													draggable={false}
+												/>
+											</button>
+										</Tooltip>
 									);
 								})}
 							</div>
@@ -4614,6 +4708,48 @@ export function CursorPane() {
 								onChange={(v) =>
 									void setLive({ cursor: { trail: { ...trail, thickness: v / 100 } } })
 								}
+								onCommit={() => void commit()}
+							/>
+						</div>
+					) : null}
+				</>
+			) : null}
+			{/* The same clicks, heard. Offered only once the take is known to contain some. It is a
+			    setting rather than a track on the timeline: the hits are placed by the same
+			    projection the click zoom uses, so they follow every edit instead of going stale. */}
+			{settings.cursorShow && clickSound.hasClicks ? (
+				<>
+					<div className={styles.paneRow}>
+						<span className={styles.label}>{ts("cursor.clickSound")}</span>
+						<Toggle
+							ariaLabel={ts("cursor.clickSound")}
+							tooltip={ts("cursor.clickSoundTip")}
+							checked={settings.cursor.clickSound}
+							disabled={!hasDocument}
+							onChange={(v) => {
+								void set({ cursor: { clickSound: v } });
+								// Read the cues and stage the samples on the way in, so the first
+								// export asked for after this is not a race with a background read.
+								if (v) void clickSound.prepare();
+							}}
+						/>
+					</div>
+					{/* How loud. Offered only once there is a sound to turn down, and bounded by the
+					    same table the mixer reads, so the slider cannot ask for a level the export
+					    would flatten. */}
+					{settings.cursor.clickSound ? (
+						<div className={styles.sliderGrid}>
+							<SliderCell
+								label={ts("cursor.clickSoundVolume")}
+								value={settings.cursor.clickSoundGainDb}
+								min={SETTING_BOUNDS.cursorClickSoundGainDb[0]}
+								max={SETTING_BOUNDS.cursorClickSoundGainDb[1]}
+								step={0.5}
+								decimals={1}
+								suffix=" dB"
+								defaultValue={DEFAULT_EDITOR_SETTINGS.cursor.clickSoundGainDb}
+								disabled={!hasDocument}
+								onChange={(clickSoundGainDb) => setLive({ cursor: { clickSoundGainDb } })}
 								onCommit={() => void commit()}
 							/>
 						</div>
@@ -5119,8 +5255,8 @@ export function ChoiceRow<T extends string | number>({
 }: {
 	label: string;
 	/** `null` leaves a hole in the grid: the middle of the camera's position grid. An option
-	 *  can be `disabled` on its own: a disabled button takes no focus, so its `title` is only a
-	 *  mouse hint, and the reason must also be visible text the row points at (`describedBy`).
+	 *  can be `disabled` on its own: a disabled button takes no focus and opens no tooltip, so
+	 *  the reason must be visible text the row points at (`describedBy`).
 	 *  `title` is a tooltip that adds to the label (a clip count). An icon-only option gets its
 	 *  label as its tooltip; one whose label is visible gets none. `null` is for an icon that
 	 *  already spells the label, a font drawn in its own face. */
@@ -5146,77 +5282,87 @@ export function ChoiceRow<T extends string | number>({
 }) {
 	const buttonsRef = useRef<Array<HTMLButtonElement | null>>([]);
 	const mode = display ?? (options.some((o) => o?.icon) ? "icon" : "text");
+	// Its own provider, like `Toggle`: the row is also drawn outside a pane (the selection
+	// panes, the dialogs), and a Radix tooltip throws without any.
 	return (
-		<div
-			role="group"
-			aria-label={label}
-			aria-describedby={describedBy}
-			className={`${styles.choiceRow} ${tiles ? styles.choiceRowTiles : ""}`}
-			style={{ gridTemplateColumns: `repeat(${columns ?? options.length}, minmax(0, 1fr))` }}
-			onKeyDown={(e) => {
-				if (e.key === "Enter" || e.key === " ") {
+		<TooltipProvider>
+			<div
+				role="group"
+				aria-label={label}
+				aria-describedby={describedBy}
+				className={`${styles.choiceRow} ${tiles ? styles.choiceRowTiles : ""}`}
+				style={{ gridTemplateColumns: `repeat(${columns ?? options.length}, minmax(0, 1fr))` }}
+				onKeyDown={(e) => {
+					if (e.key === "Enter" || e.key === " ") {
+						e.nativeEvent.stopPropagation();
+						return;
+					}
+					const step =
+						e.key === "ArrowRight" || e.key === "ArrowDown"
+							? 1
+							: e.key === "ArrowLeft" || e.key === "ArrowUp"
+								? -1
+								: 0;
+					if (step === 0) return;
+					e.preventDefault();
 					e.nativeEvent.stopPropagation();
-					return;
-				}
-				const step =
-					e.key === "ArrowRight" || e.key === "ArrowDown"
-						? 1
-						: e.key === "ArrowLeft" || e.key === "ArrowUp"
-							? -1
-							: 0;
-				if (step === 0) return;
-				e.preventDefault();
-				e.nativeEvent.stopPropagation();
-				const focused = buttonsRef.current.findIndex((b) => b === document.activeElement);
-				const from = focused >= 0 ? focused : options.findIndex((o) => o?.value === value);
-				// Holes and disabled options are stepped over, not landed on.
-				let to = from + step;
-				while (to >= 0 && to < options.length && (options[to] ?? { disabled: true }).disabled) {
-					to += step;
-				}
-				const next = options[to];
-				if (!next) return;
-				buttonsRef.current[to]?.focus();
-				if (next.value !== value) onChange(next.value);
-			}}
-		>
-			{options.map((option, i) => {
-				if (option === null) return <span key={`hole-${i}`} aria-hidden="true" />;
-				const pressed = option.value === value;
-				// A tooltip only where it tells something the button does not: the name of an
-				// icon-only option, or the text a caller passes. A visible label is never repeated
-				// (technical-documentation/engineering/tooltips.md, rule 3).
-				const tip = option.title === undefined && mode === "icon" ? option.label : option.title;
-				return (
-					<button
-						key={String(option.value)}
-						ref={(el) => {
-							buttonsRef.current[i] = el;
-						}}
-						type="button"
-						className={`${styles.choiceBtn} ${pressed ? styles.isActive : ""}`}
-						aria-pressed={pressed}
-						aria-label={mode === "icon" ? option.label : undefined}
-						title={tip ?? undefined}
-						disabled={disabled || option.disabled}
-						// Re-choisir la valeur en place n'est pas une modification : ni sauvegarde ni
-						// entrée d'annulation.
-						onClick={() => {
-							if (!pressed) onChange(option.value);
-						}}
-					>
-						{mode === "text" ? option.label : null}
-						{mode === "icon" ? option.icon : null}
-						{mode === "both" ? (
-							<>
-								{option.icon}
-								<span className={styles.choiceBtnLabel}>{option.label}</span>
-							</>
-						) : null}
-					</button>
-				);
-			})}
-		</div>
+					const focused = buttonsRef.current.findIndex((b) => b === document.activeElement);
+					const from = focused >= 0 ? focused : options.findIndex((o) => o?.value === value);
+					// Holes and disabled options are stepped over, not landed on.
+					let to = from + step;
+					while (to >= 0 && to < options.length && (options[to] ?? { disabled: true }).disabled) {
+						to += step;
+					}
+					const next = options[to];
+					if (!next) return;
+					buttonsRef.current[to]?.focus();
+					if (next.value !== value) onChange(next.value);
+				}}
+			>
+				{options.map((option, i) => {
+					if (option === null) return <span key={`hole-${i}`} aria-hidden="true" />;
+					const pressed = option.value === value;
+					// A tooltip only where it tells something the button does not: the name of an
+					// icon-only option, or the text a caller passes. A visible label is never repeated
+					// (technical-documentation/engineering/tooltips.md, rule 3).
+					const tip = option.title === undefined && mode === "icon" ? option.label : option.title;
+					const button = (
+						<button
+							key={String(option.value)}
+							ref={(el) => {
+								buttonsRef.current[i] = el;
+							}}
+							type="button"
+							className={`${styles.choiceBtn} ${pressed ? styles.isActive : ""}`}
+							aria-pressed={pressed}
+							aria-label={mode === "icon" ? option.label : undefined}
+							disabled={disabled || option.disabled}
+							// Re-choisir la valeur en place n'est pas une modification : ni sauvegarde ni
+							// entrée d'annulation.
+							onClick={() => {
+								if (!pressed) onChange(option.value);
+							}}
+						>
+							{mode === "text" ? option.label : null}
+							{mode === "icon" ? option.icon : null}
+							{mode === "both" ? (
+								<>
+									{option.icon}
+									<span className={styles.choiceBtnLabel}>{option.label}</span>
+								</>
+							) : null}
+						</button>
+					);
+					return tip ? (
+						<Tooltip key={String(option.value)} content={tip}>
+							{button}
+						</Tooltip>
+					) : (
+						button
+					);
+				})}
+			</div>
+		</TooltipProvider>
 	);
 }
 
@@ -5325,17 +5471,21 @@ export function SliderCell({
 					</span>
 				) : null}
 				{/* Only once the value has moved: at the default there is nothing to go back to. */}
+				{/* Its own provider, like `Toggle`: the slider is also drawn outside a pane. */}
 				{modified ? (
-					<button
-						type="button"
-						className={styles.sliderReset}
-						aria-label={`${tc("actions.resetToDefault")}: ${label}`}
-						title={tc("actions.resetToDefault")}
-						disabled={disabled}
-						onClick={reset}
-					>
-						<RotateCcw size={12} aria-hidden="true" />
-					</button>
+					<TooltipProvider>
+						<Tooltip content={tc("actions.resetToDefault")}>
+							<button
+								type="button"
+								className={styles.sliderReset}
+								aria-label={`${tc("actions.resetToDefault")}: ${label}`}
+								disabled={disabled}
+								onClick={reset}
+							>
+								<RotateCcw size={12} aria-hidden="true" />
+							</button>
+						</Tooltip>
+					</TooltipProvider>
 				) : null}
 			</div>
 			{/* The visible label is a <span>, not a <label htmlFor>, so without this the

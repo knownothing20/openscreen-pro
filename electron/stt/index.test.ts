@@ -21,6 +21,9 @@ const fakeWhisperServer = {
 	shutdown: vi.fn(),
 };
 
+const netFetch = vi.hoisted(() => vi.fn(async () => new Response("model")));
+vi.mock("electron", () => ({ app: { getPath: () => "/tmp" }, net: { fetch: netFetch } }));
+
 vi.mock("./whisperServer", () => {
 	class FakeWhisperServerManager {
 		start = fakeWhisperServer.start;
@@ -66,6 +69,7 @@ describe("SttManager", () => {
 			segments: [{ text: "hello", startSec: 0, endSec: 0.5 }],
 			wordSegments: [{ word: "hello", startSec: 0, endSec: 0.5 }],
 			detectedLanguage: "en",
+			languageProbability: 0.95,
 			backend: "whispercpp-cpu",
 		});
 		_resetSttManagerForTests();
@@ -331,6 +335,65 @@ describe("SttManager", () => {
 		expect(languages.slice(1).every((l) => l === "en")).toBe(true);
 	});
 
+	// Issue #1664: room noise in the first chunk resolved to Korean at a low
+	// probability, and the pin wrote the English speech after it in Korean.
+	it("pins on the first confident chunk, not on a speechless first chunk", async () => {
+		fakeWhisperServer.transcribe
+			.mockResolvedValueOnce({
+				segments: [],
+				wordSegments: [],
+				detectedLanguage: "ko",
+				languageProbability: 0.2,
+				backend: "whispercpp-cpu",
+			})
+			.mockResolvedValue({
+				segments: [{ text: "hello", startSec: 0, endSec: 0.5 }],
+				wordSegments: [{ word: "hello", startSec: 0, endSec: 0.5 }],
+				detectedLanguage: "en",
+				languageProbability: 0.95,
+				backend: "whispercpp-cpu",
+			});
+		const mgr = new SttManager();
+		await mgr.init({ modelsBaseDir: "/tmp/fake-stt-models" });
+		const result = await mgr.transcribe({ samples: new Float32Array(300 * 16000) });
+		const languages = fakeWhisperServer.transcribe.mock.calls.map(([req]) => req.language);
+		expect(languages.slice(0, 2)).toEqual([undefined, undefined]);
+		expect(languages.slice(2).every((l) => l === "en")).toBe(true);
+		expect(result.detectedLanguage).toBe("en");
+	});
+
+	it("does not pin on a detection that reports no probability", async () => {
+		fakeWhisperServer.transcribe
+			.mockResolvedValueOnce({
+				segments: [{ text: "annyeong", startSec: 0, endSec: 0.5 }],
+				wordSegments: [{ word: "annyeong", startSec: 0, endSec: 0.5 }],
+				detectedLanguage: "ko",
+				backend: "whispercpp-cpu",
+			})
+			.mockResolvedValue({
+				segments: [{ text: "hello", startSec: 0, endSec: 0.5 }],
+				wordSegments: [{ word: "hello", startSec: 0, endSec: 0.5 }],
+				detectedLanguage: "en",
+				languageProbability: 0.95,
+				backend: "whispercpp-cpu",
+			});
+		const mgr = new SttManager();
+		await mgr.init({ modelsBaseDir: "/tmp/fake-stt-models" });
+		await mgr.transcribe({ samples: new Float32Array(300 * 16000) });
+		const languages = fakeWhisperServer.transcribe.mock.calls.map(([req]) => req.language);
+		expect(languages.slice(0, 2)).toEqual([undefined, undefined]);
+		expect(languages.slice(2).every((l) => l === "en")).toBe(true);
+	});
+
+	it("hands the names and terms to every chunk, not only the first", async () => {
+		const mgr = new SttManager();
+		await mgr.init({ modelsBaseDir: "/tmp/fake-stt-models" });
+		await mgr.transcribe({ samples: new Float32Array(200 * 16000), prompt: "OpenScreen, Vulkan" });
+		const prompts = fakeWhisperServer.transcribe.mock.calls.map(([req]) => req.prompt);
+		expect(prompts.length).toBeGreaterThan(1);
+		expect(prompts.every((p) => p === "OpenScreen, Vulkan")).toBe(true);
+	});
+
 	it("retries a failed chunk instead of losing the whole transcription", async () => {
 		fakeWhisperServer.transcribe.mockRejectedValueOnce(new Error("helper died")).mockResolvedValue({
 			segments: [{ text: "hello", startSec: 0, endSec: 0.5 }],
@@ -380,6 +443,24 @@ describe("SttManager", () => {
 		// drops the job silently instead of toasting an engine failure.
 		expect((error as Error).name).toBe("AbortError");
 		expect(fakeWhisperServer.transcribe).toHaveBeenCalledOnce();
+	});
+
+	it("stops before any chunk when cancelled during the model download", async () => {
+		// Turning automatic transcription off while the first run is still fetching the
+		// model cancels it then. The download may finish; the run must not go on to
+		// transcribe once it has.
+		const { ensureModels } = await import("./modelManager");
+		const mgr = new SttManager();
+		vi.mocked(ensureModels).mockImplementationOnce(async () => {
+			mgr.cancel();
+		});
+
+		const error = await mgr
+			.transcribe({ samples: new Float32Array(16000) })
+			.catch((e: unknown) => e);
+
+		expect((error as Error).name).toBe("AbortError");
+		expect(fakeWhisperServer.transcribe).not.toHaveBeenCalled();
 	});
 
 	it("shutdown() stops whisper-stt-server", async () => {
@@ -473,6 +554,19 @@ describe("SttManager", () => {
 		expect(fakeWhisperServer.start).toHaveBeenCalledOnce();
 	});
 
+	it("downloads the models through Chromium's network stack, which honours the system proxy", async () => {
+		const { ensureModels } = await import("./modelManager");
+		const mocked = vi.mocked(ensureModels);
+		mocked.mockClear();
+		netFetch.mockClear();
+		await new SttManager().init({ modelsBaseDir: "/tmp/fake-stt-models" });
+
+		const fetcher = mocked.mock.calls[0]?.[0].fetcher;
+		expect(fetcher).toBeDefined();
+		await fetcher?.(new URL("https://huggingface.co/model.bin"), { method: "GET" });
+		expect(netFetch).toHaveBeenCalledWith("https://huggingface.co/model.bin", { method: "GET" });
+	});
+
 	describe("word aligner", () => {
 		/** Chunks report what `alignerFor("fr")` gave them, as the helper would use it. */
 		function recordAligner() {
@@ -515,6 +609,9 @@ describe("SttManager", () => {
 			expect(asked.length).toBeGreaterThan(1);
 			expect(asked.every((x) => x === null)).toBe(true);
 			expect(ensure).toHaveBeenCalledOnce();
+			netFetch.mockClear();
+			await ensure.mock.calls[0]?.[0].fetcher?.("https://github.com/aligner.gguf");
+			expect(netFetch).toHaveBeenCalledWith("https://github.com/aligner.gguf", undefined);
 
 			land("/fake/fr.gguf");
 			await new Promise((resolve) => setTimeout(resolve, 0));

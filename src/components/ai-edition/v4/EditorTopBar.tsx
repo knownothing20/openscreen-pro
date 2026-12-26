@@ -1,12 +1,15 @@
 import {
 	ChevronDown,
+	CircleArrowDown,
 	Cpu,
 	Download,
 	FolderOpen,
 	FolderPlus,
+	HardDrive,
 	Info,
 	Keyboard,
 	Languages,
+	LifeBuoy,
 	Moon,
 	PanelLeft,
 	Redo2,
@@ -17,13 +20,15 @@ import {
 	Sun,
 	Undo2,
 } from "lucide-react";
-import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import logoMark from "@/assets/openscreen-mark.png";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useI18n, useScopedT } from "@/contexts/I18nContext";
 import { useShortcuts } from "@/contexts/ShortcutsContext";
 import { useTheme } from "@/hooks/useTheme";
+import { useUpdateBadge } from "@/hooks/useUpdateBadge";
 import { getAvailableLocales, getLocaleName } from "@/i18n/loader";
+import { moveMenuFocus } from "@/lib/menuKeyboard";
 import { formatFirstFixedBinding } from "@/lib/shortcuts";
 import { StylePresetsMenu } from "../StylePresetsMenu";
 import styles from "./EditorShellV4.module.css";
@@ -32,6 +37,7 @@ export type EditorMode = "media" | "edit" | "rec";
 
 export interface TopBarActions {
 	openProject: () => void;
+	manageRecordings: () => void;
 	newProject: () => void;
 	save: () => void;
 	export: () => void;
@@ -58,6 +64,14 @@ interface EditorTopBarProps {
 	actions: TopBarActions;
 }
 
+/** The update button's click. The main process answers at once; the dialogs or the restart that
+ *  follow are its own. */
+function applyUpdate() {
+	void window.electronAPI?.applyUpdate?.().catch(() => {
+		// The main process logs and reports its own failures.
+	});
+}
+
 const MODES: Array<{ id: EditorMode; labelKey: string }> = [
 	{ id: "media", labelKey: "topbar.modes.media" },
 	{ id: "edit", labelKey: "topbar.modes.edit" },
@@ -77,8 +91,10 @@ export function EditorTopBar({
 }: EditorTopBarProps) {
 	const t = useScopedT("editor");
 	const tShortcuts = useScopedT("shortcuts");
+	const tCommon = useScopedT("common");
 	const { isMac } = useShortcuts();
 	const savedLabel = dirty ? t("topbar.unsaved") : t("topbar.saved");
+	const updateBadge = useUpdateBadge();
 
 	// ponytail: the left side panel only renders in "edit" mode (see
 	// NewEditorShell body), so its toggle is meaningless in Media/Rec —
@@ -113,14 +129,11 @@ export function EditorTopBar({
 				{/* The saved state, as one dot right after the name it is about. Mounted with no
 				    project too, hidden, so loading one moves nothing. Save itself is in the
 				    OpenScreen menu, and on Ctrl+S. */}
-				<span
-					className={styles.saveDot}
-					data-dirty={dirty}
-					data-hidden={!projectTitle}
-					title={savedLabel}
-				>
-					<span className="sr-only">{savedLabel}</span>
-				</span>
+				<Tooltip content={savedLabel} open={!projectTitle ? false : undefined}>
+					<span className={styles.saveDot} data-dirty={dirty} data-hidden={!projectTitle}>
+						<span className="sr-only">{savedLabel}</span>
+					</span>
+				</Tooltip>
 			</span>
 
 			<div className={styles.modeSwitch} role="tablist" aria-label={t("topbar.editorMode")}>
@@ -176,6 +189,19 @@ export function EditorTopBar({
 				</button>
 			</Tooltip>
 			<StylePresetsMenu />
+			{updateBadge ? (
+				<Tooltip content={tCommon("actions.updateTo", { version: updateBadge.version })}>
+					<button
+						type="button"
+						className={styles.updateBtn}
+						aria-label={tCommon("actions.updateTo", { version: updateBadge.version })}
+						onClick={applyUpdate}
+					>
+						<CircleArrowDown size={15} />
+						<span className={styles.updateLabel}>{tCommon("actions.update")}</span>
+					</button>
+				</Tooltip>
+			) : null}
 			<button
 				type="button"
 				className={styles.exportBtn}
@@ -251,9 +277,10 @@ function ProjectNameField({
 
 /** The brand doubles as the application menu.
  *
- *  Windows and Linux have no visible menu bar to put About and the update check in: this bar
+ *  Windows and Linux have no visible menu bar to put About, the update check and Save
+ *  Diagnostics in: this bar
  *  IS the titlebar (createEditorWindow passes titleBarStyle:"hidden"), and the native menu is
- *  behind setAutoHideMenuBar(true) — so those two items were reachable only from the tray, or
+ *  behind setAutoHideMenuBar(true) — so those items were reachable only from the tray, or
  *  by holding Alt, which is to say not reachable. Hanging them off the wordmark is what Figma,
  *  Linear and Slack do under the same constraint.
  *
@@ -264,7 +291,7 @@ function ProjectNameField({
  *
  *  No row invents a label. Each one reuses the key of the thing it opens: `common.actions.*`
  *  for the rows electron/main.ts also builds native menu items from (About, Check for
- *  Updates), and the dialog's own title key for the rows that open a dialog (`shortcuts.title`,
+ *  Updates, Save Diagnostics), and the dialog's own title key for the rows that open a dialog (`shortcuts.title`,
  *  `editor.providerSettings.title`). That is what stops this menu from drifting away from the
  *  native menu on one side and from what its rows actually open on the other — and it is why
  *  this component adds no translation work. */
@@ -337,8 +364,23 @@ function AppMenu({ actions }: { actions: TopBarActions }) {
 		const onDocMouseDown = (e: MouseEvent) => {
 			if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
 		};
+		// On the document, as the dialogs do (Modals.tsx), not on the menu: a press on the menu's
+		// padding or a separator drops focus to <body>, where a listener on the menu never hears
+		// the key (#1015). Escape hands focus back to the trigger, and goes no further, so nothing
+		// else bound to it acts on the same press.
+		const onDocKeyDown = (e: KeyboardEvent) => {
+			if (e.key !== "Escape") return;
+			e.preventDefault();
+			e.stopPropagation();
+			setOpen(false);
+			triggerRef.current?.focus();
+		};
 		document.addEventListener("mousedown", onDocMouseDown);
-		return () => document.removeEventListener("mousedown", onDocMouseDown);
+		document.addEventListener("keydown", onDocKeyDown);
+		return () => {
+			document.removeEventListener("mousedown", onDocMouseDown);
+			document.removeEventListener("keydown", onDocKeyDown);
+		};
 	}, [open]);
 
 	// Focus the first item as the menu appears, so it is operable from the keyboard without a
@@ -348,36 +390,10 @@ function AppMenu({ actions }: { actions: TopBarActions }) {
 		menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
 	}, [open]);
 
-	const close = (restoreFocus: boolean) => {
-		setOpen(false);
-		// Escape and Tab-out hand focus back to the trigger; a click does not, because the
-		// pointer user did not come from there and a focus ring appearing under the cursor
-		// reads as a bug.
-		if (restoreFocus) triggerRef.current?.focus();
-	};
-
-	const onMenuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-		if (e.key === "Escape") {
-			e.preventDefault();
-			close(true);
-			return;
-		}
-		if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-		e.preventDefault();
-		const items = Array.from(
-			menuRef.current?.querySelectorAll<HTMLButtonElement>(
-				'[role="menuitem"], [role="menuitemradio"]',
-			) ?? [],
-		);
-		if (items.length === 0) return;
-		const at = items.indexOf(document.activeElement as HTMLButtonElement);
-		const next = e.key === "ArrowDown" ? at + 1 : at - 1;
-		// Wraps both ways; `at` is -1 when focus escaped the list, and ArrowDown then lands on 0.
-		items[(next + items.length) % items.length]?.focus();
-	};
-
 	const run = (action: () => void) => () => {
-		close(false);
+		// Unlike Escape, a click does not hand focus back to the trigger: the pointer user did not
+		// come from there, and a focus ring appearing under the cursor reads as a bug.
+		setOpen(false);
 		action();
 	};
 
@@ -399,7 +415,7 @@ function AppMenu({ actions }: { actions: TopBarActions }) {
 				<ChevronDown size={13} className={styles.brandChevron} aria-hidden />
 			</button>
 			{open ? (
-				<div ref={menuRef} className={styles.appMenu} role="menu" onKeyDown={onMenuKeyDown}>
+				<div ref={menuRef} className={styles.appMenu} role="menu" onKeyDown={moveMenuFocus}>
 					{/* The file actions that used to be three icons in the bar. Their labels are the
 					    keys those icons carried as tooltips; Ctrl+N / Ctrl+O / Ctrl+S still reach them
 					    through the native menu's accelerators. */}
@@ -420,6 +436,15 @@ function AppMenu({ actions }: { actions: TopBarActions }) {
 					>
 						<FolderOpen size={15} />
 						{tEditor("topbar.openProject")}
+					</button>
+					<button
+						type="button"
+						role="menuitem"
+						className={styles.appMenuRow}
+						onClick={run(actions.manageRecordings)}
+					>
+						<HardDrive size={15} />
+						{tEditor("recordingsDialog.title")}
 					</button>
 					<button
 						type="button"
@@ -530,6 +555,19 @@ function AppMenu({ actions }: { actions: TopBarActions }) {
 						<Info size={15} />
 						{tCommon("actions.about")}
 						{version ? <span className={styles.appMenuVersion}>{version}</span> : null}
+					</button>
+					<button
+						type="button"
+						role="menuitem"
+						className={styles.appMenuRow}
+						onClick={run(() => {
+							void window.electronAPI
+								?.saveDiagnostics?.()
+								.catch((err) => console.warn("[diagnostics] could not save:", err));
+						})}
+					>
+						<LifeBuoy size={15} />
+						{tCommon("actions.saveDiagnostics")}
 					</button>
 					{/* The permanent way to reach the repo, as opposed to the one-time ask after an
 					    export. Unconditional: unlike the update check above, a link to the repo root

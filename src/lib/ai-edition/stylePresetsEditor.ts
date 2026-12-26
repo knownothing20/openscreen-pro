@@ -57,6 +57,8 @@ export function stylePresetAppearanceFromSettings(
 			},
 			trail: { ...settings.cursor.trail },
 			aperture: { ...settings.cursor.aperture },
+			clickSound: settings.cursor.clickSound,
+			clickSoundGainDb: settings.cursor.clickSoundGainDb,
 		},
 		cursorShow: settings.cursorShow,
 		cursorAutoHide: settings.cursorAutoHide,

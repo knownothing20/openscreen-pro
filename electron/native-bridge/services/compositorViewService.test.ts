@@ -10,6 +10,8 @@ import {
 	CompositorViewService,
 	ffmpegSharedBinCandidates,
 	resolveSceneAssetPaths,
+	SHARED_SLOT_RELEASE_DELAY_MS,
+	sharedSlotHoldMs,
 } from "./compositorViewService";
 
 describe("native GIF cancellation capability", () => {
@@ -59,6 +61,47 @@ describe("native GIF cancellation capability", () => {
 	});
 });
 
+describe("native MP4 cancellation capability", () => {
+	const stats = { frames: 1, wallS: 1, fps: 1, videoDurationS: 1 };
+
+	it("passes one opaque control to the native export and cancels through it", async () => {
+		const control = {};
+		const exportMulti = vi.fn(async () => stats);
+		const cancelMp4Export = vi.fn(() => true);
+		const service = new CompositorViewService({
+			addon: {
+				createMp4ExportControl: () => control,
+				cancelMp4Export,
+				exportMulti,
+			} as unknown as CompositorViewAddon,
+		});
+		const progress = vi.fn();
+		const job = service.startExportMulti([], "/tmp/test.mp4", undefined, { fps: 30 }, progress);
+		expect(exportMulti).toHaveBeenCalledWith(
+			[],
+			"/tmp/test.mp4",
+			undefined,
+			{ fps: 30 },
+			progress,
+			control,
+		);
+		expect(job.cancel()).toBe(true);
+		expect(cancelMp4Export).toHaveBeenCalledWith(control);
+		await expect(job.result).resolves.toEqual(stats);
+	});
+
+	it("still exports through an addon that cannot cancel an MP4, and refuses the cancel", async () => {
+		const exportMulti = vi.fn(async () => stats);
+		const service = new CompositorViewService({
+			addon: { exportMulti } as unknown as CompositorViewAddon,
+		});
+		const job = service.startExportMulti([], "/tmp/test.mp4");
+		expect(job.cancel()).toBe(false);
+		await expect(job.result).resolves.toEqual(stats);
+		expect(exportMulti).toHaveBeenCalledOnce();
+	});
+});
+
 describe("CompositorViewService frames handed over as shared GPU textures", () => {
 	const target = { frameTreeNodeId: 1 } as unknown as WebFrameMain;
 	const sharedFrame = {
@@ -71,7 +114,13 @@ describe("CompositorViewService frames handed over as shared GPU textures", () =
 		footageProjective: false,
 	};
 
-	function setup(options: { addon?: Partial<CompositorViewAddon>; gpuCompositing?: boolean } = {}) {
+	function setup(
+		options: {
+			addon?: Partial<CompositorViewAddon>;
+			gpuCompositing?: boolean | (() => boolean);
+			displayHz?: number | null;
+		} = {},
+	) {
 		const addon = {
 			createView: vi.fn(() => 7),
 			setSharedFrames: vi.fn(() => true),
@@ -90,10 +139,12 @@ describe("CompositorViewService frames handed over as shared GPU textures", () =
 			}),
 			sendSharedTexture: vi.fn(async () => undefined),
 		};
+		const gpu = options.gpuCompositing ?? true;
 		const service = new CompositorViewService({
 			addon: addon as unknown as CompositorViewAddon,
 			sharedTexture,
-			gpuCompositing: () => options.gpuCompositing ?? true,
+			gpuCompositing: typeof gpu === "function" ? gpu : () => gpu,
+			displayHz: () => options.displayHz ?? 60,
 		});
 		const id = service.createView({ x: 0, y: 0, width: 4, height: 2 });
 		return {
@@ -144,13 +195,74 @@ describe("CompositorViewService frames handed over as shared GPU textures", () =
 		expect(addon.releaseSharedFrame).not.toHaveBeenCalled();
 	});
 
-	it("hands the slot back once Chromium has let go of the texture everywhere", async () => {
-		const { addon, id, releaseEverywhere, service } = setup();
-		await service.readFrame(id, 0, target);
+	it("hands the slot back a while after Chromium has let go of the texture everywhere", async () => {
+		vi.useFakeTimers();
+		try {
+			const { addon, id, releaseEverywhere, service } = setup();
+			await service.readFrame(id, 0, target);
 
-		releaseEverywhere();
+			releaseEverywhere();
+			// Not at once: the GPU copy into the canvas may still be queued behind the release.
+			vi.advanceTimersByTime(SHARED_SLOT_RELEASE_DELAY_MS - 1);
+			expect(addon.releaseSharedFrame).not.toHaveBeenCalled();
 
-		expect(addon.releaseSharedFrame).toHaveBeenCalledWith(id, 1, 3);
+			vi.advanceTimersByTime(1);
+			expect(addon.releaseSharedFrame).toHaveBeenCalledWith(id, 1, 3);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("holds the slot two frames of a slow display, never less than the floor", async () => {
+		expect(sharedSlotHoldMs(60)).toBe(SHARED_SLOT_RELEASE_DELAY_MS);
+		expect(sharedSlotHoldMs(144)).toBe(SHARED_SLOT_RELEASE_DELAY_MS);
+		expect(sharedSlotHoldMs(30)).toBe(67);
+		expect(sharedSlotHoldMs(null)).toBe(SHARED_SLOT_RELEASE_DELAY_MS);
+		expect(sharedSlotHoldMs(0)).toBe(SHARED_SLOT_RELEASE_DELAY_MS);
+
+		vi.useFakeTimers();
+		try {
+			const { addon, id, releaseEverywhere, service } = setup({ displayHz: 30 });
+			await service.readFrame(id, 0, target);
+			releaseEverywhere();
+			vi.advanceTimersByTime(66);
+			expect(addon.releaseSharedFrame).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+			expect(addon.releaseSharedFrame).toHaveBeenCalledWith(id, 1, 3);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("holds every frame in flight on its own clock, so none of them loses its slot", async () => {
+		vi.useFakeTimers();
+		try {
+			const frames = [
+				{ ...sharedFrame, gen: 3, slot: 1 },
+				{ ...sharedFrame, gen: 4, slot: 2 },
+			];
+			const { addon, id, service, sharedTexture } = setup({
+				addon: { readSharedFrame: vi.fn(() => frames.shift() ?? null) },
+			});
+			const released: Array<() => void> = [];
+			sharedTexture.importSharedTexture.mockImplementation((options) => {
+				released.push(options.allReferencesReleased as () => void);
+				return { release: vi.fn() } as unknown as Electron.SharedTextureImported;
+			});
+			await service.readFrame(id, 0, target);
+			await service.readFrame(id, 3, target);
+
+			released[0]();
+			vi.advanceTimersByTime(20);
+			released[1]();
+			vi.advanceTimersByTime(SHARED_SLOT_RELEASE_DELAY_MS - 20);
+			expect(addon.releaseSharedFrame).toHaveBeenCalledTimes(1);
+			expect(addon.releaseSharedFrame).toHaveBeenLastCalledWith(id, 1, 3);
+			vi.advanceTimersByTime(20);
+			expect(addon.releaseSharedFrame).toHaveBeenLastCalledWith(id, 2, 4);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("goes back to read-back when a delivery fails", async () => {
@@ -203,6 +315,18 @@ describe("CompositorViewService frames handed over as shared GPU textures", () =
 		expect(addon.readFrame).toHaveBeenCalledWith(id, 0);
 	});
 
+	it("goes back to read-back when GPU compositing drops to software mid-session", async () => {
+		let gpu = true;
+		const { addon, id, service, sharedTexture } = setup({ gpuCompositing: () => gpu });
+		expect(addon.setSharedFrames).toHaveBeenCalledWith(id, true);
+
+		gpu = false;
+		await service.readFrame(id, 0, target);
+		expect(sharedTexture.importSharedTexture).not.toHaveBeenCalled();
+		expect(addon.setSharedFrames).toHaveBeenLastCalledWith(id, false);
+		expect(addon.readFrame).toHaveBeenCalledWith(id, 0);
+	});
+
 	it("keeps a view on read-back when OPENSCREEN_PREVIEW_READBACK=1", () => {
 		vi.stubEnv("OPENSCREEN_PREVIEW_READBACK", "1");
 		const { addon } = setup();
@@ -229,6 +353,38 @@ function writeCargoConfig(root: string, body: string): void {
 		"utf8",
 	);
 }
+
+describe("CompositorViewService checks an effect's code off the main thread", () => {
+	const service = (checkShaderEffect: CompositorViewAddon["checkShaderEffect"]) =>
+		new CompositorViewService({ addon: { checkShaderEffect } as unknown as CompositorViewAddon });
+
+	it("passes the addon's answer through", async () => {
+		const check = { tier: "light" as const, frameReads: 1, iterations: 0 };
+		const checker = vi.fn(async () => check);
+		expect(
+			await service(checker).checkShaderEffect("code", [{ name: "level", type: "number" }]),
+		).toEqual(check);
+		expect(checker).toHaveBeenCalledWith(
+			"code",
+			JSON.stringify([{ name: "level", type: "number" }]),
+			false,
+		);
+		// An effect that carries an image is checked as one: its code may call image().
+		await service(checker).checkShaderEffect("code", [], true);
+		expect(checker).toHaveBeenLastCalledWith("code", "[]", true);
+	});
+
+	it("reads an addon that fails, whether it throws or rejects, as not checked", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const rejects = vi.fn(() => Promise.reject(new Error("native")));
+		const throws = vi.fn(() => {
+			throw new Error("native");
+		});
+		expect(await service(rejects).checkShaderEffect("code", [])).toBeNull();
+		expect(await service(throws).checkShaderEffect("code", [])).toBeNull();
+		warn.mockRestore();
+	});
+});
 
 describe("ffmpegSharedBinCandidates", () => {
 	let tmpRoot: string;
@@ -530,6 +686,7 @@ describe("resolveSceneAssetPaths", () => {
 	let originalResourcesPath: PropertyDescriptor | undefined;
 	let originalVitePublic: string | undefined;
 	const themed = CURSOR_THEMES.find((t) => t.assets.arrow);
+	const glassy = CURSOR_THEMES.find((t) => t.assets.arrow?.glass);
 
 	beforeEach(() => {
 		resources = fs.mkdtempSync(path.join(os.tmpdir(), "openscreen-scene-assets-"));
@@ -540,6 +697,7 @@ describe("resolveSceneAssetPaths", () => {
 		fs.writeFileSync(path.join(modelDir, "selfie_segmentation_landscape.onnx"), "onnx");
 		const assetPaths = [
 			...Object.values(themed?.assets ?? {}).map((asset) => asset.assetPath),
+			...Object.values(glassy?.assets ?? {}).map((asset) => asset.assetPath),
 			...Object.values(DEFAULT_CURSOR_SPRITES).map((s) => s.assetPath),
 		];
 		for (const assetPath of assetPaths) {
@@ -581,6 +739,7 @@ describe("resolveSceneAssetPaths", () => {
 		hotspotX: number;
 		hotspotY: number;
 		sculpt?: string;
+		glass?: string;
 	};
 
 	// The renderer asks for an effect and knows nothing about the disk; this process answers
@@ -688,6 +847,18 @@ describe("resolveSceneAssetPaths", () => {
 		expect(arrow.path).toBe(path.join(resources, themed.assets.arrow!.assetPath));
 		expect(arrow.sculpt).toBe(`${themed.id}/arrow`);
 		expect(fs.existsSync(arrow.path)).toBe(true);
+	});
+
+	// A glass theme is drawn as glass by the compositor with 3D off as well: its glass model is
+	// named either way, the sculpted one only in 3D.
+	it("names a glass theme's glass model with 3D on and off", () => {
+		if (!glassy) throw new Error("a bundled theme needs a glass arrow");
+		for (const model3d of [false, true]) {
+			const arrow: ResolvedSprite = resolved({ cursor: { theme: glassy.id, model3d } }).cursor
+				.cursorSprites.arrow;
+			expect(arrow.glass).toBe(`${glassy.id}/arrow`);
+			expect(arrow.sculpt).toBe(model3d ? `${glassy.id}/arrow` : undefined);
+		}
 	});
 
 	it("fills the states a theme doesn't ship with the built-in art", () => {

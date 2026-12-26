@@ -1,12 +1,25 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+	type ReactNode,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
+import { createPortal } from "react-dom";
 import { useI18n, useScopedT } from "@/contexts/I18nContext";
 import { getAvailableLocales, getLocaleName } from "@/i18n/loader";
 import { offersEditableCursor } from "@/lib/editableCursorAvailability";
+import { canTurnMicrophoneOn } from "@/lib/microphoneAvailability";
+import { isRegionSourceId } from "@/lib/regionSource";
 import { loadUserPreferences, saveUserPreferences } from "@/lib/userPreferences";
+import { type CropControl, isWindowRegion } from "@/lib/windowRegion";
 import { nativeBridgeClient } from "@/native";
-import { canRecordMicrophone } from "@/utils/platformUtils";
+import { canRecordMicrophone, getPlatform } from "@/utils/platformUtils";
 import { type CameraDevice } from "../../hooks/useCameraDevices";
 import { useCameraHudSync } from "../../hooks/useCameraHudSync";
+import { useFloatingCameraPreview } from "../../hooks/useFloatingCameraPreview";
 import {
 	isPlaceholderMicrophoneLabel,
 	type MicrophoneDevice,
@@ -15,10 +28,14 @@ import {
 import { usePortalOwnsSource } from "../../hooks/usePortalOwnsSource";
 import { useRememberedSourceName } from "../../hooks/useRememberedSourceName";
 import { useScreenRecorder } from "../../hooks/useScreenRecorder";
+import { useUpdateBadge } from "../../hooks/useUpdateBadge";
 import type { WebcamQualityId } from "../../hooks/webcamCaptureTarget";
 import { requestCameraAccess } from "../../lib/requestCameraAccess";
+import { Toaster } from "../ui/sonner";
 import {
+	CropButtons,
 	HudCameraButton,
+	HudCameraPreviewButton,
 	HudCompactPill,
 	HudCursorButton,
 	HudDivider,
@@ -37,18 +54,24 @@ import {
 	HudStudioButton,
 	HudSystemAudioButton,
 	HudTrayLayoutButton,
+	HudUpdateButton,
 	HudWindowControls,
 } from "./HudControls";
 import { HudDeviceSettings, type HudDeviceSettingsLabels } from "./HudDeviceSettings";
 import {
+	addHudToastsToStack,
+	computeHudAvailableHeight,
 	computeHudBarMaxHeight,
 	computeHudModalMaxHeight,
 	computeHudPopoverMaxHeight,
+	computeHudToastBottom,
+	computeHudToastsHeight,
 	computeHudWindowSize,
 	HUD_BAR_BOTTOM,
-	HUD_GROWTH_RESERVE,
 	HUD_POPOVER_GAP,
 	HUD_STACK_GAP,
+	HUD_TOOLTIP_STACK_HEIGHT,
+	hudGrowthReserve,
 } from "./hudGeometry";
 import styles from "./LaunchWindow.module.css";
 
@@ -64,13 +87,15 @@ const HUD_AUTO_COLLAPSE_DELAY_MS = 450;
 
 /**
  * Work-area height of the display, which is what the HUD's vertical budget is
- * really bounded by. Deliberately NOT `window.innerHeight`: the overlay window's
- * own height is the value this measurement feeds back into, and reading it here
- * is exactly what used to close the resize feedback loop.
+ * really bounded by (less what Wayland never reports: see computeHudAvailableHeight).
+ * Deliberately NOT `window.innerHeight`: the overlay window's own height is the
+ * value this measurement feeds back into, and reading it here is exactly what used
+ * to close the resize feedback loop.
  */
 function getAvailableScreenHeight(): number {
-	const available = typeof window === "undefined" ? 0 : window.screen?.availHeight;
-	return available && available > 0 ? available : FALLBACK_SCREEN_HEIGHT;
+	const screen = typeof window === "undefined" ? undefined : window.screen;
+	const available = screen ? computeHudAvailableHeight(screen, getPlatform()) : 0;
+	return available > 0 ? available : FALLBACK_SCREEN_HEIGHT;
 }
 
 function hudBarMaxHeightCss(): string {
@@ -78,11 +103,19 @@ function hudBarMaxHeightCss(): string {
 }
 
 /** Launches the floating recording HUD and its recorder controls. */
-export function LaunchWindow() {
+export function LaunchWindow({ isCompactHud = false }: { isCompactHud?: boolean }) {
 	const t = useScopedT("launch");
 	// The update-check label is shared with the app menu and the tray, which read it from
 	// `common`. A second copy under `launch` drifted from it in en and ar before it ever shipped.
 	const tCommon = useScopedT("common");
+	// The microphone check's toast is worded where the camera check's is: in `editor`.
+	const tEditor = useScopedT("editor");
+	const updateBadge = useUpdateBadge();
+	const applyUpdate = useCallback(() => {
+		void window.electronAPI?.applyUpdate?.().catch(() => {
+			// The main process logs and reports its own failures.
+		});
+	}, []);
 	const {
 		locale,
 		setLocale,
@@ -100,6 +133,7 @@ export function LaunchWindow() {
 
 	const [stopAfter, setStopAfter] = useState(0);
 	const {
+		webcamPreviewStream,
 		recording,
 		paused,
 		saving,
@@ -127,6 +161,7 @@ export function LaunchWindow() {
 		setWebcamDeviceName,
 		cursorCaptureMode,
 		setCursorCaptureMode,
+		presenterOverlay,
 		softwareEncoderFallbackNoticeVisible,
 		dismissSoftwareEncoderFallbackNotice,
 		recordingPrefsLoaded,
@@ -144,15 +179,26 @@ export function LaunchWindow() {
 		recording && stopAfter ? Math.max(0, stopAfter - elapsedSeconds) : elapsedSeconds;
 
 	// Choosing a device and switching one on are deliberately separate concerns.
+	const cameraPreview = useFloatingCameraPreview(
+		webcamPreviewStream,
+		webcamEnabled && !saving,
+		recording && getPlatform() === "win32",
+	);
+	const cameraPreviewShown =
+		webcamEnabled && !saving && cameraPreview.available && cameraPreview.visible;
+
 	// The mic and camera buttons are plain on/off toggles that use whatever device
 	// is currently selected (the system default until the user says otherwise);
 	// picking a different device — and checking it actually works — happens in the
 	// settings panel. Overloading one button with both jobs is what made turning a
 	// camera on take two clicks.
-	const [isDeviceSettingsOpen, setIsDeviceSettingsOpen] = useState(false);
+	const [deviceSettingsHost, setDeviceSettingsHost] = useState<Window | "inline" | null>(null);
 	const [isLanguageMenuOpen, setIsLanguageMenuOpen] = useState(false);
 	// The HUD rests as a small floating pill; the full bar unfolds on demand.
 	const [hudCollapsed, setHudCollapsed] = useState(true);
+	const [nativeLanguageMenuOpen, setNativeLanguageMenuOpen] = useState(false);
+	const [notificationWindow, setNotificationWindow] = useState<Window | null>(null);
+	const detachedNotificationsRef = useRef<HTMLDivElement | null>(null);
 	const [trayLayout, setTrayLayout] = useState<"horizontal" | "vertical">(
 		() => loadUserPreferences().trayLayout,
 	);
@@ -183,6 +229,12 @@ export function LaunchWindow() {
 	const portalOwnsSource = usePortalOwnsSource();
 
 	const isVertical = trayLayout === "vertical";
+	const hudLayout = useMemo(
+		() => ({ vertical: isVertical, nativeTooltips: isCompactHud }),
+		[isCompactHud, isVertical],
+	);
+	const isDeviceSettingsOpen = deviceSettingsHost !== null;
+	const settingsPopup = deviceSettingsHost === "inline" ? null : deviceSettingsHost;
 	const isPopoverOpen = isLanguageMenuOpen || isDeviceSettingsOpen;
 	const controlsLocked = recording || saving;
 
@@ -192,6 +244,11 @@ export function LaunchWindow() {
 	const hudBarRef = useRef<HTMLDivElement | null>(null);
 	const popoverRef = useRef<HTMLDivElement | null>(null);
 	const hudNoticesRef = useRef<HTMLDivElement | null>(null);
+	const hudToasterRef = useRef<HTMLDivElement | null>(null);
+	// Height of the toasts on screen (0 when none), and where they sit: see the toaster at the
+	// end of the render.
+	const hudToastsHeightRef = useRef(0);
+	const [hudToastBottom, setHudToastBottom] = useState(() => computeHudToastBottom(0));
 
 	// The camera list is enumerated from mount rather than on first open. It costs
 	// one enumerateDevices() call and means the picker renders its final content
@@ -337,13 +394,17 @@ export function LaunchWindow() {
 
 	// One dismiss handler for both floating surfaces — they're mutually exclusive,
 	// so a single pointerdown/Escape/blur listener covers the pair instead of two.
+	const closeDeviceSettings = useCallback(() => {
+		setDeviceSettingsHost(null);
+		if (settingsPopup && !settingsPopup.closed) settingsPopup.close();
+	}, [settingsPopup]);
 	const closePopovers = useCallback(() => {
-		setIsDeviceSettingsOpen(false);
+		closeDeviceSettings();
 		setIsLanguageMenuOpen(false);
-	}, []);
+	}, [closeDeviceSettings]);
 
 	useEffect(() => {
-		if (!isPopoverOpen) return;
+		if (!isPopoverOpen || isCompactHud) return;
 
 		const handlePointerDown = (event: PointerEvent) => {
 			const target = event.target as Node;
@@ -357,6 +418,9 @@ export function LaunchWindow() {
 
 		const handleEscape = (event: KeyboardEvent) => {
 			if (event.key === "Escape") {
+				// Back to the control that opened it, as the editor's menus do: with focus inside
+				// the popover, unmounting it would drop focus to <body>.
+				(isLanguageMenuOpen ? languageTriggerRef : settingsTriggerRef).current?.focus();
 				closePopovers();
 			}
 		};
@@ -379,7 +443,7 @@ export function LaunchWindow() {
 			window.removeEventListener("keydown", handleEscape);
 			window.removeEventListener("blur", closePopovers);
 		};
-	}, [closePopovers, isPopoverOpen]);
+	}, [closePopovers, isCompactHud, isPopoverOpen, isLanguageMenuOpen]);
 
 	// ---------------------------------------------------------------------------
 	// Overlay window sizing
@@ -390,9 +454,12 @@ export function LaunchWindow() {
 	// made the HUD flicker and jump the first few times each popover was opened.
 	//
 	// Two rules break it, and both live here:
-	//   1. Only the bar is measured. Everything floating above it has a fixed
-	//      width and a capped height, so its space is *reserved* from the first
-	//      frame — opening a popover costs zero native resizes.
+	//   1. On macOS and Windows, only the bar is measured. Everything floating
+	//      above it has a fixed width and a capped height, so its space is
+	//      *reserved* from the first frame — opening a popover costs zero native
+	//      resizes. Linux sizes to the visible stack instead. On Wayland the
+	//      compact bar keeps device settings and the language menu outside
+	//      that stack, so opening either does not resize the toolbar.
 	//   2. No measured box may be sized against the viewport. Caps come from
 	//      screen.availHeight (which a window resize can't change) and are pushed
 	//      down as CSS custom properties.
@@ -435,43 +502,65 @@ export function LaunchWindow() {
 			: 0;
 
 		// The two floating surfaces get their own CSS caps (a 470px-tall language
-		// list would look absurd), but the *window* always reserves room for the
-		// taller of them. Sizing the reserve to whichever happens to be open would
-		// mean the window grows when the panel opens — and since the stack is
-		// bottom-anchored, growing upward moves every bit of content down in window
+		// list would look absurd). On Windows and macOS the *window* always reserves
+		// room for the taller of them: sizing the reserve to whichever happens to be
+		// open would mean the window grows when the panel opens — and since the stack
+		// is bottom-anchored, growing upward moves every bit of content down in window
 		// coordinates, which the renderer repaints a frame or two after the native
-		// resize lands. That gap is visible as exactly the position judder this
-		// whole architecture exists to remove. So: reserve the maximum, always.
+		// resize lands. That gap is visible as position judder. X11 follows the
+		// measured stack and can reposition after a resize; Wayland keeps panels
+		// in separate windows so opening them doesn't shift the bar.
 		const popoverMaxHeight = computeHudPopoverMaxHeight(barHeight, availableHeight);
 		const modalMaxHeight = computeHudModalMaxHeight(barHeight, availableHeight);
 		const anchorEl = hudAnchorRef.current;
 		anchorEl?.style.setProperty("--hud-popover-max-h", `${popoverMaxHeight}px`);
 		anchorEl?.style.setProperty("--hud-modal-max-h", `${modalMaxHeight}px`);
 
+		// Measured after the caps above are applied: the anchor is the whole stack,
+		// bar plus whatever is open above it, so its height is exactly the content
+		// that has to be on screen right now.
+		const anchorRect = anchorEl?.getBoundingClientRect();
+		const stackRect = anchorRect?.width && anchorRect.height ? anchorRect : barRect;
+		const stackHeight = stackRect.height || barHeight;
+
+		const platform = getPlatform();
+		const isLinux = platform === "linux";
+		const growthReserve = hudGrowthReserve(platform);
+		const toastsHeight = hudToastsHeightRef.current;
+		const openStackHeight = isLinux
+			? Math.max(stackHeight - barHeight, isCompactHud ? 0 : HUD_TOOLTIP_STACK_HEIGHT)
+			: undefined;
 		const { required, granted } = computeHudWindowSize({
 			barWidth,
 			barHeight,
-			noticeHeight,
+			// On Linux the measured stack already contains any notice, so counting the
+			// notice again would reserve its height twice.
+			noticeHeight: isLinux ? 0 : noticeHeight,
 			availableHeight,
 			stackMaxHeight: Math.max(popoverMaxHeight, modalMaxHeight),
+			openStackHeight,
+			toastsHeight,
+			compactStackWidth: isCompactHud ? barWidth : undefined,
+			growthReserve,
 		});
 
 		const allocated = hudAllocatedSizeRef.current;
 		// A different orientation is a different shape entirely (wide-short vs
 		// narrow-tall), so the previous allocation says nothing useful.
 		const orientationChanged = allocated.orientation !== trayLayout;
-		// Grow the moment the content stops fitting. Shrink only once the content
-		// has fallen a whole reserve below what was granted — that asymmetry is the
-		// hysteresis: the bar can grow into its reserve (recording controls, a
-		// longer source name) and back out again without a single native resize,
-		// while a one-off bad reading (an unstyled first paint in dev, say) can't
-		// leave the overlay permanently oversized.
+		// Grow the moment the content stops fitting. On Windows and macOS shrink only
+		// once the content has fallen a whole reserve below what was granted — that
+		// asymmetry is the hysteresis: the bar can grow into its reserve (recording
+		// controls, a longer source name) and back out again without a single native
+		// resize, while a one-off bad reading (an unstyled first paint in dev, say)
+		// can't leave the overlay permanently oversized. Linux has no reserve to fall
+		// back into, so it resizes symmetrically and never keeps dead space.
 		const needsResize =
 			orientationChanged ||
 			required.width > allocated.width ||
 			required.height > allocated.height ||
-			granted.width + HUD_GROWTH_RESERVE < allocated.width ||
-			granted.height + HUD_GROWTH_RESERVE < allocated.height;
+			granted.width + growthReserve < allocated.width ||
+			granted.height + growthReserve < allocated.height;
 
 		// The main process keeps this rect on screen, not the window: the window is
 		// mostly transparent reserve, and clamping it would strand the bar at the
@@ -481,15 +570,18 @@ export function LaunchWindow() {
 		// and since the stack is centred and pinned HUD_BAR_BOTTOM above the window's
 		// bottom edge (LaunchWindow.module.css), the rect the granted size will
 		// produce is computed exactly rather than measured a frame late.
-		const anchorRect = anchorEl?.getBoundingClientRect();
-		const stackRect = anchorRect?.width && anchorRect.height ? anchorRect : barRect;
-		const stackWidth = stackRect.width || barWidth;
-		const stackHeight = stackRect.height || barHeight;
+		// Toasts sit above the stack, and they are just as visible: a toast pushed off the top
+		// of the screen is an error nobody reads.
+		setHudToastBottom(computeHudToastBottom(stackHeight));
+		const visible = addHudToastsToStack(
+			{ width: stackRect.width || barWidth, height: stackHeight },
+			toastsHeight,
+		);
 		const contentFor = (size: { width: number; height: number }) => ({
-			x: (size.width - stackWidth) / 2,
-			y: size.height - HUD_BAR_BOTTOM - stackHeight,
-			width: stackWidth,
-			height: stackHeight,
+			x: (size.width - visible.width) / 2,
+			y: size.height - HUD_BAR_BOTTOM - visible.height,
+			width: visible.width,
+			height: visible.height,
 		});
 		// Computed from the allocation too, never read off stackRect: right after a
 		// resize the observer fires while the old viewport is still laid out, and a
@@ -519,12 +611,13 @@ export function LaunchWindow() {
 		allocated.height = granted.height;
 		lastSentHudContentRef.current = grantedContent;
 		window.electronAPI.setHudOverlaySize(granted.width, granted.height, grantedContent);
-	}, [trayLayout]);
+	}, [isCompactHud, trayLayout]);
 
 	// One persistent observer; elements wire themselves up via callback refs as
-	// they mount/unmount. The bar and the notice column size the window; the anchor
-	// (the whole stack) only feeds the content rect, so a popover opening costs a
-	// re-clamp but never a native resize.
+	// they mount/unmount. On Windows and macOS, the bar and the notice column size
+	// the window; the anchor only feeds the content rect, so a popover opening
+	// costs zero native resizes. On Linux, the anchor height drives window size
+	// and content height changes can resize it.
 	const hudResizeObserverRef = useRef<ResizeObserver | null>(null);
 	useEffect(() => {
 		const observer = new ResizeObserver(() => measureHudSize());
@@ -537,6 +630,67 @@ export function LaunchWindow() {
 			observer.disconnect();
 			hudResizeObserverRef.current = null;
 		};
+	}, [measureHudSize]);
+
+	// Toasts come and go inside sonner, which no ResizeObserver here sees: its toasts are
+	// absolutely positioned, so nothing around them changes size. What it does change is its
+	// own markup: a toast added or marked removed, and the front toast's height it measures
+	// and writes on the list. Watch that, and re-measure when the height they take changes.
+	useEffect(() => {
+		if (!isCompactHud || !window.electronAPI?.setHudNotificationHeight) return;
+		let popup: Window | null = null;
+		const open = () => {
+			popup = window.open("about:blank", "openscreen-hud-notifications", "popup");
+			setNotificationWindow(popup);
+		};
+		const unsubscribe = window.electronAPI.onHudNotificationsClosed?.(open);
+		open();
+		return () => {
+			unsubscribe?.();
+			popup?.close();
+		};
+	}, [isCompactHud]);
+
+	useEffect(() => {
+		if (!notificationWindow) return;
+		const content = detachedNotificationsRef.current;
+		if (!content) return;
+		const resize = () => {
+			window.electronAPI?.setHudNotificationHeight?.(content.getBoundingClientRect().height);
+		};
+		const view = notificationWindow as Window & typeof globalThis;
+		const Observer = view.ResizeObserver ?? ResizeObserver;
+		const observer = new Observer(resize);
+		observer.observe(content);
+		resize();
+		return () => observer.disconnect();
+	}, [notificationWindow]);
+
+	useEffect(() => {
+		const toaster = hudToasterRef.current;
+		if (!toaster) return;
+		const onToastsChange = () => {
+			const list = toaster.querySelector<HTMLElement>("[data-sonner-toaster]");
+			const count = list
+				? list.querySelectorAll("[data-sonner-toast]:not([data-removed='true'])").length
+				: 0;
+			const frontHeight = Number.parseFloat(
+				list?.style.getPropertyValue("--front-toast-height") ?? "",
+			);
+			const height = computeHudToastsHeight(frontHeight, count);
+			if (height === hudToastsHeightRef.current) return;
+			hudToastsHeightRef.current = height;
+			measureHudSize();
+		};
+		const observer = new MutationObserver(onToastsChange);
+		observer.observe(toaster, {
+			subtree: true,
+			childList: true,
+			attributes: true,
+			attributeFilter: ["style", "data-removed"],
+		});
+		onToastsChange();
+		return () => observer.disconnect();
 	}, [measureHudSize]);
 
 	// Screen-derived caps follow the display the HUD is on: after a drag onto a
@@ -629,6 +783,30 @@ export function LaunchWindow() {
 
 	const defaultSourceName = t("sourceSelector.defaultSourceName");
 	const [selectedSource, setSelectedSource] = useState(defaultSourceName);
+	const [cropSource, setCropSource] = useState(false);
+	const [cropWarning, setCropWarning] = useState(false);
+	const [monitor, setMonitor] = useState({ border: true, preview: false });
+	useEffect(() => window.electronAPI?.onCropLayout?.(setCropWarning), []);
+	useEffect(() => {
+		if (!recording) {
+			setCropWarning(false);
+			setMonitor({ border: true, preview: false });
+		}
+	}, [recording]);
+	const toggleMonitor = async (key: CropControl) => {
+		const enabled = !monitor[key];
+		if (await window.electronAPI?.setCropControl?.(key, enabled).catch(() => false))
+			setMonitor((old) => ({ ...old, [key]: enabled }));
+	};
+	const cropControls =
+		recording && !saving && cropSource && window.electronAPI?.setCropControl ? (
+			<CropButtons
+				{...monitor}
+				borderLabel={t("precise.border")}
+				previewLabel={t("precise.preview")}
+				onToggle={toggleMonitor}
+			/>
+		) : null;
 	const [hasSelectedSource, setHasSelectedSource] = useState(false);
 	// Names the last pick in Apple's picker until a new one is made. It is only a name:
 	// `hasSelectedSource` stays false, so Record still opens the picker first.
@@ -637,6 +815,7 @@ export function LaunchWindow() {
 
 	const applySelectedSource = useCallback(
 		(source: ProcessedDesktopSource | null) => {
+			setCropSource(isWindowRegion(source?.id) || isRegionSourceId(source?.id));
 			if (source) {
 				setSelectedSource(source.name);
 				setHasSelectedSource(true);
@@ -960,12 +1139,33 @@ export function LaunchWindow() {
 		persistRecordingPrefs({ cursorCaptureMode: next });
 	}, [controlsLocked, cursorCaptureMode, persistRecordingPrefs, setCursorCaptureMode]);
 
+	// Refuses a microphone the OS does not list, as the camera toggle does (#995). A second
+	// click while the check runs takes the first one back: the last click wins.
+	const micTurningOn = useRef(false);
+	// A take that starts while the check runs was decided without the microphone: keep it so.
+	useEffect(() => {
+		if (controlsLocked) micTurningOn.current = false;
+	}, [controlsLocked]);
 	const toggleMicrophone = useCallback(() => {
 		if (controlsLocked) return;
-		const next = !microphoneEnabled;
-		setMicrophoneEnabled(next);
-		persistRecordingPrefs({ micEnabled: next });
-	}, [controlsLocked, microphoneEnabled, persistRecordingPrefs, setMicrophoneEnabled]);
+		if (microphoneEnabled) {
+			setMicrophoneEnabled(false);
+			persistRecordingPrefs({ micEnabled: false });
+			return;
+		}
+		if (micTurningOn.current) {
+			micTurningOn.current = false;
+			return;
+		}
+		micTurningOn.current = true;
+		void canTurnMicrophoneOn(tEditor).then((ok) => {
+			const wanted = micTurningOn.current;
+			micTurningOn.current = false;
+			if (!ok || !wanted) return;
+			setMicrophoneEnabled(true);
+			persistRecordingPrefs({ micEnabled: true });
+		});
+	}, [controlsLocked, microphoneEnabled, persistRecordingPrefs, setMicrophoneEnabled, tEditor]);
 
 	const toggleWebcam = useCallback(() => {
 		if (controlsLocked) return;
@@ -1016,19 +1216,17 @@ export function LaunchWindow() {
 
 	const toggleDeviceSettings = useCallback(() => {
 		if (controlsLocked) return;
+		if (isDeviceSettingsOpen) {
+			closeDeviceSettings();
+			return;
+		}
+		const host = isCompactHud
+			? window.open("about:blank", "openscreen-hud-settings", "popup")
+			: "inline";
+		if (!host) return;
 		setIsLanguageMenuOpen(false);
-		setIsDeviceSettingsOpen((open) => !open);
-	}, [controlsLocked]);
-
-	const closeDeviceSettings = useCallback(() => {
-		setIsDeviceSettingsOpen(false);
-	}, []);
-
-	const toggleLanguageMenu = useCallback(() => {
-		if (saving) return;
-		setIsDeviceSettingsOpen(false);
-		setIsLanguageMenuOpen((open) => !open);
-	}, [saving]);
+		setDeviceSettingsHost(host);
+	}, [closeDeviceSettings, controlsLocked, isCompactHud, isDeviceSettingsOpen]);
 
 	const handleSelectLocale = useCallback(
 		(nextLocale: string) => {
@@ -1038,6 +1236,29 @@ export function LaunchWindow() {
 		},
 		[resolveSystemLocaleSuggestion, setLocale],
 	);
+
+	const toggleLanguageMenu = useCallback(() => {
+		if (saving) return;
+		closeDeviceSettings();
+		if (isCompactHud) {
+			const trigger = languageTriggerRef.current?.getBoundingClientRect();
+			const menu = window.electronAPI?.showHudLanguageMenu?.(
+				locale,
+				Math.round(trigger?.left ?? 0),
+				Math.round(trigger?.top ?? 0),
+			);
+			if (!menu) return;
+			setNativeLanguageMenuOpen(true);
+			void menu
+				.then((selection) => {
+					if (selection) handleSelectLocale(selection);
+				})
+				.catch(console.warn)
+				.finally(() => setNativeLanguageMenuOpen(false));
+			return;
+		}
+		setIsLanguageMenuOpen((open) => !open);
+	}, [closeDeviceSettings, handleSelectLocale, isCompactHud, locale, saving]);
 
 	const enableHudMouseEvents = useCallback(() => {
 		setHudMouseEventsEnabled(true);
@@ -1146,10 +1367,10 @@ export function LaunchWindow() {
 
 	const collapseHud = useCallback(() => {
 		clearHudCollapseTimer();
-		setIsDeviceSettingsOpen(false);
+		closeDeviceSettings();
 		setIsLanguageMenuOpen(false);
 		setHudCollapsed(true);
-	}, [clearHudCollapseTimer]);
+	}, [clearHudCollapseTimer, closeDeviceSettings]);
 
 	const scheduleHudCollapse = useCallback(() => {
 		clearHudCollapseTimer();
@@ -1264,8 +1485,116 @@ export function LaunchWindow() {
 
 	const versionLabel = appInfo ? t("deviceSettings.version", { version: appInfo.version }) : null;
 
-	const hasNotices = Boolean(systemLocaleSuggestion) || softwareEncoderFallbackNoticeVisible;
+	const showPresenterOverlayWarning = Boolean(recording && presenterOverlay?.cameraInterrupted);
+	const hasNotices =
+		(recording && cropWarning) ||
+		Boolean(systemLocaleSuggestion) ||
+		softwareEncoderFallbackNoticeVisible ||
+		showPresenterOverlayWarning;
+	const notices = hasNotices ? (
+		<div
+			ref={isCompactHud ? undefined : setHudNoticesEl}
+			data-testid="hud-notice-column"
+			className={styles.hudNoticeColumn}
+		>
+			{recording && cropWarning && (
+				<div
+					role="alert"
+					data-hud-interactive="true"
+					className={
+						styles.hudNotice + " w-full p-3 text-[13px] text-amber-300 " + styles.electronNoDrag
+					}
+				>
+					{t("precise.live")}
+					<button
+						type="button"
+						className="ml-2 cursor-pointer underline"
+						onClick={() => setCropWarning(false)}
+					>
+						{t("precise.dismiss")}
+					</button>
+				</div>
+			)}
+			{showPresenterOverlayWarning && (
+				<div
+					role="alert"
+					data-hud-interactive="true"
+					data-testid="presenter-overlay-notice"
+					className={`${styles.hudNotice} w-full p-3 ${styles.electronNoDrag}`}
+				>
+					<div className="text-[14px] font-semibold text-amber-300">
+						{tCommon("presenterOverlay.interruptedTitle")}
+					</div>
+					<div className="mt-1 text-[12.5px] leading-relaxed text-white/75">
+						{tCommon("presenterOverlay.interruptedDescription")}
+					</div>
+				</div>
+			)}
+			{systemLocaleSuggestion && (
+				<HudNotice
+					title={t("systemLanguagePrompt.title")}
+					description={t("systemLanguagePrompt.description", {
+						language: suggestedLanguageName,
+					})}
+					dismissLabel={t("systemLanguagePrompt.keepDefault")}
+					confirmLabel={t("systemLanguagePrompt.switch", {
+						language: suggestedLanguageName,
+					})}
+					onDismiss={dismissSystemLocaleSuggestion}
+					onConfirm={acceptSystemLocaleSuggestion}
+					confirmOnEnter={!isPopoverOpen}
+				/>
+			)}
 
+			{softwareEncoderFallbackNoticeVisible && (
+				<HudNotice
+					title={t("softwareEncoderFallback.title")}
+					description={t("softwareEncoderFallback.description")}
+					dismissLabel={t("softwareEncoderFallback.dontShowAgain")}
+					confirmLabel={t("softwareEncoderFallback.dismiss")}
+					onDismiss={dismissSoftwareFallbackForever}
+					onConfirm={dismissSoftwareFallbackOnce}
+				/>
+			)}
+		</div>
+	) : null;
+
+	const deviceSettingsContent = isDeviceSettingsOpen ? (
+		<HudDeviceSettings
+			showMicrophone={microphoneOffered}
+			micDevices={micDevices}
+			cameraDevices={cameraDevices}
+			activeMicId={microphoneDeviceId || selectedMicId}
+			activeCameraId={webcamDeviceId || selectedCameraId}
+			cameraLoading={isCameraDevicesLoading}
+			cameraError={cameraDevicesError}
+			labels={deviceSettingsLabels}
+			versionLabel={versionLabel}
+			// `canCheckForUpdates` is the install channel's answer, fixed for the
+			// process. The recording veto is applied here because the gear is
+			// disabled mid-take but a panel already open stays mounted, and the
+			// main process refuses the check then — an offered button would be dead.
+			canCheckForUpdates={(appInfo?.canCheckForUpdates ?? false) && !recording}
+			checkingForUpdates={isCheckingForUpdates}
+			cameraQuality={webcamQuality}
+			onSelectCameraQuality={handleSelectCameraQuality}
+			noticeOpacity={markerToastOpacity}
+			onSelectNoticeOpacity={(value) => void setMarkerToastOpacity(value)}
+			minimalMode={minimalMode}
+			onSelectMinimalMode={handleSelectMinimalMode}
+			instantRecord={instantRecord}
+			onSelectInstantRecord={handleSelectInstantRecord}
+			stopAfter={stopAfter}
+			onSetStopAfter={setStopAfter}
+			timerLabel={t("deviceSettings.stopAfter")}
+			timerDisabled={recording || saving}
+			onSelectMic={handleSelectMicDevice}
+			onSelectCamera={handleSelectCameraDevice}
+			onCheckForUpdates={handleCheckForUpdates}
+			onClose={closeDeviceSettings}
+			panelRef={setPopoverEl}
+		/>
+	) : null;
 	return (
 		// Avoid w-screen/h-screen: 100vw can exceed the inner layout width when scrollbars
 		// affect the viewport (Windows), causing a horizontal scrollbar (issue #305).
@@ -1284,8 +1613,17 @@ export function LaunchWindow() {
 			{/* One bottom-anchored stack: the bar, then whatever floats above it.
 			    Everything is laid out by flexbox relative to the bar, so no popover
 			    needs a measured position and none of them can move the window. */}
+			{settingsPopup && deviceSettingsContent && (
+				<HudDetachedWindow
+					popup={settingsPopup}
+					title={deviceSettingsLabels.title}
+					onClose={closeDeviceSettings}
+				>
+					{deviceSettingsContent}
+				</HudDetachedWindow>
+			)}
 			<div ref={hudAnchorRef} data-hud-anchor="true" className={styles.hudAnchor}>
-				<HudLayoutProvider value={isVertical}>
+				<HudLayoutProvider value={hudLayout}>
 					<div className={styles.hudStage}>
 						<div
 							ref={setHudBarEl}
@@ -1308,6 +1646,7 @@ export function LaunchWindow() {
 
 							<HudDivider vertical={isVertical} />
 
+							{!hudCollapsed && cropControls}
 							<HudTrayLayoutButton
 								vertical={isVertical}
 								label={isVertical ? t("tooltips.useHorizontalTray") : t("tooltips.useVerticalTray")}
@@ -1373,6 +1712,14 @@ export function LaunchWindow() {
 									tooltip={t("tooltips.camera")}
 									onClick={toggleWebcam}
 								/>
+								{cameraPreview.supported && webcamEnabled && cameraPreview.available && (
+									<HudCameraPreviewButton
+										visible={cameraPreviewShown}
+										disabled={saving}
+										label={t(cameraPreviewShown ? "floatingCamera.hide" : "floatingCamera.show")}
+										onClick={cameraPreview.toggle}
+									/>
+								)}
 								<HudSettingsButton
 									buttonRef={settingsTriggerRef}
 									locked={controlsLocked}
@@ -1439,13 +1786,11 @@ export function LaunchWindow() {
 								/>
 							)}
 
-							{!isLinuxHud && (
-								<HudNotesButton
-									disabled={saving}
-									label={t("tooltips.openNotes")}
-									onClick={openNotes}
-								/>
-							)}
+							<HudNotesButton
+								disabled={saving}
+								label={t("tooltips.openNotes")}
+								onClick={openNotes}
+							/>
 
 							<HudDivider vertical={isVertical} />
 
@@ -1453,13 +1798,20 @@ export function LaunchWindow() {
 							<div
 								className={`flex items-center gap-[5px] ${isVertical ? "flex-col" : ""} ${styles.electronNoDrag}`}
 							>
+								{/* Hidden mid-take: an update cannot install during one anyway. */}
+								{updateBadge && !recording && (
+									<HudUpdateButton
+										label={tCommon("actions.updateTo", { version: updateBadge.version })}
+										onClick={applyUpdate}
+									/>
+								)}
 								<HudLanguageButton
 									buttonRef={languageTriggerRef}
 									vertical={isVertical}
 									code={languageCode}
 									label={t("languageWithName", { language: activeLanguageLabel })}
 									disabled={saving}
-									expanded={isLanguageMenuOpen}
+									expanded={isLanguageMenuOpen || nativeLanguageMenuOpen}
 									onClick={toggleLanguageMenu}
 								/>
 
@@ -1481,6 +1833,7 @@ export function LaunchWindow() {
 
 						{hudCollapsed && (
 							<HudCompactPill
+								cropControls={cropControls}
 								recording={recording}
 								paused={paused}
 								saving={saving}
@@ -1488,9 +1841,11 @@ export function LaunchWindow() {
 								recordLabel={recordLabel}
 								savingLabel={t("recording.saving")}
 								expandLabel={t("tooltips.expandHUD")}
+								closeLabel={t("tooltips.closeApp")}
 								nativeDrag={isLinuxHud}
 								onRecord={handleRecordClick}
 								onExpand={expandHud}
+								onClose={sendHudOverlayClose}
 								onPointerEnter={enableHudMouseEvents}
 								onPointerDown={enableHudMouseEvents}
 								onDragPointerDown={handleHudDragPointerDown}
@@ -1501,46 +1856,10 @@ export function LaunchWindow() {
 					</div>
 				</HudLayoutProvider>
 
-				{(isPopoverOpen || hasNotices) && (
+				{!isCompactHud && (isPopoverOpen || hasNotices) && (
 					// column-reverse: first child sits closest to the bar.
 					<div className={styles.hudAbove}>
-						{isDeviceSettingsOpen && (
-							<HudDeviceSettings
-								showMicrophone={microphoneOffered}
-								micDevices={micDevices}
-								cameraDevices={cameraDevices}
-								activeMicId={microphoneDeviceId || selectedMicId}
-								activeCameraId={webcamDeviceId || selectedCameraId}
-								cameraLoading={isCameraDevicesLoading}
-								cameraError={cameraDevicesError}
-								labels={deviceSettingsLabels}
-								versionLabel={versionLabel}
-								// `canCheckForUpdates` is the install channel's answer, fixed for the
-								// process. The recording veto is applied here because the gear is
-								// disabled mid-take but a panel already open stays mounted, and the
-								// main process refuses the check then — an offered button would be dead.
-								canCheckForUpdates={(appInfo?.canCheckForUpdates ?? false) && !recording}
-								checkingForUpdates={isCheckingForUpdates}
-								cameraQuality={webcamQuality}
-								onSelectCameraQuality={handleSelectCameraQuality}
-								noticeOpacity={markerToastOpacity}
-								onSelectNoticeOpacity={(value) => void setMarkerToastOpacity(value)}
-								minimalMode={minimalMode}
-								onSelectMinimalMode={handleSelectMinimalMode}
-								instantRecord={instantRecord}
-								onSelectInstantRecord={handleSelectInstantRecord}
-								stopAfter={stopAfter}
-								onSetStopAfter={setStopAfter}
-								timerLabel={t("deviceSettings.stopAfter")}
-								timerDisabled={recording || saving}
-								onSelectMic={handleSelectMicDevice}
-								onSelectCamera={handleSelectCameraDevice}
-								onCheckForUpdates={handleCheckForUpdates}
-								onClose={closeDeviceSettings}
-								panelRef={setPopoverEl}
-							/>
-						)}
-
+						{deviceSettingsContent}
 						{isLanguageMenuOpen && (
 							<HudLanguageMenu
 								locales={AVAILABLE_LOCALES}
@@ -1552,42 +1871,79 @@ export function LaunchWindow() {
 							/>
 						)}
 
-						{hasNotices && (
-							<div
-								ref={setHudNoticesEl}
-								data-testid="hud-notice-column"
-								className={styles.hudNoticeColumn}
-							>
-								{systemLocaleSuggestion && (
-									<HudNotice
-										title={t("systemLanguagePrompt.title")}
-										description={t("systemLanguagePrompt.description", {
-											language: suggestedLanguageName,
-										})}
-										dismissLabel={t("systemLanguagePrompt.keepDefault")}
-										confirmLabel={t("systemLanguagePrompt.switch", {
-											language: suggestedLanguageName,
-										})}
-										onDismiss={dismissSystemLocaleSuggestion}
-										onConfirm={acceptSystemLocaleSuggestion}
-									/>
-								)}
-
-								{softwareEncoderFallbackNoticeVisible && (
-									<HudNotice
-										title={t("softwareEncoderFallback.title")}
-										description={t("softwareEncoderFallback.description")}
-										dismissLabel={t("softwareEncoderFallback.dontShowAgain")}
-										confirmLabel={t("softwareEncoderFallback.dismiss")}
-										onDismiss={dismissSoftwareFallbackForever}
-										onConfirm={dismissSoftwareFallbackOnce}
-									/>
-								)}
-							</div>
-						)}
+						{notices}
 					</div>
 				)}
 			</div>
+			{/* This window's toasts, and only this window mounts a toaster (App skips its own
+			    for the HUD). Centred above the whole stack rather than in sonner's corner,
+			    which is where the bar is (#1149). The wrapper marks them interactive: the
+			    window is click-through everywhere else, so without it a toast's close button
+			    passed the click to the app behind. It has no box of its own, the toasts are
+			    `fixed`, so it adds nothing to the hit area but the toasts themselves. */}
+			{isCompactHud ? (
+				notificationWindow && (
+					<HudDetachedWindow popup={notificationWindow}>
+						<div className="h-screen overflow-auto">
+							<div ref={detachedNotificationsRef} className={styles.hudDetachedNotifications}>
+								{notices}
+								<Toaster position="bottom-center" expand />
+							</div>
+						</div>
+					</HudDetachedWindow>
+				)
+			) : (
+				<div ref={hudToasterRef} data-hud-interactive="true" data-testid="hud-toaster">
+					<Toaster
+						position="bottom-center"
+						offset={{ bottom: hudToastBottom }}
+						mobileOffset={{ bottom: hudToastBottom }}
+					/>
+				</div>
+			)}
 		</div>
+	);
+}
+
+/** Keep settings and notifications in the HUD renderer when they need their own toplevel. */
+function HudDetachedWindow({
+	popup,
+	title,
+	onClose,
+	children,
+}: {
+	popup: Window;
+	title?: string;
+	onClose?: () => void;
+	children: ReactNode;
+}) {
+	const doc = popup.document;
+	const { locale } = useI18n();
+
+	useLayoutEffect(() => {
+		if (title) doc.title = title;
+		doc.documentElement.dir = document.documentElement.dir;
+		doc.documentElement.className = document.documentElement.className;
+		const styles = Array.from(document.querySelectorAll('link[rel="stylesheet"], style'), (node) =>
+			doc.importNode(node, true),
+		);
+		doc.head.append(...styles);
+		const handleKey = (event: KeyboardEvent) => {
+			if (event.key === "Escape") onClose?.();
+		};
+		popup.addEventListener("keydown", handleKey);
+		if (onClose) popup.addEventListener("pagehide", onClose);
+		return () => {
+			popup.removeEventListener("keydown", handleKey);
+			if (onClose) popup.removeEventListener("pagehide", onClose);
+			for (const style of styles) style.remove();
+		};
+	}, [doc, popup, title, onClose]);
+
+	return createPortal(
+		<div lang={locale} className={onClose ? "dark h-screen overflow-hidden" : "dark"}>
+			{children}
+		</div>,
+		doc.body,
 	);
 }

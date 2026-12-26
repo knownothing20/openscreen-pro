@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -14,7 +15,13 @@ import {
 	stylePresetAppearanceFromSettings,
 } from "../../src/lib/ai-edition/stylePresetsEditor";
 import { registerMediaLinks } from "../media/mediaLinksRegistry";
-import { DocumentNotFoundError, DocumentService, ProjectFileError } from "./document-service";
+import {
+	DocumentNotFoundError,
+	DocumentService,
+	isProcessAlive,
+	ProjectFileError,
+	ProjectOpenInEditorError,
+} from "./document-service";
 
 async function makeTempDir(): Promise<string> {
 	const base = await fs.mkdtemp(path.join(os.tmpdir(), "openscreen-ai-edition-"));
@@ -37,10 +44,25 @@ describe("DocumentService", () => {
 		await fs.rm(mediaDir, { recursive: true, force: true });
 	});
 
+	it("backs up original v8 bytes once before writing a v9 project", async () => {
+		const doc = await service.createProject("Before upgrade");
+		const file = doc.project.id + ".openscreen";
+		const raw = JSON.stringify({ ...doc, schemaVersion: 8 });
+		await fs.writeFile(path.join(tempDir, file), raw);
+		const loaded = await service.getProject(doc.project.id);
+		expect(loaded.schemaVersion).toBe(9);
+		await service.saveProject(loaded);
+		await service.saveProject(loaded);
+		const backups = (await fs.readdir(tempDir)).filter((name) => name.startsWith(file + ".v8-"));
+		expect(backups).toHaveLength(1);
+		expect(await fs.readFile(path.join(tempDir, backups[0]), "utf8")).toBe(raw);
+		expect(await service.listProjects()).toHaveLength(1);
+	});
+
 	describe("createProject", () => {
 		it("creates a v8 doc with the given title and writes it to disk", async () => {
 			const doc = await service.createProject("Demo Project");
-			expect(doc.schemaVersion).toBe(8);
+			expect(doc.schemaVersion).toBe(9);
 			expect(doc.project.title).toBe("Demo Project");
 			expect(doc.project.id).toMatch(/^proj_/);
 			expect(doc.assets).toEqual([]);
@@ -798,6 +820,155 @@ describe("DocumentService", () => {
 			open.mockRestore();
 
 			expect((await service.getProject(doc.project.id)).annotations).toHaveLength(7);
+		});
+
+		it("makes a read wait for a read asked for before it", async () => {
+			const doc = await service.createProject("Reads in order");
+			const order: string[] = [];
+			await Promise.all([
+				service.getProject(doc.project.id).then(() => order.push("first")),
+				service.getProject(doc.project.id).then(() => order.push("second")),
+			]);
+			expect(order).toEqual(["first", "second"]);
+		});
+
+		it("makes a read wait for a save already queued", async () => {
+			const doc = await service.createProject("Read after write");
+			const saving = service.saveProject({ ...doc, project: { ...doc.project, title: "Saved" } });
+			expect((await service.getProject(doc.project.id)).project.title).toBe("Saved");
+			await saving;
+		});
+	});
+
+	// The MCP server saves projects the editor does not hold. If the editor opens one
+	// between that read and that save, it loads the file without the save and its own
+	// next save drops it without a word.
+	describe("saveProjectIfUnchanged", () => {
+		const renamed = (doc: AxcutDocument, title: string): AxcutDocument => ({
+			...doc,
+			project: { ...doc.project, title },
+		});
+
+		it("saves when nothing touched the project since the read", async () => {
+			const created = await service.createProject("Untouched");
+			const { document, version } = await service.getProjectForUpdate(created.project.id);
+			const saved = await service.saveProjectIfUnchanged(renamed(document, "Edited"), version);
+			expect(saved?.project.title).toBe("Edited");
+			expect((await service.getProject(created.project.id)).project.title).toBe("Edited");
+		});
+
+		it("writes nothing when the project was read since, as the editor opening it does", async () => {
+			const created = await service.createProject("Opened");
+			const { document, version } = await service.getProjectForUpdate(created.project.id);
+			await service.getProject(created.project.id);
+			expect(await service.saveProjectIfUnchanged(renamed(document, "Edited"), version)).toBeNull();
+			expect((await service.getProject(created.project.id)).project.title).toBe("Opened");
+		});
+
+		it("writes nothing when a read arrives while it is queued, and that read sees the file as it is", async () => {
+			const created = await service.createProject("Racing");
+			const { document, version } = await service.getProjectForUpdate(created.project.id);
+			// Unawaited: the editor's open lands while the save waits for its turn.
+			const saving = service.saveProjectIfUnchanged(renamed(document, "Edited"), version);
+			const opened = await service.getProject(created.project.id);
+			expect(await saving).toBeNull();
+			expect(opened.project.title).toBe("Racing");
+		});
+
+		it("writes nothing when the project was saved since", async () => {
+			const created = await service.createProject("Saved");
+			const { document, version } = await service.getProjectForUpdate(created.project.id);
+			await service.saveProject(renamed(document, "Elsewhere"));
+			expect(await service.saveProjectIfUnchanged(renamed(document, "Edited"), version)).toBeNull();
+			expect((await service.getProject(created.project.id)).project.title).toBe("Elsewhere");
+		});
+
+		it("writes nothing when the file changed outside the app, updatedAt and all", async () => {
+			const created = await service.createProject("External");
+			const { document, version } = await service.getProjectForUpdate(created.project.id);
+			const file = path.join(tempDir, `${created.project.id}.openscreen`);
+			await fs.writeFile(file, JSON.stringify(renamed(document, "Synced")), "utf8");
+			expect(await service.saveProjectIfUnchanged(renamed(document, "Edited"), version)).toBeNull();
+			expect((await service.getProject(created.project.id)).project.title).toBe("Synced");
+		});
+
+		it("writes nothing over a project deleted since", async () => {
+			const created = await service.createProject("Deleted");
+			const { document, version } = await service.getProjectForUpdate(created.project.id);
+			await service.deleteProject(created.project.id);
+			expect(await service.saveProjectIfUnchanged(renamed(document, "Edited"), version)).toBeNull();
+			await expect(service.getProject(created.project.id)).rejects.toThrow(DocumentNotFoundError);
+		});
+
+		it("writes nothing over a project another process's editor holds (#1138)", async () => {
+			const created = await service.createProject("Held");
+			const { document, version } = await service.getProjectForUpdate(created.project.id);
+			// The app, on the same folder, opens it after the read: only its marker says so.
+			new DocumentService(tempDir, mediaDir).markOpenInEditor(created.project.id);
+			await expect(
+				service.saveProjectIfUnchanged(renamed(document, "Edited"), version),
+			).rejects.toThrow(ProjectOpenInEditorError);
+			expect((await service.getProject(created.project.id)).project.title).toBe("Held");
+		});
+	});
+
+	describe("the project open in an editor", () => {
+		const marker = () => path.join(tempDir, ".open-in-editor.json");
+		/** A pid that was just alive and is not any more. */
+		const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid;
+
+		it("is none until an editor says so", async () => {
+			expect(await service.projectOpenInEditor()).toBeNull();
+		});
+
+		it("is what an editor in any process sharing the folder last said, until it lets go", async () => {
+			const app = new DocumentService(tempDir, mediaDir);
+			app.markOpenInEditor("proj_a");
+			expect(await service.projectOpenInEditor()).toBe("proj_a");
+			app.markOpenInEditor("proj_b");
+			expect(await service.projectOpenInEditor()).toBe("proj_b");
+			app.markOpenInEditor(null);
+			expect(await service.projectOpenInEditor()).toBeNull();
+		});
+
+		it("ignores the marker of a process that is gone, as after a crash", async () => {
+			await fs.writeFile(marker(), JSON.stringify({ pid: deadPid(), projectId: "proj_a" }));
+			expect(await service.projectOpenInEditor()).toBeNull();
+		});
+
+		it("ignores a marker it cannot read", async () => {
+			await fs.writeFile(marker(), "{not json");
+			expect(await service.projectOpenInEditor()).toBeNull();
+			await fs.writeFile(marker(), JSON.stringify({ projectId: "proj_a" }));
+			expect(await service.projectOpenInEditor()).toBeNull();
+		});
+
+		it("never shows up as a project", async () => {
+			await service.createProject("Listed");
+			service.markOpenInEditor("proj_a");
+			expect((await service.listProjects()).map((p) => p.title)).toEqual(["Listed"]);
+		});
+	});
+
+	describe("isProcessAlive", () => {
+		it("tells a running process from one that exited", () => {
+			expect(isProcessAlive(process.pid)).toBe(true);
+			expect(isProcessAlive(spawnSync(process.execPath, ["-e", ""]).pid)).toBe(false);
+		});
+	});
+
+	describe("storedProjectId", () => {
+		it("names the project a file in the projects folder is the own file of", () => {
+			expect(service.storedProjectId(path.join(tempDir, "proj_a.openscreen"))).toBe("proj_a");
+			expect(service.storedProjectId(path.join(tempDir, "proj_a.axcut"))).toBe("proj_a");
+		});
+
+		it("names nothing for a file anywhere else", () => {
+			expect(service.storedProjectId(path.join(mediaDir, "proj_a.openscreen"))).toBeUndefined();
+			expect(
+				service.storedProjectId(path.join(tempDir, "sub", "proj_a.openscreen")),
+			).toBeUndefined();
+			expect(service.storedProjectId(path.join(tempDir, "proj_a.json"))).toBeUndefined();
 		});
 	});
 });

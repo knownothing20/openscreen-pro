@@ -10,7 +10,10 @@
 #include "wasapi_render_keepalive.h"
 #include "frame_visibility.h"
 #include "webcam_capture.h"
-#include "wgc_session.h"
+#include "webcam_preview.h"
+#include "capture_session.h"
+#include "crop_monitor.h"
+#include "window_catalog.h"
 
 #include <winrt/Windows.Foundation.h>
 
@@ -41,6 +44,7 @@ struct CaptureConfig {
     std::string windowHandle;
     std::string outputPath;
     std::string webcamOutputPath;
+    std::string webcamPreviewPath;
     int fps = 60;
     int width = 0;
     int height = 0;
@@ -50,6 +54,8 @@ struct CaptureConfig {
     // captured display's top-left. WGC still captures the whole monitor and the
     // encoder crops to this rectangle, so region recording needs no extra
     // capture session.
+    bool monitorCrop = false;
+    std::string cropLayout;
     int cropX = 0;
     int cropY = 0;
     int cropWidth = 0;
@@ -64,6 +70,9 @@ struct CaptureConfig {
     bool captureCursor = false;
     bool webcamEnabled = false;
     bool preferSoftwareEncoder = false;
+    // Adapters on which the hardware encoder stalled before, one per line: the
+    // app remembers them (getopenscreen/openscreen#1544).
+    std::string softwareEncoderAdapters;
     bool hideDesktopIcons = false;
     std::string microphoneDeviceId;
     std::string microphoneDeviceName;
@@ -77,6 +86,7 @@ struct CaptureConfig {
 };
 
 struct CaptureControl {
+    crop::Options overlay;
     std::atomic<bool> stopRequested = false;
     std::atomic<bool> paused = false;
     std::mutex mutex;
@@ -249,29 +259,31 @@ std::string formatLuid(const LUID& luid) {
 // This does not change behaviour, and deliberately so: it turns the next bug
 // report into evidence instead of another round of guessing. Failures here are
 // silent -- a diagnostic that can abort a recording is worse than no diagnostic.
-void reportCaptureAdapters(ID3D11Device* device, HMONITOR targetMonitor) {
+// Returns the device adapter's description, empty if it could not be read.
+std::string reportCaptureAdapters(ID3D11Device* device, HMONITOR targetMonitor) {
     if (!device) {
-        return;
+        return {};
     }
 
     Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgiDevice)))) {
-        return;
+        return {};
     }
     Microsoft::WRL::ComPtr<IDXGIAdapter> deviceAdapter;
     if (FAILED(dxgiDevice->GetAdapter(&deviceAdapter))) {
-        return;
+        return {};
     }
     DXGI_ADAPTER_DESC deviceDesc{};
     if (FAILED(deviceAdapter->GetDesc(&deviceDesc))) {
-        return;
+        return {};
     }
+    const std::string deviceAdapterName = wideToUtf8(deviceDesc.Description);
 
     // The device's own adapter knows its factory, so there is no need to create
     // one (and no second code path to keep alive if that ever needs a flag).
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     if (FAILED(deviceAdapter->GetParent(IID_PPV_ARGS(&factory)))) {
-        return;
+        return deviceAdapterName;
     }
 
     std::wstring monitorAdapterName;
@@ -409,6 +421,7 @@ void reportCaptureAdapters(ID3D11Device* device, HMONITOR targetMonitor) {
         }
         std::cerr << std::endl;
     }
+    return deviceAdapterName;
 }
 
 
@@ -593,6 +606,8 @@ bool parseConfig(const std::string& json, CaptureConfig& config) {
     config.windowHeight = findInt(json, "windowHeight", 0);
     config.windowPid = findInt64(json, "windowPid", 0);
     config.windowAudio = findBool(json, "windowAudio", false);
+    config.monitorCrop = findBool(json, "monitorCrop", false);
+    config.cropLayout = findString(json, "cropLayout");
     config.cropX = findInt(json, "cropX", 0);
     config.cropY = findInt(json, "cropY", 0);
     config.cropWidth = findInt(json, "cropWidth", 0);
@@ -603,6 +618,7 @@ bool parseConfig(const std::string& json, CaptureConfig& config) {
     config.captureCursor = findBool(json, "captureCursor", false);
     config.webcamEnabled = findBool(json, "webcamEnabled", false);
     config.preferSoftwareEncoder = findBool(json, "preferSoftwareEncoder", false);
+    config.softwareEncoderAdapters = findString(json, "softwareEncoderAdapters");
     config.hideDesktopIcons = findBool(json, "hideDesktopIcons", false);
     config.microphoneDeviceId = findString(json, "microphoneDeviceId");
     config.microphoneDeviceName = findString(json, "microphoneDeviceName");
@@ -611,6 +627,7 @@ bool parseConfig(const std::string& json, CaptureConfig& config) {
     config.webcamDeviceName = findString(json, "webcamDeviceName");
     config.webcamDirectShowClsid = findString(json, "webcamDirectShowClsid");
     config.webcamOutputPath = findString(json, "webcamPath");
+    config.webcamPreviewPath = findString(json, "webcamPreviewPath");
     config.webcamWidth = findInt(json, "webcamWidth", 0);
     config.webcamHeight = findInt(json, "webcamHeight", 0);
     config.webcamFps = findInt(json, "webcamFps", 0);
@@ -634,6 +651,14 @@ void readCaptureCommands(CaptureControl& control, const std::function<void(bool)
             std::cerr << "[stop-timing] step=command-received elapsed_ms=0" << std::endl;
             control.requestStop();
             return;
+        }
+        if (line == "border:on" || line == "border:off") {
+            control.overlay.border = line == "border:on";
+            continue;
+        }
+        if (line == "preview:on" || line == "preview:off") {
+            control.overlay.preview = line == "preview:on";
+            continue;
         }
         if (line == "pause") {
             control.setPaused(true);
@@ -664,18 +689,19 @@ bool validWindow(HWND window, int64_t pid, RECT* bounds) {
 
 // Same capture item and pixels as recording. No desktop fallback, no thumbnail
 // aspect-ratio assumptions and no screenshots left on disk by the GUI.
-int previewWindow(HWND window, bool pixels) {
+int previewWindow(HWND window, bool pixels, bool inspect, DWORD thumbnailPid = 0) {
     DWORD pid = 0;
     RECT bounds{};
     if (!window || !GetWindowThreadProcessId(window, &pid) || !validWindow(window, pid, &bounds)) return 1;
+    if (thumbnailPid && (thumbnailPid != pid || catalog::excluded(window))) return 1;
     std::cout.setstate(std::ios::failbit);
     WgcSession preview;
     if (!preview.initialize(window, 30, false, false)) return 1;
     const int w = preview.contentWidth(), h = preview.contentHeight();
     if (w < 2 || h < 2 || int64_t(w) * h > 32'000'000) return 1;
     _setmode(_fileno(stdout), _O_BINARY);
-    const auto header = std::to_string(pid) + " " + std::to_string(w) + " " + std::to_string(h) + "\n";
-    if (!pixels) return fwrite(header.data(), 1, header.size(), stdout) == header.size() ? 0 : 1;
+    auto header = std::to_string(pid) + " " + std::to_string(w) + " " + std::to_string(h) + "\n";
+    if (!pixels && !inspect) return fwrite(header.data(), 1, header.size(), stdout) == header.size() ? 0 : 1;
     if (!preview.start()) return 1;
     ID3D11Texture2D* frame = nullptr;
     int64_t stamp = 0;
@@ -697,8 +723,24 @@ int previewWindow(HWND window, bool pixels) {
     preview.releaseFrame();
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(preview.context()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return 1;
+    if (thumbnailPid) {
+        const double scale = std::min({1.0, 320.0 / w, 180.0 / h});
+        const int tw = std::max(1, int(w * scale)), th = std::max(1, int(h * scale));
+        std::vector<uint32_t> output(tw * th);
+        crop::thumbnail(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch,
+                        {0,0,w,h}, output.data(), tw, th);
+        preview.context()->Unmap(staging.Get(), 0);
+        if (!validWindow(window, thumbnailPid, &bounds) || catalog::excluded(window)) return 1;
+        header = std::to_string(pid) + " " + std::to_string(tw) + " " + std::to_string(th) + "\n";
+        return fwrite(header.data(), 1, header.size(), stdout) == header.size() &&
+            fwrite(output.data(), 4, output.size(), stdout) == output.size() ? 0 : 1;
+    }
+    if (inspect) {
+        header.pop_back();
+        header += " " + crop::layout(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, w, h) + "\n";
+    }
     bool ok = fwrite(header.data(), 1, header.size(), stdout) == header.size();
-    for (int row = 0; row < h && ok; ++row) {
+    for (int row = 0; pixels && row < h && ok; ++row) {
         const auto* bytes = static_cast<const BYTE*>(mapped.pData) + size_t(row) * mapped.RowPitch;
         ok = fwrite(bytes, 4, w, stdout) == size_t(w);
     }
@@ -732,6 +774,18 @@ int wmain(int argc, wchar_t* argv[]) {
         std::cerr << "ERROR: Could not enable per-monitor-v2 DPI awareness" << std::endl;
         return 1;
     }
+    if (argc == 2 && std::wstring(argv[1]) == L"--window-catalog") {
+        std::vector<catalog::Entry> entries;
+        if (!EnumWindows(catalog::collect, reinterpret_cast<LPARAM>(&entries))) return 1;
+        for (const auto& entry : entries) {
+            std::cout << "{\"handle\":\"" << entry.handle << "\",\"pid\":" << entry.pid
+                      << ",\"title\":\"" << jsonEscape(wideToUtf8(entry.title))
+                      << "\",\"app\":\"" << jsonEscape(wideToUtf8(entry.app))
+                      << "\",\"auxiliary\":" << (entry.auxiliary ? "true" : "false")
+                      << ",\"minimized\":" << (entry.minimized ? "true" : "false") << "}\n";
+        }
+        return 0;
+    }
     const HighResolutionTiming highResolutionTiming;
 
     if (argc < 2) {
@@ -741,9 +795,44 @@ int wmain(int argc, wchar_t* argv[]) {
 
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
 
-    if (argc == 3 && (std::wstring(argv[1]) == L"--window-preview" ||
-                      std::wstring(argv[1]) == L"--window-info")) {
-        return previewWindow(parseWindowHandle(wideToUtf8(argv[2])), std::wstring(argv[1]) == L"--window-preview");
+    // Only the explicit picker action restores a window. Enumerating and
+    // reading thumbnails must never change a user's window state.
+    if (argc == 4 && std::wstring(argv[1]) == L"--restore-picker-window") {
+        HWND target = parseWindowHandle(wideToUtf8(argv[2]));
+        wchar_t* end = nullptr;
+        const DWORD pid = wcstoul(argv[3], &end, 10);
+        if (!target || !pid || !end || *end) return 1;
+        const auto matches = [&]() {
+            DWORD current = 0;
+            return GetWindowThreadProcessId(target, &current) && current == pid &&
+                GetAncestor(target, GA_ROOT) == target && !catalog::excluded(target);
+        };
+        if (!matches()) return 1;
+        if (!IsIconic(target)) return 0;
+        if (!ShowWindowAsync(target, SW_SHOWNOACTIVATE)) return 1;
+        for (int i = 0; i < 50; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            if (!matches()) return 1;
+            if (!IsIconic(target)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                return matches() && !IsIconic(target) ? 0 : 1;
+            }
+        }
+        return 1;
+    }
+    if (argc == 4 && std::wstring(argv[1]) == L"--window-thumbnail") {
+        wchar_t* end = nullptr;
+        const DWORD pid = wcstoul(argv[3], &end, 10);
+        if (!pid || !end || *end) return 1;
+        return previewWindow(parseWindowHandle(wideToUtf8(argv[2])), true, false, pid);
+    }
+    if (argc == 3) {
+        const std::wstring mode(argv[1]);
+        if (mode == L"--window-preview" || mode == L"--window-info" ||
+            mode == L"--window-inspect" || mode == L"--window-layout")
+            return previewWindow(parseWindowHandle(wideToUtf8(argv[2])),
+                mode == L"--window-preview" || mode == L"--window-inspect",
+                mode == L"--window-inspect" || mode == L"--window-layout");
     }
     CaptureConfig config;
     if (!parseConfig(wideToUtf8(argv[1]), config)) {
@@ -806,7 +895,7 @@ int wmain(int argc, wchar_t* argv[]) {
     // Declared before the session so it outlives it: the icons come back only
     // once nothing is recording any more.
     DesktopIconCover desktopIconCover;
-    WgcSession session;
+    CaptureSession session;
     HMONITOR capturedMonitor = nullptr;
     if (config.sourceType == "display") {
         HMONITOR monitor = findMonitorForCapture(
@@ -818,7 +907,9 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         capturedMonitor = monitor;
         if (!session.initialize(monitor, config.fps, config.captureCursor)) {
-            std::cerr << "ERROR: Failed to initialize WGC display session" << std::endl;
+            std::cerr << "ERROR: Failed to initialize display capture: Windows Graphics Capture "
+                         "was refused and DXGI Desktop Duplication could not start either"
+                      << std::endl;
             return 1;
         }
         // Before `recording-started`, so the first frame is already clean. A cover
@@ -843,7 +934,7 @@ int wmain(int argc, wchar_t* argv[]) {
         const bool includeSecondaryWindows =
             !windowCrop && readEnvInt("OPENSCREEN_WGC_DISABLE_SECONDARY_WINDOWS", 0) != 1;
         if (!session.initialize(window, config.fps, config.captureCursor, includeSecondaryWindows)) {
-            std::cerr << "ERROR: Failed to initialize WGC window session" << std::endl;
+            std::cerr << "ERROR: Failed to initialize window capture (Windows Graphics Capture)" << std::endl;
             return 1;
         }
     } else {
@@ -851,15 +942,31 @@ int wmain(int argc, wchar_t* argv[]) {
         return 1;
     }
 
-    reportCaptureAdapters(session.device(), capturedMonitor);
+    const std::string captureAdapterName = reportCaptureAdapters(session.device(), capturedMonitor);
+    if (!captureAdapterName.empty() &&
+        ("\n" + config.softwareEncoderAdapters + "\n").find("\n" + captureAdapterName + "\n") !=
+            std::string::npos) {
+        std::cerr << "INFO: The hardware encoder stalled on this adapter before; "
+                  << "using the software encoder." << std::endl;
+        config.preferSoftwareEncoder = true;
+    }
 
-    // WGC owns the captured texture size. Encoding must use that exact size
-    // until a dedicated GPU scaling pass is introduced; CopyResource requires
-    // matching resource dimensions.
+    // Keep display/window crops in source pixels. Only uncropped frames can
+    // use the encoder's whole-frame GPU scaling path.
     const int frameWidth = session.captureWidth();
     const int frameHeight = session.captureHeight();
-    int width = (std::max(2, frameWidth) / 2) * 2;
-    int height = (std::max(2, frameHeight) / 2) * 2;
+    const int captureWidth = (std::max(2, frameWidth) / 2) * 2;
+    const int captureHeight = (std::max(2, frameHeight) / 2) * 2;
+    const FrameSize encodeSize = regionRequested
+        ? FrameSize{ captureWidth, captureHeight }
+        : fitH264FrameSize(captureWidth, captureHeight, config.fps);
+    int width = encodeSize.width;
+    int height = encodeSize.height;
+    if (width != captureWidth || height != captureHeight) {
+        std::cout << "{\"event\":\"encode-size\",\"schemaVersion\":2,\"captureWidth\":" << captureWidth
+                  << ",\"captureHeight\":" << captureHeight << ",\"width\":" << width
+                  << ",\"height\":" << height << "}" << std::endl;
+    }
 
     // The IPC coordinates are already physical pixels. DIP conversion can
     // round the display's far edge outwards and WGC pads odd sizes up to even.
@@ -1112,6 +1219,10 @@ int wmain(int argc, wchar_t* argv[]) {
         !config.preferSoftwareEncoder &&
         !cropApplied &&
         (!config.webcamEnabled || writeSeparateWebcam);
+    if (!cropApplied && (width != captureWidth || height != captureHeight)) {
+        encoderOptions.sourceWidth = captureWidth;
+        encoderOptions.sourceHeight = captureHeight;
+    }
 
     MFEncoder encoder;
     if (cropApplied) {
@@ -1158,6 +1269,8 @@ int wmain(int argc, wchar_t* argv[]) {
         MFEncoderOptions webcamEncoderOptions = encoderOptions;
         webcamEncoderOptions.injectDefaultSinkWriterFailureOnce = false;
         webcamEncoderOptions.useDxgiInput = false;
+        webcamEncoderOptions.sourceWidth = 0;
+        webcamEncoderOptions.sourceHeight = 0;
         // The two-step ladder this replaces topped out at 8 Mbit/s for anything
         // 720p or larger. That was sized for a camera nobody had configured
         // above 640x480; now that the capture runs at the camera's real
@@ -1197,8 +1310,20 @@ int wmain(int argc, wchar_t* argv[]) {
     // OPENSCREEN_WGC_LEGACY_FRAME_CALLBACK=1 reverts to the previously
     // shipped push-based design (frameMutex/frameCv guard the handoff from
     // WGC's own callback thread) as a rollback lever -- see wgc_session.h.
-    const bool legacyFrameCallback = !windowCrop && useLegacyFrameCallback();
+    // The DXGI fallback is pull-only (see capture_session.h), so the legacy
+    // FrameArrived rollback lever only means anything on the WGC backend.
+    const bool legacyFrameCallback = !windowCrop && useLegacyFrameCallback() && !session.usingDxgi();
     CaptureControl control;
+    std::unique_ptr<crop::Monitor> cropMonitor;
+    if (cropApplied && config.monitorCrop) {
+        try {
+            cropMonitor = std::make_unique<crop::Monitor>(control.overlay, control.paused, cropTarget,
+                crop::Box{config.bounds.x, config.bounds.y, session.contentWidth(), session.contentHeight()},
+                crop::Box{cropX, cropY, width, height}, config.cropLayout);
+        } catch (const std::exception&) {
+            std::cerr << "WARNING: Crop monitor unavailable" << std::endl;
+        }
+    }
     std::atomic<bool> firstFrameWritten = false;
     std::atomic<bool> encodeFailed = false;
     // Frames the GPU bridge was too busy to take. Reported at stop rather than
@@ -1378,6 +1503,23 @@ int wmain(int argc, wchar_t* argv[]) {
                                 break;
                             }
                         }
+                        // A display mode change mid-take (resolution, scale)
+                        // hands over frames of a new size. The encoder was set
+                        // up for the first one, and CopyResource between
+                        // mismatched textures is undefined, so end the take
+                        // with a clear error instead of recording garbage.
+                        D3D11_TEXTURE2D_DESC frameDesc{};
+                        D3D11_TEXTURE2D_DESC latestDesc{};
+                        wgcTexture->GetDesc(&frameDesc);
+                        latestFrameTexture->GetDesc(&latestDesc);
+                        if (frameDesc.Width != latestDesc.Width || frameDesc.Height != latestDesc.Height) {
+                            std::cerr << "ERROR: Capture size changed mid-recording (" << latestDesc.Width
+                                      << "x" << latestDesc.Height << " -> " << frameDesc.Width << "x"
+                                      << frameDesc.Height << "); ending the take" << std::endl;
+                            encodeFailed = true;
+                            control.requestStop();
+                            break;
+                        }
                         // The wedge risk this class exists to avoid: this call
                         // can block inside the display driver and never return
                         // (#252, still true of PR #305's DXGI path on some
@@ -1451,6 +1593,7 @@ int wmain(int argc, wchar_t* argv[]) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(testStallReadbackMs));
                 }
                 if (latestFrameTexture) {
+                    if (cropMonitor) cropMonitor->sample(session.context(), latestFrameTexture.Get());
                     // captureVideoSample/captureDxgiSample perform the GPU
                     // readback from latestFrameTexture. On the pull-based
                     // (default) path no lock is needed around it: this thread
@@ -1566,6 +1709,8 @@ int wmain(int argc, wchar_t* argv[]) {
         if (videoWriterThread.joinable()) {
             videoWriterThread.join();
         }
+        // Retire the excluded overlays as soon as frames stop, before MP4 finalization.
+        cropMonitor.reset();
     };
 
     auto startVideoWriter = [&]() {
@@ -1655,6 +1800,8 @@ int wmain(int argc, wchar_t* argv[]) {
         }
     }
 
+    WebcamPreview webcamPreview(webcamCapture, config.webcamEnabled ? utf8ToWide(config.webcamPreviewPath) : L"");
+
     if (!session.start()) {
         webcamCapture.stop();
         microphoneCapture.stop();
@@ -1664,7 +1811,8 @@ int wmain(int argc, wchar_t* argv[]) {
         if (audioMixer) {
             audioMixer->stop();
         }
-        std::cerr << "ERROR: Failed to start WGC session" << std::endl;
+        std::cerr << "ERROR: Failed to start native capture session (" << session.backendName() << ")"
+              << std::endl;
         return 1;
     }
 
@@ -1936,7 +2084,26 @@ int wmain(int argc, wchar_t* argv[]) {
     // means wgcDrained was true above: the branch that was not is a
     // TerminateProcess call, not a fallthrough.
     beginStopStep("encoder-finalize", shutdownBudgetMs);
+    // A hardware encoder that stalled in Finalize() is still inside it on a
+    // detached thread: nothing after this is safe, and waiting out the
+    // watchdog only costs the user time. The event names the adapter so the
+    // app records the next take on the software encoder. Whatever fragments
+    // reached the disk stay there for the app's salvage.
+    auto abandonStalledEncoder = [&](const char* step) {
+        std::cerr << "[stop-timing] step=" << step << " elapsed_ms=" << stopElapsedMs()
+                  << " phase=abandoned reason=hardware-encoder-stalled" << std::endl;
+        std::cout << "{\"event\":\"hardware-encoder-stalled\",\"schemaVersion\":2,\"adapter\":\""
+                  << jsonEscape(captureAdapterName) << "\"}" << std::endl;
+        std::cout << "{\"event\":\"stop-timeout\",\"schemaVersion\":2,\"step\":\"" << step
+                  << "\"}" << std::endl;
+        std::cout.flush();
+        std::cerr.flush();
+        TerminateProcess(GetCurrentProcess(), 3);
+    };
     const bool screenFinalized = encoder.finalize();
+    if (encoder.hardwareEncoderStalled()) {
+        abandonStalledEncoder("encoder-finalize");
+    }
     logStopStep("encoder-finalize");
     if (!screenFinalized) {
         std::cerr << "ERROR: Failed to finalize the recording" << std::endl;
@@ -1972,6 +2139,9 @@ int wmain(int argc, wchar_t* argv[]) {
     if (writeSeparateWebcam) {
         beginStopStep("webcam-encoder-finalize", shutdownBudgetMs);
         webcamFinalized = webcamEncoder.finalize();
+        if (webcamEncoder.hardwareEncoderStalled()) {
+            abandonStalledEncoder("webcam-encoder-finalize");
+        }
         logStopStep("webcam-encoder-finalize");
         if (!webcamFinalized) {
             std::cerr << "ERROR: Failed to finalize the webcam recording" << std::endl;

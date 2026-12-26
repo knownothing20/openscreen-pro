@@ -11,12 +11,10 @@
  * This replaces the hardcoded fixture `timeline()` (A↔B layout animation + 6s zoom schedule)
  * that used to drive the compositor.
  *
- * NOTE (worker): implement `buildSceneDescription` below. Everything else here is the frozen
- * contract — do not change the exported types.
+ * Contract changes must update the mirrored Rust scene and the shared preview/export tests.
  */
 
 import type {
-	CameraFullscreenRegion,
 	Rotation3DPreset,
 	SpeedRegion,
 	WallpaperMotion,
@@ -31,8 +29,11 @@ import {
 	getCaptionSettings,
 	getCaptionTranslations,
 } from "@/lib/ai-edition/captions";
-import { collapseTracksToPills, trackGroupId } from "@/lib/ai-edition/document/audioTracks";
+import { clickSoundForDocument } from "@/lib/ai-edition/clickSound";
+import { clipRotation } from "@/lib/ai-edition/clipRotation";
+import { takesByHeadFragment } from "@/lib/ai-edition/document/audioTracks";
 import { createId } from "@/lib/ai-edition/document/ids";
+import { legacyCameraRegions, materializeLayouts } from "@/lib/ai-edition/document/layout";
 import { isFormatFillActive, pickOutputDims } from "@/lib/ai-edition/document/outputFormat";
 import {
 	type PlaybackSegment,
@@ -42,12 +43,21 @@ import {
 } from "@/lib/ai-edition/document/timeline";
 import { defaultOpeningSequence, type OpeningSequence } from "@/lib/ai-edition/opening/opening";
 import type { AxcutAudioTrack, AxcutClip, AxcutDocument } from "@/lib/ai-edition/schema";
+import {
+	type NativeShaderKeyframe,
+	nativeShaderEffectTrack,
+	nativeShaderEffectValue,
+} from "@/lib/ai-edition/shaderEffects";
 import { getEditorSettings } from "@/lib/ai-edition/store/editorSettings";
 import { assetCameraSource } from "@/lib/ai-edition/timeline/camera";
 import { resolveClipSourceEndSec } from "@/lib/ai-edition/timeline/clipDuration";
-import { removedRawSpans } from "@/lib/ai-edition/timeline/programme-time";
+import { removedHeadSec, removedRawSpans } from "@/lib/ai-edition/timeline/programme-time";
 import { takeProgramme } from "@/lib/ai-edition/timeline/take-programme";
-import { projectRegionsToSource, segmentRawSpanSec } from "@/lib/ai-edition/timeline/timelineMap";
+import {
+	coalesceRegionsForRuler,
+	projectRegionsToSource,
+	segmentRawSpanSec,
+} from "@/lib/ai-edition/timeline/timelineMap";
 import {
 	MAGNIFICATION_REFERENCE_PX,
 	MAX_ZOOM_SCALE,
@@ -55,6 +65,7 @@ import {
 } from "@/lib/ai-edition/timeline/zoom-scale";
 import {
 	computeCompositeLayout,
+	isWebcamBlockLayout,
 	paddedContentSize,
 	type RenderRect,
 	resolveWebcamLayoutPreset,
@@ -63,6 +74,7 @@ import {
 } from "@/lib/compositeLayout";
 import type { CursorKind } from "@/lib/cursor/cursorThemes";
 import { parseCssGradient, resolveLinearGradientAngle } from "@/lib/exporter/gradientParser";
+import { LAYOUT_TRANSITION_SECONDS, type LayoutPreset } from "@/lib/layoutTypes";
 import {
 	type FrameTheme,
 	type RecordingFrame,
@@ -137,6 +149,29 @@ export interface SceneZoomRegion {
 	underTrim?: boolean;
 	/** When true, cursor is hidden during this zoom region. */
 	hideCursor?: boolean;
+}
+
+/** One fragment of a shader effect region (`(document.shaderEffectRanges ?? [])`), projected onto its
+ *  clip's source time like the other regions, with its definition. `scene.rs`
+ *  `SceneShaderEffect` reads it; docs/shader-effects.md, B.5. */
+export interface SceneShaderEffect {
+	startSec: number;
+	endSec: number;
+	clipIndex?: number;
+	/** The WHOLE pill on the programme clock (trims skipped, speed applied): the compositor's
+	 *  `ctx.region` runs across it instead of restarting at each fragment. */
+	programmeStartSec: number;
+	programmeEndSec: number;
+	target: "image" | "text" | "both";
+	contract: number;
+	code: string;
+	params: Array<{ name: string; type: "number" | "toggle" | "color" | "point" }>;
+	/** Every declared parameter, defaults filled in: one float, or 2 (point) or 4 (color). */
+	values: Record<string, number | number[]>;
+	/** Animated parameters: their keyframes, which replace `values` for them. Omitted when none. */
+	animate?: Record<string, NativeShaderKeyframe[]>;
+	/** The file of the image the code reads with `image()`. Omitted when the effect has none. */
+	image?: string;
 }
 
 /** A "Full Camera" timeline region (from `legacyEditor.cameraFullscreenRegions`). Times in seconds. */
@@ -225,6 +260,12 @@ export interface SceneCameraFullscreenRegion {
 	/** See `SceneZoomRegion.underTrim`. Full-Camera needs no extra gate — its envelope is
 	 *  already contained in `[startSec, endSec]` — so this only carries the intent. */
 	underTrim?: boolean;
+	/** A cut (trim or clip boundary) split the region and this piece's start is that cut, not
+	 *  the region's own start: native skips the lead-in so the camera stays full across the
+	 *  cut. Omitted when false. */
+	continuesBefore?: boolean;
+	/** Same at the end: no lead-out at the cut. Omitted when false. */
+	continuesAfter?: boolean;
 }
 
 /** A speed region projected onto each clip's source time. The native compositor matches
@@ -353,7 +394,7 @@ export interface SceneRect {
 
 /** Webcam layout, from the editor settings. */
 export interface SceneLayout {
-	preset: "picture-in-picture" | "dual-frame" | "vertical-stack" | "no-webcam";
+	preset: LayoutPreset;
 	/**
 	 * Webcam size as a fraction (0..1) of the canvas reference dimension, derived from
 	 * `webcamSizeToFraction(settings.webcamSizePreset)`. Matches the web's canonical
@@ -476,6 +517,27 @@ export interface ResolvedClipLayout {
 	screenCover: boolean;
 }
 
+export interface SceneLayoutRegion {
+	/** Index of the clip whose SOURCE clock addresses this passage. */
+	clipIndex: number;
+	/** Source seconds visible after trims; these can be narrower than the original passage. */
+	startSec: number;
+	endSec: number;
+	preset: LayoutPreset;
+	layout: ResolvedClipLayout;
+	webcamReactiveZoom: boolean;
+	/** Previous resolved layout, preset and reactive flag: supplied together or all omitted. */
+	fromLayout?: ResolvedClipLayout;
+	fromPreset?: LayoutPreset;
+	fromWebcamReactiveZoom?: boolean;
+	/** Last contained-layout exit in source seconds. An ongoing zoom keeps that viewport until it settles. */
+	keepScreenClipFromSec?: number;
+	/** Original passage start in source seconds; trimming must not restart its animation. */
+	transitionStartSec: number;
+	/** Duration in source seconds, or 0 without fromLayout (including legacy-camera neighbours). */
+	transitionSec: number;
+}
+
 /** Frame-styling effects, from the editor settings. */
 export interface SceneEffects {
 	/** 0..1 extra inset of the screen (padding). */
@@ -484,6 +546,8 @@ export interface SceneEffects {
 	blur: number;
 	/** 0..1 drop-shadow strength. */
 	shadow: number;
+	/** Camera shadow strength, 0..1; absent payloads retain the historical medium shadow. */
+	webcamShadow?: number;
 	/**
 	 * Roundness slider, as a fraction of a fixed 1080 px reference (`ROUNDNESS_REFERENCE_PX`).
 	 *
@@ -615,6 +679,9 @@ export interface SceneDescription {
 	cameraFullscreenRegions: SceneCameraFullscreenRegion[];
 	cameraMotionRegions: SceneCameraMotionRegion[];
 	screenMotionRegions: SceneScreenMotionRegion[];
+	/** Agent-written shader effects, omitted when there are none. */
+	shaderEffects?: SceneShaderEffect[];
+	layoutRegions?: SceneLayoutRegion[];
 	/**
 	 * Speed regions projected onto each clip's source time (one entry per
 	 * source-time span after `projectRegionsToSourceTime`). Empty when none set.
@@ -678,6 +745,20 @@ export interface SceneDescription {
 		kind: AxcutAudioTrack["kind"];
 	}>;
 	/**
+	 * The "mouse clicks" toggle (see `src/lib/ai-edition/clickSound.ts`): the recorded clicks as
+	 * hits placed on the OUTPUT programme, summed by `audio::mix_click_hits`. Omitted when the
+	 * sound is off, the take has no clicks, or the cues have not been read yet.
+	 *
+	 * Not entries of `audioTracks`. An imported track is placed and never stretched, so a click
+	 * bed baked into one file falls behind every click past a speed region; these hits go through
+	 * the same `projectRawTimelineSecToPlayback` imported audio tracks are laid out with.
+	 */
+	clickSound?: {
+		downPath: string;
+		upPath: string;
+		hits: Array<{ timeSec: number; gain: number; release: boolean }>;
+	};
+	/**
 	 * Per-clip screen crop (fractions of the frame), or null for the identity
 	 * (full-frame) crop. One entry per clip in the same order as `clips`, so a
 	 * clip that owns its own cropRegion is rendered with that crop and a clip
@@ -685,6 +766,11 @@ export interface SceneDescription {
 	 * `crop` field, which lost per-clip crops on multi-clip documents.
 	 */
 	cropByClip: Array<{ x: number; y: number; width: number; height: number } | null>;
+	/**
+	 * Half turn of each clip's main picture, same order as `clips`. 0 = upright. The
+	 * compositor turns the screen layer; crop, cursor and zoom stay in their own spaces.
+	 */
+	rotationByClip: Array<0 | 180>;
 	/** Output frame. `fps` null = use the first clip's source fps. */
 	output: { width: number; height: number; fps: number | null };
 	/**
@@ -701,6 +787,7 @@ export interface SceneDescription {
 	openingStickers: string[];
 	/** Webcam background effect. Omitted when the mode is "none". */
 	webcamEffect?: SceneWebcamEffect;
+	webcamTone?: number[];
 }
 
 /**
@@ -793,6 +880,41 @@ export function resolveVisibleClips(document: AxcutDocument): PlaybackSegment[] 
 	return resolvePlaybackSegments(document.timeline.clips, document.timeline.trimRanges)
 		.sort((a, b) => a.timelineStartSec - b.timelineStartSec)
 		.filter((clip) => clipAssetIsResolvable(clip, assetById));
+}
+
+/**
+ * The clip list a native export renders: the trim-narrowed visible clips, mapped onto the native
+ * multiclip contract. `openscreen export` and getFrames share it, beside `buildSceneDescription`
+ * so that the clip stream and the scene agree.
+ * ponytail: the Export dialog keeps an identical copy, which its tests' module mocks rely on.
+ */
+export function buildNativeClipList(document: AxcutDocument): CompositorClipInput[] {
+	const assetById = new Map(document.assets.map((a) => [a.id, a]));
+	const hasAudio = !getEditorSettings(document).recordingMuted;
+	return resolveVisibleClips(document).flatMap((clip) => {
+		const asset = assetById.get(clip.assetId);
+		if (!asset?.originalPath) {
+			return [];
+		}
+		const camera = assetCameraSource(asset);
+		// sourceEndSec is optional in the schema (unknown until probed) — fall back through
+		// the single canonical precedence used by every consumer (clip.probe → asset.duration
+		// → timeline-length guess). See `resolveClipSourceEndSec` for the full order.
+		const sourceEndSec = resolveClipSourceEndSec(clip, asset);
+		// ponytail: `hasAudio` stays optimistic for the same reason as in
+		// `buildSceneDescription` — nothing populates `asset.audio` yet, and the
+		// native side degrades cleanly on a stream-less file.
+		return [
+			{
+				screenPath: asset.originalPath,
+				webcamPath: camera.path,
+				sourceStartSec: clip.sourceStartSec,
+				sourceEndSec,
+				webcamOffsetSec: camera.offsetSec,
+				hasAudio,
+			},
+		];
+	});
 }
 
 /** A clip's screen source size in pixels: its recording × its crop (see `screenSourceSizeOf`). */
@@ -1092,11 +1214,14 @@ function rippleColour(hex: string): [number, number, number, number] {
 	return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, 1];
 }
 
+/** Serialize a document into a {@link SceneDescription}. No per-frame math; the one side effect is
+ *  handing the click cues to the preview, which has no document of its own to read them from. */
 export function buildSceneDescription(
 	document: AxcutDocument,
 	webcamSourceSize: { width: number; height: number } | null = null,
 ): SceneDescription {
 	const settings = getEditorSettings(document);
+	const { fill, soften, warmth, saturation } = settings.webcamTone;
 
 	const assetById = new Map(document.assets.map((a) => [a.id, a]));
 	// Timeline audio tracks (issue #350) → the compositor's mix list.
@@ -1128,17 +1253,22 @@ export function buildSceneDescription(
 	// question, and it does not depend on the track.
 	// Placed once: the projection below counts them, so a track after a pause lands where
 	const removed = removedRawSpans(projectedClips, document.timeline.trimRanges);
-	// The take's pills, keyed by group. A voiceover is walked ONCE per pill and never per
-	// stored fragment: the document keeps one fragment per clip a take covers, so walking
-	// them separately would emit overlapping entries and `overlay_track_pcm` sums with `+=`
-	// at an absolute offset — the export would contain the take playing on top of itself.
-	const voiceoverPills = new Map(
-		collapseTracksToPills(document.audioTracks)
-			.filter((pill) => pill.kind === "voiceover" && !pill.loop)
-			.map((pill) => [trackGroupId(pill), pill]),
-	);
-	const audioTracks = document.audioTracks.flatMap((track) => {
-		if (track.muted) return [];
+	// Every take is mixed ONCE, from its head fragment, as its whole pill — never per stored
+	// fragment. The document keeps one fragment per clip a take covers: a voiceover walked per
+	// fragment would play on top of itself (`overlay_track_pcm` sums with `+=`), and a bed laid
+	// per fragment, each at its projected head with its ruler-advanced offset, went silent at the
+	// end of a slowed clip and came back late (see `takesByHeadFragment`).
+	const takes = takesByHeadFragment(document.audioTracks);
+	// Click hits for the "mouse clicks" toggle, placed on the programme this export assembles.
+	// Synchronous: the cues were read from the take's sidecar when the sound was switched on.
+	// Its row lives under "Show cursor", like the click impact: a hidden cursor makes no sound.
+	const clickSound = clickSoundForDocument(document, {
+		clickSound: settings.cursorShow && settings.cursor.clickSound,
+		clickSoundGainDb: settings.cursor.clickSoundGainDb,
+	});
+	const audioTracks = document.audioTracks.flatMap((fragment) => {
+		const track = takes.get(fragment.id);
+		if (!track || track.muted) return [];
 		const asset = assetById.get(track.assetId);
 		if (!asset?.originalPath) return [];
 		const sourceDurationSec = asset.durationSec ?? track.durationSec;
@@ -1162,7 +1292,7 @@ export function buildSceneDescription(
 			projectRawTimelineSecToPlayback(
 				projectedClips,
 				document.timeline.trimRanges,
-				track.endMs / 1000,
+				(track.endMs + (track.kind === "music" ? (track.endOverflowMs ?? 0) : 0)) / 1000,
 			) -
 			projectRawTimelineSecToPlayback(
 				projectedClips,
@@ -1194,17 +1324,12 @@ export function buildSceneDescription(
 		// #560 refuses that combination outright, and inventing semantics for something
 		// about to be banned would be the worse answer.
 		if (track.kind === "voiceover" && !track.loop) {
-			const groupId = trackGroupId(track);
-			const pill = voiceoverPills.get(groupId);
-			// Emitted from the group's HEAD fragment only — every other fragment of the same
-			// take is already covered by the pill's own walk.
-			if (!pill || pill.id !== track.id) return [];
-			const rawSpanSec = Math.max(0, pill.endMs / 1000 - pill.startMs / 1000);
+			const rawSpanSec = Math.max(0, track.endMs / 1000 - track.startMs / 1000);
 			// Unprobed assets have no real duration to cap with; the RAW span is how much
 			// file the take covers, which is the honest fallback once the cuts are taken out.
 			const voWindowSec =
 				sourceDurationSec > 0 ? Math.max(0, sourceDurationSec - offsetSec) : rawSpanSec;
-			const kept = takeProgramme(pill, removed)
+			const kept = takeProgramme(track, removed)
 				.filter((piece) => piece.kind === "play")
 				.map((piece) => ({
 					...base,
@@ -1219,39 +1344,58 @@ export function buildSceneDescription(
 				}))
 				.filter((entry) => entry.trimEndSec > entry.trimStartSec);
 			// The fades belong to the TAKE's edges, not to every piece a cut left behind.
-			return kept.map((entry, i) => ({
-				...entry,
-				fadeInSec: i === 0 ? base.fadeInSec : 0,
-				fadeOutSec: i === kept.length - 1 ? base.fadeOutSec : 0,
-			}));
+			return kept.map((entry, i) => {
+				// A piece plays at 1x, but its head and the next one's are projected through the
+				// speed regions: a sped-up stretch between them leaves the piece longer than the
+				// output gap, so it would still be playing when the next one starts (#1283). It
+				// stops where the next piece begins.
+				const next = kept[i + 1];
+				const trimEndSec = next
+					? Math.min(entry.trimEndSec, entry.trimStartSec + next.startSec - entry.startSec)
+					: entry.trimEndSec;
+				return {
+					...entry,
+					trimEndSec,
+					fadeInSec: i === 0 ? base.fadeInSec : 0,
+					fadeOutSec: i === kept.length - 1 ? base.fadeOutSec : 0,
+				};
+			});
 		}
+		// A bed whose head sits under a cut loses that head with the video (#1522); the
+		// preview applies the same skip in `resolveTimelineAudioPlayback`.
+		const headSec = removedHeadSec(removed, track.startMs / 1000);
 		if (!track.loop) {
+			const fromSec = offsetSec + headSec;
+			const leftSec = sourceDurationSec > 0 ? windowSec - headSec : windowSec;
+			if (leftSec <= 0) return [];
 			return [
 				{
 					...base,
 					startSec,
-					trimStartSec: offsetSec,
+					trimStartSec: fromSec,
 					// Always concrete: the compositor preallocates its decode window
 					// from it. Whichever runs out first — the span or the file.
-					trimEndSec: offsetSec + Math.min(windowSec, spanSec),
+					trimEndSec: fromSec + Math.min(leftSec, spanSec),
 				},
 			];
 		}
 		// A looping track is one mix entry per repeat: the mixer overlays entries
-		// independently, so the repeats are just more of them. The last one is cut
-		// short wherever the span ends.
+		// independently, so the repeats are just more of them. The first one starts at
+		// the phase the cut head left, the last one is cut short wherever the span ends.
 		const entries = [];
-		for (let played = 0; played < spanSec && entries.length < 1000; played += windowSec) {
-			const thisSec = Math.min(windowSec, spanSec - played);
+		for (let played = 0; played < spanSec && entries.length < 1000; ) {
+			const phaseSec = played === 0 ? headSec % windowSec : 0;
+			const thisSec = Math.min(windowSec - phaseSec, spanSec - played);
 			entries.push({
 				...base,
 				startSec: startSec + played,
-				trimStartSec: offsetSec,
-				trimEndSec: offsetSec + thisSec,
+				trimStartSec: offsetSec + phaseSec,
+				trimEndSec: offsetSec + phaseSec + thisSec,
 				// The fades belong to the track's edges, not to every repeat.
 				fadeInSec: played === 0 ? base.fadeInSec : 0,
 				fadeOutSec: played + thisSec >= spanSec ? base.fadeOutSec : 0,
 			});
+			played += thisSec;
 		}
 		return entries;
 	});
@@ -1274,7 +1418,8 @@ export function buildSceneDescription(
 				sourceStartSec: clip.sourceStartSec,
 				sourceEndSec: resolveClipSourceEndSec(clip, asset),
 				webcamOffsetSec: camera.offsetSec,
-				hasAudio: true,
+				// A muted recording leaves its own sound out; the added tracks still mix (#1104).
+				hasAudio: !settings.recordingMuted,
 				// A held segment has an empty source window and exists only for the frames it
 				// holds; every other clip holds nothing.
 			},
@@ -1300,6 +1445,7 @@ export function buildSceneDescription(
 			};
 		},
 	);
+	const rotationByClip = visibleClips.map((clip) => clipRotation(clip));
 
 	// Zoom + Full Camera + speed regions are authored in RAW virtual (timeline) ms
 	// in the document — the ruler where trims still occupy their space — but the
@@ -1364,9 +1510,7 @@ export function buildSceneDescription(
 		() => createId("ann"),
 	);
 	const projectedCameraFullscreenRegions = projectRegionsToSource(
-		((document.legacyEditor as Record<string, unknown> | null)?.cameraFullscreenRegions as
-			| CameraFullscreenRegion[]
-			| undefined) ?? [],
+		legacyCameraRegions(document),
 		visibleClips,
 		document.timeline.clips,
 		() => createId("camfull"),
@@ -1396,6 +1540,72 @@ export function buildSceneDescription(
 		document.timeline.clips,
 		() => createId("speed"),
 	);
+
+	// Shader effects: projected like the zooms, and each fragment told where its WHOLE pill sits
+	// on the programme clock, through the same projection the exporter plays the timeline with
+	// (trims skipped, speed applied). A pill cut by a trim or a clip boundary keeps one progress.
+	const effectsById = new Map((document.shaderEffects ?? []).map((effect) => [effect.id, effect]));
+	const programmeSec = (rawSec: number) =>
+		projectRawTimelineSecToPlayback(
+			projectedClips,
+			document.timeline.trimRanges,
+			rawSec,
+			rawSpeedRegions,
+		);
+	const pillSpanById = new Map<string, { programmeStartSec: number; programmeEndSec: number }>();
+	for (const pill of coalesceRegionsForRuler(document.shaderEffectRanges ?? [])) {
+		const span = {
+			programmeStartSec: programmeSec(pill.start),
+			programmeEndSec: programmeSec(pill.end),
+		};
+		for (const id of pill.ids) pillSpanById.set(id, span);
+	}
+	const projectedShaderEffects = projectRegionsToSource(
+		(document.shaderEffectRanges ?? []).map((range) => ({
+			...range,
+			...pillSpanById.get(range.id),
+		})),
+		visibleClips,
+		document.timeline.clips,
+		() => createId("fxr"),
+	);
+	const sceneShaderEffects: SceneShaderEffect[] = projectedShaderEffects.flatMap((region) => {
+		const effect = effectsById.get(region.effectId);
+		if (!effect) return [];
+		const animate = Object.fromEntries(
+			effect.params.flatMap((param) => {
+				// A list, not whatever the key reads: a parameter named like an Object member
+				// (`constructor`) would otherwise read the prototype's.
+				const track = region.animate?.[param.name];
+				return Array.isArray(track) && track.length > 0
+					? [[param.name, nativeShaderEffectTrack(param, track)]]
+					: [];
+			}),
+		);
+		return [
+			{
+				startSec: region.startMs / 1000,
+				endSec: region.endMs / 1000,
+				clipIndex: region.clipIndex,
+				programmeStartSec: region.programmeStartSec ?? region.startMs / 1000,
+				programmeEndSec: region.programmeEndSec ?? region.endMs / 1000,
+				target: region.target,
+				contract: effect.contract,
+				code: effect.code,
+				params: effect.params.map(({ name, type }) => ({ name, type })),
+				values: Object.fromEntries(
+					effect.params.map((param) => [
+						param.name,
+						nativeShaderEffectValue(param, region.values[param.name]),
+					]),
+				),
+				// Left out when empty: a project without animation sends today's scene byte for byte.
+				...(Object.keys(animate).length > 0 ? { animate } : {}),
+				// The same for an effect with no image, which is most of them.
+				...(effect.image ? { image: effect.image.path } : {}),
+			},
+		];
+	});
 
 	// Webcam rect, single source of truth between preview & native :
 	// on résout le rect AVEC LA MÊME maths que `PreviewCanvas.computeCompositeLayout` et on
@@ -1472,8 +1682,9 @@ export function buildSceneDescription(
 		screenSize: { width: number; height: number },
 		hasCamera: boolean,
 		camSize: { width: number; height: number },
+		requestedPreset: LayoutPreset = settings.webcamLayoutPreset,
 	) => {
-		const preset = resolveWebcamLayoutPreset(settings.webcamLayoutPreset, hasCamera);
+		const preset = resolveWebcamLayoutPreset(requestedPreset, hasCamera);
 		return computeCompositeLayout({
 			canvasSize: outputDims,
 			maxContentSize,
@@ -1521,6 +1732,82 @@ export function buildSceneDescription(
 			layoutForClip(screenSourceSizeOf(clip, index), clipHasCamera(clip), webcamSourceSizeOf(clip)),
 		),
 	);
+	const storedLayouts = materializeLayouts(document);
+	const projectedLayouts = document.layoutRegions?.length
+		? projectRegionsToSource(storedLayouts, visibleClips, document.timeline.clips, () =>
+				createId("layout"),
+			)
+		: [];
+	const layoutRegions: SceneLayoutRegion[] = projectedLayouts.flatMap((region) => {
+		if (region.clipIndex === undefined) return [];
+		const clipIndex = region.clipIndex;
+		const clip = visibleClips[clipIndex];
+		if (!clip) return [];
+		const requested = region.legacyCamera?.basePreset ?? region.preset;
+		const hasCamera = clipHasCamera(clip);
+		const preset = resolveWebcamLayoutPreset(requested, hasCamera);
+		const resolve = (p: LayoutPreset) =>
+			resolvedLayoutOf(
+				layoutForClip(screenSourceSizeOf(clip, clipIndex), hasCamera, webcamSourceSizeOf(clip), p),
+			);
+		const layout = resolve(preset);
+		if (!layout) return [];
+		const previous = storedLayouts.find(
+			(r) =>
+				r.clipId === region.clipId &&
+				r.sourceEndSec !== undefined &&
+				region.sourceStartSec !== undefined &&
+				Math.abs(r.sourceEndSec - region.sourceStartSec) < 0.001,
+		);
+		const fromLayout =
+			!region.legacyCamera && previous && !previous.legacyCamera ? resolve(previous.preset) : null;
+		// Carry this history through later free passages and trim projections. Native can
+		// then keep a zoom already in flight inside its viewport, without constraining a new one.
+		const keepScreenClipFromSec = storedLayouts.reduce<number | undefined>((last, candidate) => {
+			if (
+				candidate.clipId !== region.clipId ||
+				candidate.sourceEndSec === undefined ||
+				region.sourceStartSec === undefined ||
+				candidate.sourceEndSec > region.sourceStartSec + 0.0001 ||
+				!(
+					formatFill ||
+					(hasCamera && isWebcamBlockLayout(candidate.legacyCamera?.basePreset ?? candidate.preset))
+				)
+			)
+				return last;
+			return Math.max(last ?? -Infinity, candidate.sourceEndSec);
+		}, undefined);
+		return [
+			{
+				clipIndex: region.clipIndex,
+				startSec: region.startMs / 1000,
+				endSec: region.endMs / 1000,
+				preset,
+				layout,
+				webcamReactiveZoom: resolveWebcamReactiveZoom(preset, settings.webcamReactiveZoom),
+				...(keepScreenClipFromSec === undefined ? {} : { keepScreenClipFromSec }),
+				...(fromLayout && previous
+					? {
+							fromLayout,
+							fromPreset: resolveWebcamLayoutPreset(previous.preset, hasCamera),
+							fromWebcamReactiveZoom: resolveWebcamReactiveZoom(
+								previous.preset,
+								settings.webcamReactiveZoom,
+							),
+						}
+					: {}),
+				transitionStartSec: region.sourceStartSec ?? region.startMs / 1000,
+				transitionSec: fromLayout
+					? Math.min(
+							LAYOUT_TRANSITION_SECONDS,
+							((region.sourceEndSec ?? region.endMs / 1000) -
+								(region.sourceStartSec ?? region.startMs / 1000)) /
+								2,
+						)
+					: 0,
+			},
+		];
+	});
 	// Scalar fields stay the FIRST clip's layout: they are the fallback for a payload
 	// without `layoutByClip`, and the value native starts from before any clip is active.
 	const computedLayout = visibleClips[0]
@@ -1545,6 +1832,7 @@ export function buildSceneDescription(
 
 	return {
 		clips,
+		...(layoutRegions.length ? { layoutRegions } : {}),
 		layout: {
 			preset: settings.webcamLayoutPreset,
 			// web-consistent 0..1 fraction of the canvas reference dimension
@@ -1585,6 +1873,7 @@ export function buildSceneDescription(
 			padding: settings.padding / 100,
 			blur: settings.backgroundBlur,
 			shadow: settings.shadowIntensity,
+			webcamShadow: settings.webcamShadowIntensity,
 			// The slider is in pixels of a 1080 reference, whatever the source resolution —
 			// see `roundnessFrac`. No padding and no frame: the footage meets the scene's edges,
 			// with no background to round against, so the corners go square and the stored value
@@ -1627,6 +1916,7 @@ export function buildSceneDescription(
 			gainDb: settings.audioGainDb,
 		},
 		audioTracks,
+		...(clickSound ? { clickSound } : {}),
 		background: sceneBackground(settings.wallpaper, settings.wallpaperMotion),
 		zoomRegions: projectedZoomRegions.map((region) => ({
 			id: region.id,
@@ -1778,6 +2068,8 @@ export function buildSceneDescription(
 			endSec: region.endMs / 1000,
 			clipIndex: region.clipIndex,
 			...(region.underTrim ? { underTrim: true } : {}),
+			...(region.continuesBefore ? { continuesBefore: true } : {}),
+			...(region.continuesAfter ? { continuesAfter: true } : {}),
 		})),
 		cameraMotionRegions: projectedCameraMotionRegions.map((region) => {
 			const clip = document.timeline.clips[region.clipIndex ?? -1];
@@ -1864,6 +2156,8 @@ export function buildSceneDescription(
 				clipIndex: region.clipIndex,
 			})),
 		cropByClip,
+		rotationByClip,
+		...(sceneShaderEffects.length > 0 ? { shaderEffects: sceneShaderEffects } : {}),
 		output: { ...pickOutputDims(document, settings.aspectRatio), fps: null },
 		// Opening Motion — the GLOBAL entrance of the whole programme. Always sent, unlike
 		// `webcamEffect` below: it is one small object with a boolean that turns it off, and
@@ -1889,6 +2183,9 @@ export function buildSceneDescription(
 		),
 		// Omitted rather than sent as `{mode:"none"}`: the Rust side defaults the field, and
 		// every project without a webcam effect would otherwise carry it for nothing.
+		...(fill || soften || warmth || saturation
+			? { webcamTone: [fill, soften, warmth, saturation] }
+			: {}),
 		...(settings.webcamBackgroundMode !== "none"
 			? {
 					webcamEffect: {

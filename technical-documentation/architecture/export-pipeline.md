@@ -12,9 +12,13 @@ leave the native process. Performance numbers, the bench, and the rejected
 alternatives that drove the design live in
 [engineering/rendering-performance.md](../engineering/rendering-performance.md).
 
-GIF is out of scope here: it has no native encoder yet, so it keeps its own
-dedicated code path in `src/lib/exporter/gifExporter.ts` — the one format
-the document adapter still renders in the renderer.
+GIF also uses the native compositor. `ExportDialog` calls `exportGifNative`
+in [`compositorViewClient.ts`](../../src/native/compositorViewClient.ts), then
+`compositorViewService.exportGif` forwards the clips, scene and export settings
+to the addon's `exportGif`. The Rust
+[`gif_export.rs`](../../crates/compositor/src/gif_export.rs) walks the same
+composited timeline as MP4, then encodes the rendered frames as GIF. The
+renderer watches progress for both formats; it no longer renders GIF frames.
 
 ```mermaid
 flowchart LR
@@ -28,6 +32,8 @@ flowchart LR
 ```
 
 ## Segment loop
+
+The walk itself is `walk_composited_timeline` ([`timeline_walk.rs`](../../crates/compositor/src/timeline_walk.rs)), shared by the MP4 and GIF exports. A third caller renders chosen frames without an export: `render_frames`, behind the addon's `renderFrames`, which MCP `getFrames` uses when a project has no current export. It walks the same timeline and composes only the frames asked for. The decoders skip the rest and catch up with a keyframe seek, which never changes the source frame shown (see [docs/shader-effects.md](../../docs/shader-effects.md), E.4).
 
 The renderer hands the addon `exportMulti(clips, outPath, sceneJson, params)`
 through `compositorViewService.exportMulti`
@@ -110,6 +116,71 @@ and **one** encoder + muxer pair:
   table, asserted by `outputFrameCount.test.ts` and by
   `speed_segments_match_the_exporter_frame_totals`.
 
+- **One frame grid for the whole timeline.** Frame `k` sits at programme
+  time `k / fps`, and each span (a stretch of one clip at one speed)
+  emits the grid frames that fall inside it, carrying the programme time
+  across trims and clip junctions. An export of *P* programme seconds is
+  therefore `⌈(P − 1 ms) × fps⌉` frames, however many spans it has. Each
+  span used to round its own count up instead, which added up to a frame
+  per span: +7 frames on a 14-span timeline. Audio is stretched to each
+  span's frame count, so it follows the same grid.
+
+- **Cancel stops between frames, and only a finished file is published.**
+  The dialog's Cancel reaches the same `ExportControl` the GIF export uses
+  ([`export_control.rs`](../../crates/compositor/src/export_control.rs)),
+  which `run_composited_multi_cancellable` checks before every frame. The
+  MP4 is muxed into a staged file beside the destination, named with the
+  destination's extension because ffmpeg picks the container from it, and
+  renamed over the destination only once the trailer is written. A
+  cancelled or failed run deletes the staged file and leaves an existing
+  destination untouched. Guards close the muxer on every exit, which
+  Windows requires: it refuses to delete a file ffmpeg still holds open.
+  Audio jobs already in flight are joined, so a cancel settles once they
+  finish.
+
+- **An unreadable camera must not silently remove a clip.** If the camera ends
+  more than 0.5 seconds before the clip starts, or cannot produce a frame
+  within 0.5 seconds of its requested start offset in either direction (including
+  a seek landing on a future frame across a gap), the shared MP4/GIF timeline walk fails with the clip number and a
+  camera-specific explanation. A request before a non-zero first-frame timestamp
+  still holds that first frame; this valid stream origin is distinguished from
+  an interior gap by seeking the actual first frame only on the distant-future
+  fallback path. Decoder timestamps and the normal seek path are unchanged. This also covers browser recordings whose
+  declared container duration outlasts their actual video frames. The user can
+  re-record the camera or remove its track explicitly; the exporter does not
+  discard it automatically. A walk producing no video frames is an error,
+  never a successful empty file. These errors discard the staged output and
+  preserve an existing destination, including when earlier clips rendered
+  successfully. Frame inspection (`renderFrames`) may still return an empty
+  selection when the requested frame indices are outside the timeline. It stops
+  before opening subsequent clips once its requested frame range is exhausted,
+  so an unrelated later camera cannot fail an already completed selection. Both
+  export and frame inspection hold the last video frame when entering a clip
+  within the 0.5-second tail margin (audio can outlast video). Clips starting
+  beyond their declared end within this margin retain the existing skip
+  behavior; an entirely empty export still fails. Screen-only clips report
+  screen errors, including errors from the stand-in decoder. MP4 export then
+  closes and reopens the staged file and software-decodes until the first
+  displayable video frame before replacing the destination. Discard-marked
+  preroll is decoded to maintain reference state, but discard-marked output
+  frames do not satisfy validation. A single muxed sample or positive render
+  count is not sufficient. Validation errors or cancellation remove the staged
+  file and preserve the destination. This is a first-frame check, not a
+  full-file integrity scan; encoder timing for single-frame files is not repaired.
+
+  User-facing failures travel through the napi task error, the native bridge
+  (which logs the original error and redacts paths), and `NativeBridgeRequestError`
+  to `ExportDialog`. The dialog uses
+  [`exportErrorMessage`](../../src/components/ai-edition/exportError.ts) to present
+  these known frame/source/validation failures through the existing `editor`
+  translations in all supported locales, in both the error panel and notification.
+  Decoder context remains in the main-process log; unknown errors retain their
+  original bridge message. Cancellation still returns to the export options
+  without an error notification. The bridge currently carries error text, so
+  the presentation adapter's contract tests check the native wording as well as
+  localized messages and clip placeholders. Developer-only timeline warnings
+  are not translated.
+
 - **Imported audio tracks** (voiceover / BGM / SFX, issue #350) are mixed
   on top of the assembled programme by `audio.rs::mix_external_tracks`,
   between `assemble_concatenated_pcm` and `finish_audio`. Each track's
@@ -165,7 +236,16 @@ encoder (software VP9 was measured too slow and removed — see
 [native-compositor.md](native-compositor.md#known-gaps)). GIF goes through
 the same addon (`exportGif`, `gif_export.rs`): a median-cut palette per frame,
 mapped with Floyd-Steinberg dithering by default so a gradient wallpaper does
-not break into flat bands.
+not break into flat bands. After the first frame, a frame redraws only the
+rectangle around what changed, with the pixels in it that did not change left
+transparent (the palette's last entry, kept for that). With the dither on, it
+redraws whole 8×8 tiles around what changed, so the error diffusion only runs
+across pixels drawn together. A frame that changed
+nothing is not written: it lengthens the previous frame's delay. So a still
+stretch costs nothing, and dither noise stays inside the area that moved. The
+palette is rebuilt every 30 frames, and at once when most of the picture moves
+(a cut, a zoom), so a new picture is never mapped to the old one's colours; a
+palette that changed redraws the whole frame.
 
 ## Licensing
 

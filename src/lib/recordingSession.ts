@@ -36,6 +36,8 @@ export interface RecordingSession extends ProjectMedia {
 	/** Markers dropped while this take was recording. Absent for a take with none, and for
 	 *  every `.session.json` written before markers existed. */
 	markers?: RecordingMarkerInput[];
+	/** Exact length reported by a native screen recorder when available. */
+	screenDurationMs?: number;
 }
 
 /**
@@ -156,5 +158,15 @@ export function normalizeRecordingSession(candidate: unknown): RecordingSession 
 				? raw.createdAt
 				: Date.now(),
 		...(markers ? { markers } : {}),
+		...(typeof raw.screenDurationMs === "number" &&
+		Number.isFinite(raw.screenDurationMs) &&
+		raw.screenDurationMs > 0
+			? { screenDurationMs: raw.screenDurationMs }
+			: {}),
 	};
 }
+
+/** Internal recorder/editor hand-off, never an MCP server notification. */
+export type RecordingOutcome =
+	| { recordingId: number; status: "ready"; projectId: string }
+	| { recordingId: number; status: "failed" | "cancelled"; message: string };

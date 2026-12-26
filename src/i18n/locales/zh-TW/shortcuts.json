@@ -17,19 +17,19 @@
 	"actions": {
 		"openApp": "開啟應用程式",
 		"addZoom": "新增縮放",
-		"addTrim": "新增剪輯",
-		"splitAtPlayhead": "在播放頭分割",
+		"addTrim": "新增刪減區間",
 		"addSpeed": "新增速度",
 		"addAnnotation": "新增標註",
 		"addAudio": "新增音訊",
 		"addVoiceover": "錄製配音",
 		"addKeyframe": "新增關鍵影格",
-		"addCameraFullscreen": "新增全螢幕攝影機",
-		"addScreenMotion": "新增螢幕運鏡",
+		"addCameraFullscreen": "在此變更版面配置",
 		"deleteSelected": "刪除所選",
 		"playPause": "播放 / 暫停",
 		"copySelected": "複製所選",
 		"paste": "貼上",
+		"addScreenMotion": "新增螢幕運鏡",
+		"splitAtPlayhead": "在播放頭分割",
 		"pasteAttributes": "貼上屬性"
 	},
 	"fixedActions": {

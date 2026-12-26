@@ -17,12 +17,14 @@ import { z } from "zod";
 // Relative, not `@/`: the Electron main bundle imports this module and
 // vite-plugin-electron builds it without the root resolve.alias.
 import { toAspectRatioToken } from "../../../utils/aspectRatioUtils";
+import { LAYOUT_PRESETS } from "../../layoutTypes";
 import { clampToBound } from "../../projectDefaults";
 // Cycle-safe: `document/ids` only pulls `uuid`, and `timeline/timelineMap`'s
 // transitive value-imports (region-ventilation, virtual-preview) import from this
 // module TYPE-ONLY, so requiring them here never re-enters schema at runtime.
 import { parseCameraMotionRegions } from "../cameraMotion/parse";
 import { createId } from "../document/ids";
+import { materializeLayouts } from "../document/layout";
 import { parseOpeningSequence } from "../opening/opening";
 import { parseScreenMotionRegions } from "../screenMotion/parse";
 import { anchorRegionsWithDerivedMs } from "../timeline/timelineMap";
@@ -45,7 +47,9 @@ import { anchorRegionsWithDerivedMs } from "../timeline/timelineMap";
 //   7. v8 — Auto becomes the default AspectRatio. A document that never chose a
 //      ratio stores none and reads the default, so the upgrader pins the one it
 //      has always shown, 16:9. See `upgradeV7DocumentToV8`.
-export const axcutSchemaVersion = 8;
+//   8. v9 — layoutRegions replaces Full Camera with a typed layout partition.
+//      Legacy camera envelopes are migrated once, preserving their original easing.
+export const axcutSchemaVersion = 9;
 
 // ponytail: every region schema shares the same monotonicity rule
 // (end >= start) with the same error shape. Factor the refine so the
@@ -232,6 +236,9 @@ export const clipSchema = z
 		// split produces, so without this a split would be undone by the next clip edit. Optional:
 		// absent everywhere else, so every stored clip reads back unchanged.
 		hardCutAfter: z.boolean().optional(),
+		// Absent means upright. Only a half turn exists; 0 is never stored, so untouched
+		// clips stay lean (same rule as cropRegion).
+		rotation: z.literal(180).optional(),
 	})
 	.refine((data) => data.timelineEndSec >= data.timelineStartSec, {
 		message: "timelineEndSec must be greater than or equal to timelineStartSec",
@@ -398,7 +405,7 @@ export const timelineOperationSchema = z.discriminatedUnion("type", [
 // (AnnotationRegion / ZoomRegion) — duplicated here so the schema package has no
 // dependency on the React editor module.
 
-const blurDataSchema = z
+export const blurDataSchema = z
 	.object({
 		type: z.enum(["blur", "mosaic"]).default("mosaic"),
 		shape: z.enum(["rectangle", "oval", "freehand"]).default("rectangle"),
@@ -411,7 +418,7 @@ const blurDataSchema = z
 	})
 	.optional();
 
-const figureDataSchema = z
+export const figureDataSchema = z
 	.object({
 		arrowDirection: z
 			.enum(["up", "down", "left", "right", "up-right", "up-left", "down-right", "down-left"])
@@ -492,6 +499,7 @@ export const annotationRegionSchema = endGteStart(
 		style: annotationStyleSchema,
 		zIndex: z.number().int().nonnegative(),
 		annotationSource: z.literal("auto-caption").optional(),
+		keyHint: z.literal(true).optional(),
 		figureData: figureDataSchema,
 		blurData: blurDataSchema,
 	}),
@@ -556,6 +564,139 @@ export const zoomRegionSchema = endGteStart(
 	"startMs",
 );
 
+// Agent-written shader effects (docs/shader-effects.md, B). A definition carries the WGSL and its
+// declared parameters; a range poses it on the timeline, clip-anchored like a zoom, with its own
+// parameter values. Additive: a document written before these existed loads unchanged.
+const shaderEffectParamName = z.string().regex(/^[a-z][a-z0-9_]{0,31}$/);
+const shaderEffectColor = z.string().regex(/^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/);
+const shaderEffectPoint = z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1) });
+// Written by the agent, in the user's language, shown as-is: content, not interface copy.
+const shaderEffectLabel = z.string().max(40).default("");
+
+export const shaderEffectParamSchema = z.discriminatedUnion("type", [
+	z.object({
+		type: z.literal("number"),
+		name: shaderEffectParamName,
+		label: shaderEffectLabel,
+		default: z.number(),
+		min: z.number(),
+		max: z.number(),
+	}),
+	z.object({
+		type: z.literal("toggle"),
+		name: shaderEffectParamName,
+		label: shaderEffectLabel,
+		default: z.boolean(),
+	}),
+	z.object({
+		type: z.literal("color"),
+		name: shaderEffectParamName,
+		label: shaderEffectLabel,
+		default: shaderEffectColor,
+	}),
+	z.object({
+		type: z.literal("point"),
+		name: shaderEffectParamName,
+		label: shaderEffectLabel,
+		default: shaderEffectPoint,
+	}),
+]);
+
+export const shaderEffectValueSchema = z.union([
+	z.number(),
+	z.boolean(),
+	shaderEffectColor,
+	shaderEffectPoint,
+]);
+
+// How a parameter moves from one keyframe to the next: a named curve, a cubic-bezier
+// (x1, y1, x2, y2; the x values within 0..1), or a spring. Linear when absent.
+export const shaderEffectEaseSchema = z.union([
+	z.enum(["linear", "hold", "ease-in", "ease-out", "ease-in-out"]),
+	z.tuple([z.number().min(0).max(1), z.number(), z.number().min(0).max(1), z.number()]),
+	z.object({ spring: z.object({ bounce: z.number().min(0).max(0.9) }) }),
+]);
+
+// `atSec` counts from the start of the region's pill, on the clock of `ctx.region.z`.
+export const shaderEffectKeyframeSchema = z.object({
+	atSec: z.number().nonnegative(),
+	value: shaderEffectValueSchema,
+	ease: shaderEffectEaseSchema.optional(),
+});
+
+export const shaderEffectSchema = z
+	.object({
+		id: z.string().min(1),
+		// What the pill shows.
+		name: z.string().min(1).max(60),
+		// For the next agent: what the effect does, in one sentence.
+		description: z.string().max(500).default(""),
+		// The WGSL contract version. Not a literal: a version this build does not know (written by
+		// a newer one) must still load; the compositor leaves its regions undrawn.
+		contract: z.number().int().positive(),
+		code: z.string().min(1).max(65_536),
+		// The `max` here is a technical ceiling, not a budget: see the cost tiers.
+		params: z.array(shaderEffectParamSchema).max(32).default([]),
+		// The one image the code reads with `image(uv)`: OpenScreen's own copy of the file, named
+		// after its content, and its size in pixels. Optional and absent for most effects, so a
+		// document without it parses and saves unchanged.
+		image: z
+			.object({
+				path: z.string().min(1),
+				width: z.number().int().positive(),
+				height: z.number().int().positive(),
+			})
+			.optional(),
+		origin: z.enum(["agent", "user"]).default("agent"),
+		// The compositor's cost estimate, cached when the code was last checked. Derived, never an
+		// input: `frameReads` is `frame()` reads per pixel, `tier` its indicative tier.
+		cost: z
+			.object({
+				tier: z.enum(["light", "medium", "heavy", "very-heavy"]),
+				frameReads: z.number().nonnegative(),
+			})
+			.optional(),
+	})
+	.superRefine((effect, ctx) => {
+		const names = new Set<string>();
+		for (const [index, param] of effect.params.entries()) {
+			if (names.has(param.name)) {
+				ctx.addIssue({
+					code: "custom",
+					message: `parameter "${param.name}" is declared twice`,
+					path: ["params", index],
+				});
+			}
+			names.add(param.name);
+			if (param.type === "number" && !(param.min <= param.default && param.default <= param.max)) {
+				ctx.addIssue({
+					code: "custom",
+					message: `parameter "${param.name}": min ≤ default ≤ max`,
+					path: ["params", index],
+				});
+			}
+		}
+	});
+
+export const shaderEffectRangeSchema = endGteStart(
+	z.object({
+		id: z.string().min(1),
+		startMs: z.number().nonnegative(),
+		endMs: z.number().nonnegative(),
+		...clipAnchorShape,
+		effectId: z.string().min(1),
+		// Only the values that differ from the definition's defaults.
+		values: z.record(z.string(), shaderEffectValueSchema).default({}),
+		// Parameters that follow keyframes over the region instead of a fixed value. Optional and
+		// absent when nothing is animated, so a document without it parses and saves unchanged.
+		animate: z.record(z.string(), z.array(shaderEffectKeyframeSchema).min(1).max(64)).optional(),
+		// What the effect transforms: the picture under the texts, the texts alone, or both.
+		target: z.enum(["image", "text", "both"]).default("image"),
+	}),
+	"endMs",
+	"startMs",
+);
+
 // External audio import (issue #350) — voiceover / BGM / SFX layered over the
 // programme. Unlike zoom/speed/annotation/trim, an audio track is NOT
 // clip-anchored: it floats over the whole timeline, addressed in RAW/document
@@ -587,6 +728,9 @@ export const zoomRegionSchema = endGteStart(
 // (`startMs`..`endMs`) is where it plays, so the tail trim is implied by the
 // span and does not need storing twice. A file longer than its span is cut off
 // at the span unless `loop` is set, in which case it repeats.
+// Music automatically clipped by the programme keeps its unfilmed remainder in
+// `endOverflowMs`, on the last fragment. That remainder still belongs to its
+// requested span and fade envelope; an explicit right-edge trim replaces it.
 //
 // The anchor ventilates one user-visible track into one fragment PER CLIP it
 // covers. Fragments of the same track share `trackId`, and each carries its own
@@ -615,6 +759,9 @@ export const audioTrackSchema = endGteStart(
 		loop: z.boolean().default(false),
 		fadeInMs: z.number().int().nonnegative().default(0),
 		fadeOutMs: z.number().int().nonnegative().default(0),
+		// Music automatically clipped at the programme edge retains its requested tail.
+		// Stored on the last fragment only; choosing a new right edge clears it.
+		endOverflowMs: z.number().int().nonnegative().optional(),
 		muted: z.boolean().default(false),
 		label: z.string().default(""),
 		origin: z.enum(["system", "agent", "user"]).default("user"),
@@ -658,6 +805,32 @@ export const recordingMarkerSchema = z.object({
 	label: z.string().default(""),
 	createdAt: isoDateSchema,
 });
+export const layoutRegionSchema = endGteStart(
+	z.object({
+		id: z.string().min(1),
+		startMs: z.number().nonnegative(),
+		endMs: z.number().nonnegative(),
+		...clipAnchorShape,
+		preset: z.enum(LAYOUT_PRESETS),
+		legacyCamera: z
+			.object({
+				basePreset: z.enum(LAYOUT_PRESETS),
+				envelopes: z.array(
+					endGteStart(
+						z.object({
+							sourceStartSec: z.number().nonnegative(),
+							sourceEndSec: z.number().nonnegative(),
+						}),
+						"sourceEndSec",
+						"sourceStartSec",
+					),
+				),
+			})
+			.optional(),
+	}),
+	"endMs",
+	"startMs",
+);
 
 const documentSchemaShape = z.object({
 	schemaVersion: z.literal(axcutSchemaVersion),
@@ -667,6 +840,9 @@ const documentSchemaShape = z.object({
 		createdAt: isoDateSchema,
 		updatedAt: isoDateSchema,
 		primaryAssetId: z.string().optional(),
+		// Names and terms passed to Whisper as its initial prompt (issue #1023).
+		// Additive, so no schemaVersion bump: an older build drops the key on save.
+		vocabulary: z.string().optional(),
 	}),
 	assets: z.array(assetSchema).default([]),
 	transcript: transcriptSchema.nullable().default(null),
@@ -681,6 +857,11 @@ const documentSchemaShape = z.object({
 	}),
 	annotations: z.array(annotationRegionSchema).default([]),
 	zoomRanges: z.array(zoomRegionSchema).default([]),
+	// Agent-written shader effects (docs/shader-effects.md). Optional rather than defaulted, like
+	// `vocabulary`: a document without effects carries no trace of them, and every reader treats
+	// an absent list as empty. An older build drops both keys when it saves.
+	shaderEffects: z.array(shaderEffectSchema).optional(),
+	shaderEffectRanges: z.array(shaderEffectRangeSchema).optional(),
 	// Imported audio tracks (issue #350). Defaulted so every document written
 	// before this loads unchanged; an older build simply strips the key on save.
 	audioTracks: z.array(audioTrackSchema).default([]),
@@ -711,6 +892,8 @@ const documentSchemaShape = z.object({
 	// it plays on the output clock across cuts, so it carries no clip anchor and never
 	// appears in `cameraMotionRegions` / `screenMotionRegions`.
 	opening: z.unknown().default(null).transform(parseOpeningSequence),
+	// Absent/empty means one global layout; fragments are materialised on first change.
+	layoutRegions: z.array(layoutRegionSchema).optional(),
 	legacyEditor: legacyEditorSchema.nullable().default(null),
 });
 
@@ -1014,6 +1197,28 @@ export function upgradeV7DocumentToV8(raw: unknown): unknown {
  * (`PROJECT_VERSION`) through the `@/` alias, which `vite-plugin-electron` does
  * not configure for the main bundle. Keep this module alias-free.
  */
+export function upgradeV8DocumentToV9(raw: unknown): unknown {
+	if (!raw || typeof raw !== "object") return raw;
+	const doc = raw as AxcutDocument & { schemaVersion: number };
+	if (Number(doc.schemaVersion) !== 8) return raw;
+	const legacy = doc.legacyEditor ?? {};
+	if (!Array.isArray(doc.timeline?.clips)) return { ...doc, schemaVersion: 9 };
+	const { cameraFullscreenRegions, ...appearance } = legacy;
+	return {
+		...doc,
+		schemaVersion: 9,
+		...(Array.isArray(cameraFullscreenRegions) && cameraFullscreenRegions.length
+			? { layoutRegions: materializeLayouts(doc) }
+			: {}),
+		legacyEditor:
+			Array.isArray(doc.layoutRegions) && appearance.aspectRatio == null
+				? { ...appearance, aspectRatio: "16:9" }
+				: doc.legacyEditor == null
+					? null
+					: appearance,
+	};
+}
+
 /**
  * Drop the ghost trims commit `b9e0f1ff` wrote (issue #560).
  *
@@ -1168,13 +1373,15 @@ function readFollowCursorAsAutoOrbit(raw: unknown): unknown {
 }
 
 export function migrateRawDocumentToCurrent(raw: unknown): unknown {
-	return readFollowCursorAsAutoOrbit(
-		raiseInvertedTranscriptEnds(
-			dropAudioAnchoredTrims(
-				liftZoomClickImpact(
-					upgradeV7DocumentToV8(
-						upgradeV6DocumentToV7(
-							upgradeV5DocumentToV6(upgradeV4DocumentToV5(upgradeV3DocumentToV4(raw))),
+	return upgradeV8DocumentToV9(
+		readFollowCursorAsAutoOrbit(
+			raiseInvertedTranscriptEnds(
+				dropAudioAnchoredTrims(
+					liftZoomClickImpact(
+						upgradeV7DocumentToV8(
+							upgradeV6DocumentToV7(
+								upgradeV5DocumentToV6(upgradeV4DocumentToV5(upgradeV3DocumentToV4(raw))),
+							),
 						),
 					),
 				),
@@ -1183,7 +1390,7 @@ export function migrateRawDocumentToCurrent(raw: unknown): unknown {
 	);
 }
 
-// PURE v8 validation. Callers that read a document from disk (or any other
+// PURE v9 validation. Callers that read a document from disk (or any other
 // source that might carry an older `schemaVersion`) MUST run
 // `migrateRawDocumentToCurrent` on the raw value first. The previous
 // implementation wrapped this schema in a `z.preprocess` that re-ran the whole
@@ -1344,6 +1551,11 @@ export type AxcutZoomRegion = z.infer<typeof zoomRegionSchema>;
 export type AxcutCameraTrack = z.infer<typeof cameraTrackSchema>;
 export type AxcutAudioTrack = z.infer<typeof audioTrackSchema>;
 export type AxcutRecordingMarker = z.infer<typeof recordingMarkerSchema>;
+export type AxcutShaderEffect = z.infer<typeof shaderEffectSchema>;
+export type AxcutShaderEffectParam = z.infer<typeof shaderEffectParamSchema>;
+export type AxcutShaderEffectRange = z.infer<typeof shaderEffectRangeSchema>;
+export type AxcutShaderEffectValue = z.infer<typeof shaderEffectValueSchema>;
+export type AxcutShaderEffectKeyframe = z.infer<typeof shaderEffectKeyframeSchema>;
 export type AxcutLegacyEditor = z.infer<typeof legacyEditorSchema>;
 export type AxcutDocument = z.infer<typeof documentSchema>;
 export type AxcutDocumentInput = z.input<typeof documentSchema>;

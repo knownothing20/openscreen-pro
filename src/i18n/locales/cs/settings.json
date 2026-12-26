@@ -378,7 +378,12 @@
 		"done": "Hotovo",
 		"ratio": "Poměr",
 		"cropVideo": "Oříznout video",
-		"lockAspectRatio": "Zamknout poměr stran"
+		"lockAspectRatio": "Zamknout poměr stran",
+		"x": "X (px)",
+		"y": "Y (px)",
+		"width": "Šířka (px)",
+		"height": "Výška (px)",
+		"position": "Poloha a velikost ořezu v pixelech"
 	},
 	"zoom": {
 		"position": {
@@ -415,6 +420,7 @@
 	},
 	"audio": {
 		"outputGain": "Výstupní úroveň",
+		"muteRecording": "Ztlumit nahrávku",
 		"help": "Hlas se automaticky vyrovná na standardní hlasitost. Výstupní úroveň upravte od ní; aplikuje se stejně v náhledu i při exportu.",
 		"reset": "Obnovit zvuk",
 		"title": "Zvuk"
@@ -459,6 +465,9 @@
 		"model3dTip": "Vykreslí výchozí kurzor jako 3D objekt se stínem",
 		"clickImpact": "Odezva kliknutí",
 		"clickImpactTip": "Obrazovka se při každém kliknutí trochu pohne",
+		"clickSound": "Kliknutí myši",
+		"clickSoundTip": "Každé kliknutí je ve videu slyšitelné",
+		"clickSoundVolume": "Hlasitost kliknutí",
 		"help": "Renderování kurzoru ze zaznamenané telemetrie: motiv, velikost, vyhlazení, pohybové rozmazání a zdůraznění odrazu při kliknutí.",
 		"size": "Velikost",
 		"title": "Kurzor",

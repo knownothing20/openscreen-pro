@@ -1,6 +1,7 @@
 {
 	"actions": {
 		"cancel": "الغاء",
+		"tryAgain": "إعادة المحاولة",
 		"save": "حفظ",
 		"delete": "حذف",
 		"close": "اغلاق",
@@ -9,10 +10,9 @@
 		"done": "تم",
 		"open": "فتح",
 		"checkForUpdates": "التحقق من وجود تحديثات",
-		"updateSettings": "إعدادات التحديث",
-		"updateModeNotify": "إشعار عند توفر تحديث",
-		"updateModeDownload": "تنزيل التحديثات تلقائيًا",
-		"updateModeDownloadAndInstall": "تنزيل التحديثات وتثبيتها تلقائيًا",
+		"update": "تحديث",
+		"updateTo": "التحديث إلى {{version}}",
+		"usagePing": "إرسال إحصاء استخدام مجهول الهوية",
 		"viewRelease": "عرض الإصدار",
 		"downloadUpdate": "تنزيل التحديث",
 		"restartNow": "إعادة التشغيل الآن",
@@ -55,11 +55,13 @@
 		"available": "يتوفر OpenScreen {{latestVersion}}. الإصدار المثبت هو {{currentVersion}}.",
 		"current": "OpenScreen محدّث ({{currentVersion}}).",
 		"readyToInstall": "تم تنزيل OpenScreen {{latestVersion}}. أعد التشغيل لإكمال التثبيت.",
-		"downloaded": "تم تنزيل OpenScreen {{latestVersion}}.",
 		"blockedRecording": "أنهِ التسجيل قبل تثبيت التحديث.",
 		"blockedLocation": "انقل OpenScreen إلى مجلد التطبيقات قبل التحديث.",
 		"failed": "تعذّر التحقق من وجود تحديثات.",
 		"downloadFailed": "تعذّر تنزيل التحديث."
+	},
+	"usagePing": {
+		"notSaved": "تعذّر على OpenScreen حفظ هذا الاختيار، لذا لم يتغيّر."
 	},
 	"units": {
 		"pixelsPerSecond": "{{value}} بكسل/ثانية",
@@ -74,5 +76,9 @@
 		"screen": "شاشة",
 		"virtual": "شاشة افتراضية",
 		"unknown": "تسجيل الشاشة"
+	},
+	"presenterOverlay": {
+		"interruptedTitle": "قد يكون تسجيل الكاميرا غير مكتمل",
+		"interruptedDescription": "ربما قاطع تراكب مقدم العرض تسجيل الكاميرا. عطّله وسجّل من جديد."
 	}
 }

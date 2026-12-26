@@ -47,11 +47,20 @@
   // (unknown scene fields are #[serde(default)]) rather than erroring. See the script header
   // and technical-documentation/engineering/build-and-packaging.md.
   "beforePack": "scripts/before-pack.cjs",
+  // Writes app-update.yml into the macOS bundle, which `--mac --dir` never gets (#1431).
+  "afterPack": "scripts/after-pack.cjs",
+  // Standard AppImage updates need .upd_info and a .zsync alongside electron-updater's blockmap.
+  "artifactBuildCompleted": "scripts/appimage-updates.cjs",
+  "afterAllArtifactBuild": "scripts/appimage-updates.cjs",
   "npmRebuild": true,
   // sharp ships ABI-stable (napi) prebuilt binaries with bundled libvips. Building it from source
   // needs a system libvips we don't provide and breaks on CI/local ("vips-cpp.42 not found"), so we
   // let electron-builder use the prebuilt instead of recompiling.
   "buildDependenciesFromSource": false,
+  // The static AppImage runtime does not require libfuse2 on the host.
+  "toolsets": {
+    "appimage": "1.0.3"
+  },
   "compression": "normal",
   // Strip unused Chromium locale pak files (saves ~20 MB). Only package locales supported by OpenScreen.
   // Note: macOS uses underscore variants (e.g. pt_BR.lproj, zh_CN.lproj, zh_TW.lproj), while Windows
@@ -64,9 +73,12 @@
     "cs",
     "de",
     "es",
+    "fa",
     "it",
     "ja",
     "ko",
+    "nl",
+    "pl",
     "pt-BR",
     "pt_BR",
     "ru",
@@ -125,6 +137,14 @@
     {
       "from": "THIRD-PARTY-NOTICES.md",
       "to": "THIRD-PARTY-NOTICES.md"
+    },
+    // The full licence texts of the npm packages Vite bundles and of the crates compiled into
+    // the compositor addon. Generated, not committed: every build:* script and build.yml's
+    // macOS job run `npm run licenses:generate` first. electron-builder only warns about a
+    // missing source here, so scripts/before-pack.cjs is what refuses to package without it.
+    {
+      "from": "build-licenses/THIRD-PARTY-LICENSES.txt",
+      "to": "THIRD-PARTY-LICENSES.txt"
     },
     {
       "from": "LICENSE",
@@ -233,8 +253,9 @@
         // A single-level filter ships a helper that cannot start.
         //
         // The name is `helper-ffmpeg` rather than `ffmpeg` because that shorter
-        // name is taken: fetch-ffmpeg.mjs vendors the static ffmpeg executable
-        // there, and audioPeaks.ts resolves it by that path.
+        // name is taken: `linux-x64/ffmpeg` is the ffmpeg executable (the SDK's
+        // shared CLI, staged by build-linux-pipewire-helper.mjs with its RUNPATH
+        // on helper-ffmpeg/), and audioPeaks.ts resolves it by that path.
         "filter": ["linux-*/**"]
       }
     ]
@@ -395,7 +416,7 @@
       "nsis"
     ],
     "icon": "icons/icons/win/icon.ico",
-    "artifactName": "${productName}.Setup.${version}.${ext}",
+    "artifactName": "${productName}.Setup.${version}-${arch}.${ext}",
     "extraResources": [
       {
         "from": "electron/native/bin",
@@ -440,6 +461,11 @@
     "displayName": "OpenScreen",
     "backgroundColor": "transparent",
     "capabilities": ["runFullTrust", "microphone", "webcam"],
+    // `openscreen` on the PATH (%LOCALAPPDATA%\Microsoft\WindowsApps), so the CLI and
+    // `openscreen mcp` have a path that survives Store updates: the package's own folder
+    // is versioned. An execution alias needs Windows 10 1709 (16299); the app needs 1903.
+    "customExtensionsPath": "build/appx-extensions.xml",
+    "minVersion": "10.0.18362.0",
     // Mirrors SUPPORTED_LOCALES in src/i18n/config.ts. This list is what the Store
     // shows as "supported languages" on the product page and what lets the listing
     // surface in each language's Store search — declaring only en-US/fr-FR advertised
@@ -452,9 +478,12 @@
       "cs",
       "de",
       "es",
+      "fa",
       "it",
       "ja-JP",
       "ko-KR",
+      "nl",
+      "pl",
       "pt-BR",
       "ru",
       "tr",

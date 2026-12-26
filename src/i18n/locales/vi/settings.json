@@ -378,7 +378,12 @@
 		"done": "Hoàn tất",
 		"ratio": "Tỷ lệ",
 		"cropVideo": "Cắt xén video",
-		"lockAspectRatio": "Khóa tỷ lệ khung hình"
+		"lockAspectRatio": "Khóa tỷ lệ khung hình",
+		"x": "X (px)",
+		"y": "Y (px)",
+		"width": "Chiều rộng (px)",
+		"height": "Chiều cao (px)",
+		"position": "Vị trí và kích thước vùng cắt tính bằng pixel"
 	},
 	"zoom": {
 		"position": {
@@ -415,6 +420,7 @@
 	},
 	"audio": {
 		"outputGain": "Mức đầu ra",
+		"muteRecording": "Tắt tiếng bản ghi",
 		"help": "Giọng nói được tự động cân bằng về độ lớn tiêu chuẩn. Hãy điều chỉnh mức đầu ra từ đó; nó được áp dụng giống hệt nhau trong bản xem trước và khi xuất.",
 		"reset": "Đặt lại âm thanh",
 		"title": "Âm thanh"
@@ -459,6 +465,9 @@
 		"model3dTip": "Vẽ con trỏ mặc định thành vật thể 3D có bóng đổ",
 		"clickImpact": "Hiệu ứng nhấp",
 		"clickImpactTip": "Màn hình dịch chuyển nhẹ theo mỗi lần nhấp",
+		"clickSound": "Tiếng nhấp chuột",
+		"clickSoundTip": "Mỗi lần nhấp đều nghe thấy trong video",
+		"clickSoundVolume": "Âm lượng nhấp chuột",
 		"help": "Cách vẽ con trỏ từ dữ liệu đã ghi: chủ đề, kích thước, làm mượt, mờ chuyển động và hiệu ứng nảy khi nhấp.",
 		"size": "Kích thước",
 		"title": "Con trỏ",

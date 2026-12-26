@@ -13,6 +13,11 @@ export interface SpeedRegion {
 	speed: number;
 }
 
+/** How long a span of `spanSec` lasts in the export once played at `speed` (#1511). */
+export function speedOutputSec(spanSec: number, speed: number): number {
+	return spanSec / (Number.isFinite(speed) && speed > 0 ? speed : 1);
+}
+
 export function findActiveSpeedRegion(regions: SpeedRegion[], timeMs: number): SpeedRegion | null {
 	return regions.find((region) => timeMs >= region.startMs && timeMs < region.endMs) ?? null;
 }
@@ -35,4 +40,25 @@ export function screenTimeMs(regions: readonly SpeedRegion[], timeMs: number): n
 		screen -= (Math.min(timeMs, region.endMs) - start) * (1 - 1 / speed);
 	}
 	return screen;
+}
+
+/**
+ * Inverse of `screenTimeMs`: the timeline time shown at screen time `screenMs`. Mirror of
+ * `ScreenClock::source_at` in `crates/compositor/src/regions.rs`.
+ */
+export function timelineTimeMs(regions: readonly SpeedRegion[], screenMs: number): number {
+	let lead = 0;
+	let coveredTo = Number.NEGATIVE_INFINITY;
+	for (const region of [...regions].sort((a, b) => a.startMs - b.startMs)) {
+		const start = Math.max(region.startMs, coveredTo);
+		if (region.endMs <= start) continue;
+		const screenStart = start - lead;
+		if (screenMs <= screenStart) break;
+		coveredTo = region.endMs;
+		const speed = Number.isFinite(region.speed) && region.speed > 0 ? region.speed : 1;
+		const screenEnd = screenStart + (region.endMs - start) / speed;
+		if (screenMs < screenEnd) return start + (screenMs - screenStart) * speed;
+		lead += (region.endMs - start) * (1 - 1 / speed);
+	}
+	return screenMs + lead;
 }

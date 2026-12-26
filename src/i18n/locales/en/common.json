@@ -1,6 +1,7 @@
 {
 	"actions": {
 		"cancel": "Cancel",
+		"tryAgain": "Try Again",
 		"save": "Save",
 		"delete": "Delete",
 		"close": "Close",
@@ -9,10 +10,9 @@
 		"done": "Done",
 		"open": "Open",
 		"checkForUpdates": "Check for Updates",
-		"updateSettings": "Update Settings",
-		"updateModeNotify": "Notify when an update is available",
-		"updateModeDownload": "Download updates automatically",
-		"updateModeDownloadAndInstall": "Download and install updates automatically",
+		"update": "Update",
+		"updateTo": "Update to {{version}}",
+		"usagePing": "Send Anonymous Usage Count",
 		"viewRelease": "View Release",
 		"downloadUpdate": "Download Update",
 		"restartNow": "Restart Now",
@@ -55,11 +55,13 @@
 		"available": "OpenScreen {{latestVersion}} is available. You are using {{currentVersion}}.",
 		"current": "OpenScreen is up to date ({{currentVersion}}).",
 		"readyToInstall": "OpenScreen {{latestVersion}} has been downloaded. Restart to finish installing.",
-		"downloaded": "OpenScreen {{latestVersion}} has been downloaded.",
 		"blockedRecording": "Finish your recording before installing the update.",
 		"blockedLocation": "Move OpenScreen to your Applications folder before updating.",
 		"failed": "Could not check for updates.",
 		"downloadFailed": "Could not download the update."
+	},
+	"usagePing": {
+		"notSaved": "OpenScreen could not save this choice, so it is unchanged."
 	},
 	"units": {
 		"pixelsPerSecond": "{{value}} px/s",
@@ -74,5 +76,9 @@
 		"screen": "Screen",
 		"virtual": "Virtual display",
 		"unknown": "Screen recording"
+	},
+	"presenterOverlay": {
+		"interruptedTitle": "Camera recording may be incomplete",
+		"interruptedDescription": "Presenter Overlay may have interrupted the camera. Turn it off and record again."
 	}
 }

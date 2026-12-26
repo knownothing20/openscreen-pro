@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { AppWindow, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useScopedT } from "@/contexts/I18nContext";
 import type { WindowPreview } from "@/lib/windowRegion";
 import { Button } from "../ui/button";
@@ -6,12 +7,16 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
 import styles from "./SourceSelector.module.css";
 import { WindowCropPicker } from "./WindowCropPicker";
 
-interface DesktopSource {
-	id: string;
-	name: string;
-	thumbnail: string | null;
-	display_id: string;
-	appIcon: string | null;
+type DesktopSource = ProcessedDesktopSource;
+
+function validImage(url: string | null) {
+	return !!url && url !== "data:," && url !== "data:image/png;base64,";
+}
+function labelFor(source: DesktopSource) {
+	const app = source.appName;
+	return app && !source.name.toLowerCase().includes(app.toLowerCase())
+		? app + " · " + source.name
+		: source.name;
 }
 
 export function SourceSelector() {
@@ -31,13 +36,20 @@ export function SourceSelector() {
 			setRegionFailed(true);
 		}
 	};
+	const [tab, setTab] = useState("");
+	const generation = useRef(0);
 	const [sources, setSources] = useState<DesktopSource[]>([]);
-	const [selectedSource, setSelectedSource] = useState<DesktopSource | null>(null);
+	const [selectedId, setSelectedId] = useState<string | null>(null);
+	const selectedSource = sources.find((row) => row.id === selectedId && !row.minimized) ?? null;
+	const [restoring, setRestoring] = useState<string | null>(null);
+	const [restoreError, setRestoreError] = useState<string | null>(null);
 	const [loading, setLoading] = useState(true);
 	const [loadFailed, setLoadFailed] = useState(false);
 
 	const fetchSources = useCallback(async () => {
+		const batch = ++generation.current;
 		setLoading(true);
+		setRestoreError(null);
 		setLoadFailed(false);
 		try {
 			const rawSources = await window.electronAPI.getSources({
@@ -45,28 +57,30 @@ export function SourceSelector() {
 				thumbnailSize: { width: 320, height: 180 },
 				fetchWindowIcons: true,
 			});
+			if (batch !== generation.current) return;
 			setSources(
 				rawSources.map((source) => ({
-					id: source.id,
-					name:
-						source.id.startsWith("window:") && source.name.includes(" — ")
-							? source.name.split(" — ")[1] || source.name
-							: source.name,
-					thumbnail: source.thumbnail,
-					display_id: source.display_id,
-					appIcon: source.appIcon,
+					...source,
+					thumbnail: validImage(source.thumbnail) ? source.thumbnail : null,
+					appIcon: validImage(source.appIcon) ? source.appIcon : null,
 				})),
 			);
-			setSelectedSource((current) =>
-				current && rawSources.some((source) => source.id === current.id) ? current : null,
-			);
+			setTab((current) => {
+				if (!rawSources.length) return "";
+				if (current === "windows" && rawSources.some((source) => source.id.startsWith("window:")))
+					return current;
+				return rawSources.some((source) => source.id.startsWith("screen:")) ? "screens" : "windows";
+			});
+			setRegionFailed(false);
+			setSelectedId(null);
 		} catch (error) {
+			if (batch !== generation.current) return;
 			console.error("Error loading sources:", error);
 			setSources([]);
-			setSelectedSource(null);
+			setSelectedId(null);
 			setLoadFailed(true);
 		} finally {
-			setLoading(false);
+			if (batch === generation.current) setLoading(false);
 		}
 	}, []);
 
@@ -74,11 +88,133 @@ export function SourceSelector() {
 		void fetchSources();
 	}, [fetchSources]);
 
+	const hasNativeWindows = sources.some((item) => typeof item.minimized === "boolean");
+	// The picker can stay open while the user restores a window from the taskbar.
+	// Poll only metadata, never reopen or capture a minimized window automatically.
+	useEffect(() => {
+		const read = window.electronAPI.pickerWindowStates;
+		if (!read || !hasNativeWindows || tab !== "windows" || loading || preview || preparing) return;
+		let cancelled = false,
+			busy = false;
+		const batch = generation.current;
+		const check = async () => {
+			if (cancelled || busy || document.hidden) return;
+			busy = true;
+			try {
+				const states = await read();
+				if (cancelled || batch !== generation.current) return;
+				setSources((rows) => {
+					let changed = false;
+					const next = rows.map((item) => {
+						const minimized = states[item.id];
+						if (typeof minimized !== "boolean" || item.minimized === minimized) return item;
+						changed = true;
+						return {
+							...item,
+							minimized,
+							thumbnail: minimized ? item.thumbnail : null,
+							canRetryThumbnail: !minimized,
+						};
+					});
+					return changed ? next : rows;
+				});
+				setSelectedId((id) => (id && states[id] === true ? null : id));
+				setRestoreError((id) => (id && states[id] === false ? null : id));
+			} catch {
+				/* Keep the last snapshot if a probe times out. */
+			} finally {
+				busy = false;
+			}
+		};
+		const timer = window.setInterval(check, 1600);
+		window.addEventListener("focus", check);
+		void check();
+		return () => {
+			cancelled = true;
+			window.clearInterval(timer);
+			window.removeEventListener("focus", check);
+		};
+	}, [hasNativeWindows, tab, loading, preview, preparing]);
+
+	// Keep the grid interactive while missing thumbnails are recovered, at
+	// most two at a time. A refresh invalidates every outstanding reply.
+	const inFlight = useRef(new Set<string>());
+	useEffect(() => {
+		const read = window.electronAPI.pickerWindowThumbnail;
+		if (tab !== "windows" || !read || loading || preview || preparing) return;
+		const batch = generation.current;
+		for (const source of sources) {
+			if (inFlight.current.size >= 2) break;
+			if (
+				source.thumbnail ||
+				!source.canRetryThumbnail ||
+				source.minimized ||
+				inFlight.current.has(source.id)
+			)
+				continue;
+			inFlight.current.add(source.id);
+			void read(source.id)
+				.catch(() => null)
+				.then((image) => {
+					inFlight.current.delete(source.id);
+					setSources((rows) =>
+						rows.map((item) =>
+							batch === generation.current &&
+							item.id === source.id &&
+							!item.minimized &&
+							!item.thumbnail
+								? { ...item, thumbnail: validImage(image) ? image : null, canRetryThumbnail: false }
+								: item,
+						),
+					);
+				});
+		}
+	}, [sources, tab, loading, preview, preparing]);
+	const onImageError = (source: DesktopSource, key: "thumbnail" | "appIcon") => {
+		setSources((rows) =>
+			rows.map((item) =>
+				item.id === source.id && item[key] === source[key] ? { ...item, [key]: null } : item,
+			),
+		);
+	};
+
 	const screenSources = sources.filter((s) => s.id.startsWith("screen:"));
 	const windowSources = sources.filter((s) => s.id.startsWith("window:"));
 	const hasNoSources = !loading && sources.length === 0;
 
-	const handleSourceSelect = (source: DesktopSource) => setSelectedSource(source);
+	const handleSourceSelect = async (source: DesktopSource) => {
+		if (preparing) return;
+		setRestoreError(null);
+		if (!source.minimized) {
+			setSelectedId(source.id);
+			return;
+		}
+		const batch = generation.current;
+		setSelectedId(null);
+		setPreparing(true);
+		setRestoring(source.id);
+		try {
+			const ok = await window.electronAPI.restorePickerWindow?.(source.id);
+			if (batch !== generation.current) return;
+			if (!ok) {
+				setRestoreError(source.id);
+				return;
+			}
+			setSources((rows) =>
+				rows.map((item) =>
+					item.id === source.id
+						? { ...item, minimized: false, thumbnail: null, canRetryThumbnail: true }
+						: item,
+				),
+			);
+			setSelectedId(source.id);
+		} catch {
+			setRestoreError(source.id);
+		} finally {
+			setRestoring(null);
+			setPreparing(false);
+		}
+	};
 	const handleShare = async () => {
 		if (selectedSource) await window.electronAPI.selectSource(selectedSource);
 	};
@@ -143,6 +279,7 @@ export function SourceSelector() {
 
 	const renderSourceCard = (source: DesktopSource) => {
 		const isSelected = selectedSource?.id === source.id;
+		const label = labelFor(source);
 		const sourceKind = source.id.startsWith("screen:") ? "screen" : "window";
 		return (
 			<button
@@ -151,22 +288,49 @@ export function SourceSelector() {
 				data-testid="source-selector-card"
 				data-source-kind={sourceKind}
 				className={`${styles.sourceCard} ${isSelected ? styles.selected : ""} flex flex-col text-left`}
-				disabled={preparing}
+				title={label}
+				disabled={preparing || (source.minimized && !window.electronAPI.restorePickerWindow)}
+				aria-pressed={isSelected}
 				onClick={() => {
 					setRegionFailed(false);
-					handleSourceSelect(source);
+					void handleSourceSelect(source);
 				}}
 			>
 				<div className={styles.thumb}>
-					<img
-						src={source.thumbnail || ""}
-						alt={source.name}
-						className="w-full h-full object-cover"
-					/>
+					{source.thumbnail ? (
+						<img
+							src={source.thumbnail}
+							alt=""
+							onError={() => onImageError(source, "thumbnail")}
+							className="w-full h-full object-contain"
+						/>
+					) : (
+						<div className="flex h-full flex-col items-center justify-center gap-2 px-2 text-center text-xs text-zinc-400">
+							<AppWindow size={24} aria-hidden="true" />
+							{!source.minimized &&
+								(source.canRetryThumbnail && window.electronAPI.pickerWindowThumbnail
+									? t("sourceSelector.loading")
+									: t("sourceSelector.noThumbnail"))}
+						</div>
+					)}
+					{source.minimized && (
+						<span className={styles.restoreAction}>
+							{restoring === source.id
+								? t("sourceSelector.loading")
+								: restoreError === source.id
+									? t("sourceSelector.restoreWindow")
+									: t("sourceSelector.restorePreview")}
+						</span>
+					)}
 				</div>
-				<div className="flex items-center gap-[7px] px-[11px] py-[9px]">
+				<div className="flex w-full min-w-0 items-center gap-[7px] px-[11px] py-[9px]">
 					{source.appIcon ? (
-						<img src={source.appIcon} alt="" className={styles.icon} />
+						<img
+							src={source.appIcon}
+							onError={() => onImageError(source, "appIcon")}
+							alt=""
+							className={styles.icon}
+						/>
 					) : (
 						<span className={styles.iconFallback}>
 							<svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor">
@@ -174,7 +338,7 @@ export function SourceSelector() {
 							</svg>
 						</span>
 					)}
-					<div className={`${styles.name} truncate`}>{source.name}</div>
+					<div className={`${styles.name} truncate`}>{label}</div>
 				</div>
 			</button>
 		);
@@ -183,11 +347,13 @@ export function SourceSelector() {
 	return (
 		<div className={`h-screen flex flex-col ${styles.glassContainer}`}>
 			<Tabs
-				onValueChange={() => {
-					setSelectedSource(null);
+				value={tab}
+				onValueChange={(next) => {
+					if (preparing) return;
+					setTab(next);
+					setSelectedId(null);
 					setRegionFailed(false);
 				}}
-				defaultValue={screenSources.length === 0 ? "windows" : "screens"}
 				className="flex-1 flex flex-col min-h-0"
 			>
 				<TabsList className="flex items-center gap-1.5 h-auto p-3.5 rounded-none bg-transparent border-b border-[#191d24] flex-shrink-0">
@@ -203,6 +369,16 @@ export function SourceSelector() {
 					>
 						{t("sourceSelector.windows", { count: String(windowSources.length) })}
 					</TabsTrigger>
+					<button
+						type="button"
+						aria-label={tc("actions.reload")}
+						title={tc("actions.reload")}
+						className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-zinc-400 hover:bg-white/10 hover:text-white disabled:opacity-40"
+						disabled={preparing}
+						onClick={() => void fetchSources()}
+					>
+						<RefreshCw size={17} aria-hidden="true" />
+					</button>
 				</TabsList>
 				<div className="flex-1 min-h-0 px-[18px] pt-[18px] pb-1.5">
 					<TabsContent value="screens" className="h-full mt-0">
@@ -216,6 +392,11 @@ export function SourceSelector() {
 						<div
 							className={`grid h-full auto-rows-min grid-cols-2 gap-3.5 overflow-y-auto pr-1.5 ${styles.sourceGridScroll}`}
 						>
+							{windowSources.length === 0 && (
+								<p className="col-span-2 py-10 text-center text-sm text-zinc-400">
+									{t("sourceSelector.noWindows")}
+								</p>
+							)}
 							{windowSources.map(renderSourceCard)}
 						</div>
 					</TabsContent>

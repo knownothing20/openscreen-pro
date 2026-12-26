@@ -22,7 +22,7 @@
 //! sur le même chemin, en lecture seule lui aussi.
 
 use crate::audio::{
-    apply_gain_db, decode_clip_audio, loudness_gain_db, stretch_clip_pcm_by_speed, PlanarPcm,
+    apply_gain_db, conform_owned_clip_pcm, decode_clip_audio, loudness_gain_db, PlanarPcm,
 };
 use crate::regions::SpeedSegment;
 use std::collections::VecDeque;
@@ -54,19 +54,19 @@ pub fn decode_and_stretch_clip_audio(
 ) -> Option<PlanarPcm> {
     match decode_clip_audio(screen_path, source_start_sec, source_end_sec) {
         Ok(Some(pcm)) => {
-            let mut pcm = stretch_clip_pcm_by_speed(&pcm, speed_segments, out_fps);
+            let mut pcm = conform_owned_clip_pcm(pcm, speed_segments, out_fps);
             apply_gain_db(&mut pcm, loudness_gain_db(screen_path));
             Some(pcm)
         }
         Ok(None) => {
             eprintln!(
-                "[pipeline] warning: clip #{clip_index} déclaré audio mais sans flux décodable; silence conservé"
+                "[pipeline] warning: clip #{clip_index} declared audio but has no decodable stream; keeping silence"
             );
             None
         }
         Err(error) => {
             eprintln!(
-                "[pipeline] warning: décodage audio du clip #{clip_index} échoué ({error:#}); silence conservé"
+                "[pipeline] warning: audio decode of clip #{clip_index} failed ({error:#}); keeping silence"
             );
             None
         }
@@ -124,7 +124,7 @@ impl<T: Send + 'static> ClipAudioJobs<T> {
             // Un panic dans un job audio ne doit pas emporter l'export : le clip sort
             // muet, comme il le faisait déjà quand `decode_clip_audio` échouait.
             Err(_) => eprintln!(
-                "[pipeline] warning: le job audio du clip #{clip_index} a paniqué; silence conservé"
+                "[pipeline] warning: the audio job of clip #{clip_index} panicked; keeping silence"
             ),
         }
     }
@@ -146,7 +146,7 @@ impl<T> Drop for ClipAudioJobs<T> {
         for (clip_index, handle) in std::mem::take(&mut self.inflight) {
             if handle.join().is_err() {
                 eprintln!(
-                    "[pipeline] warning: le job audio du clip #{clip_index} a paniqué pendant l'abandon de l'export"
+                    "[pipeline] warning: the audio job of clip #{clip_index} panicked while the export was aborted"
                 );
             }
         }

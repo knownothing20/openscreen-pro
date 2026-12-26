@@ -58,6 +58,13 @@ vi.mock("@/lib/ai-edition/store/useEditorSettings", async (importOriginal) => {
 	};
 });
 
+// What this machine's compositor says of an effect's code, as the inspector asks it.
+const checkShaderEffectCode = vi.hoisted(() => vi.fn());
+vi.mock("@/native/compositorViewClient", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@/native/compositorViewClient")>()),
+	checkShaderEffectCode,
+}));
+
 vi.mock("../CaptionsPane", () => ({
 	CaptionsPane: () => <div data-testid="captions-pane">CaptionsPane</div>,
 }));
@@ -115,6 +122,8 @@ describe("FloatingInspector", () => {
 
 		async function tooltipOf(name: string) {
 			const button = screen.getByRole("button", { name });
+			// A keyboard focus: one the mouse gave opens no tooltip.
+			fireEvent.keyDown(window, { key: "Tab" });
 			act(() => button.focus());
 			await screen.findByRole("tooltip");
 			const visible = document.querySelector<HTMLElement>('[data-slot="tooltip-content"]');
@@ -161,6 +170,99 @@ describe("FloatingInspector", () => {
 			const buttons = Array.from(rail?.querySelectorAll("button") ?? []);
 			expect(buttons.length).toBeGreaterThanOrEqual(5);
 			for (const button of buttons) expect(button).not.toHaveAttribute("title");
+		});
+
+		it("names a rail button on hover, and Escape closes it", async () => {
+			render(<FloatingInspector {...defaultProps} clips={oneClip} />);
+			fireEvent.pointerMove(screen.getByRole("button", { name: "settings.audio.title" }));
+			expect((await screen.findByRole("tooltip")).textContent).toBe("settings.facets.tips.audio");
+
+			fireEvent.keyDown(document.body, { key: "Escape" });
+			await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+		});
+
+		// Issue #1016: the focus comes back to the clicked button when the window is switched back
+		// to, and its tooltip opened then, over the panel and the next buttons, until a blur.
+		it("leaves no tooltip on a clicked rail button when the focus comes back to it", () => {
+			render(<FloatingInspector {...defaultProps} clips={oneClip} />);
+			const audio = screen.getByRole("button", { name: "settings.audio.title" });
+			fireEvent.pointerDown(audio);
+			fireEvent.mouseDown(audio);
+			act(() => audio.focus());
+			fireEvent.pointerUp(audio);
+			fireEvent.mouseUp(audio);
+			fireEvent.click(audio);
+			act(() => {
+				audio.blur();
+				audio.focus();
+			});
+			expect(audio).toHaveFocus();
+			expect(screen.queryByRole("tooltip")).toBeNull();
+		});
+	});
+
+	// Issue #1006: drawn inside the stage, the list was clipped by the stage's edge and its last
+	// rows sat under the timeline, where no click reached them.
+	describe("clip picker", () => {
+		beforeEach(() => {
+			vi.stubGlobal("ResizeObserver", StubResizeObserver);
+		});
+		afterEach(() => {
+			vi.unstubAllGlobals();
+		});
+
+		const threeClips = [0, 1, 2].map((i) =>
+			clipSchema.parse({
+				id: `c${i}`,
+				assetId: "a1",
+				sourceStartSec: i * 10,
+				sourceEndSec: i * 10 + 10,
+				timelineStartSec: i * 10,
+				timelineEndSec: i * 10 + 10,
+				origin: "user",
+			}),
+		);
+		const editClip = () => screen.getByRole("button", { name: "editor.editClipDialog.title" });
+
+		it("opens outside the stage, and every row opens its clip", () => {
+			const onEditClip = vi.fn();
+			const { container } = render(
+				<FloatingInspector {...defaultProps} clips={threeClips} onEditClip={onEditClip} />,
+			);
+			fireEvent.click(editClip());
+			const menu = screen.getByRole("menu", { name: "editor.editClipDialog.pickClipTitle" });
+			expect(container).not.toContainElement(menu);
+			expect(editClip()).toHaveAttribute("aria-expanded", "true");
+
+			const rows = within(menu).getAllByRole("menuitem");
+			expect(rows).toHaveLength(3);
+			fireEvent.click(rows[2]);
+			expect(onEditClip).toHaveBeenCalledWith(threeClips[2]);
+			expect(screen.queryByRole("menu")).toBeNull();
+		});
+
+		it("closes on Escape without opening a clip", async () => {
+			const onEditClip = vi.fn();
+			render(<FloatingInspector {...defaultProps} clips={threeClips} onEditClip={onEditClip} />);
+			fireEvent.click(editClip());
+			fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+			await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+			expect(onEditClip).not.toHaveBeenCalled();
+		});
+
+		it("opens the only clip at once, with no menu", () => {
+			const onEditClip = vi.fn();
+			render(
+				<FloatingInspector
+					{...defaultProps}
+					clips={threeClips.slice(0, 1)}
+					onEditClip={onEditClip}
+				/>,
+			);
+			expect(editClip()).not.toHaveAttribute("aria-haspopup");
+			fireEvent.click(editClip());
+			expect(onEditClip).toHaveBeenCalledWith(threeClips[0]);
+			expect(screen.queryByRole("menu")).toBeNull();
 		});
 	});
 
@@ -249,6 +351,20 @@ describe("FloatingInspector", () => {
 		});
 	});
 
+	// v2.3.0-rc.1 e2e: the speed pane's header showed the zoom icon, not the timeline's clock.
+	it("heads the speed pane with the clock its timeline pill and button use", () => {
+		const tl = {
+			...defaultProps.tl,
+			selection: { kind: "speed", id: "s" },
+			speedRegions: [{ id: "s", startMs: 0, endMs: 1000, speed: 1.5 }],
+			updateSpeedValue: vi.fn(),
+		} as unknown as React.ComponentProps<typeof FloatingInspector>["tl"];
+		render(<FloatingInspector {...defaultProps} tl={tl} />);
+		const header = screen.getByRole("heading", { name: "timeline.labels.speed" }).closest("header");
+		expect(header?.querySelector("svg.lucide-clock")).not.toBeNull();
+		expect(header?.querySelector("svg.lucide-zoom-in")).toBeNull();
+	});
+
 	describe("zoom pane rows", () => {
 		const zoomTl = (region: Record<string, unknown>) => {
 			const updateZoomRotation = vi.fn();
@@ -267,7 +383,58 @@ describe("FloatingInspector", () => {
 				"button",
 			);
 
+		/** A project whose takes recorded `samples` cursor samples each (one clip per take). */
+		function openTakes(samples: number[]) {
+			const run = crypto.randomUUID();
+			const assets = samples.map((_, i) =>
+				assetSchema.parse({
+					id: `a${i}`,
+					label: "take",
+					originalPath: `/recordings/${run}-${i}.mp4`,
+				}),
+			);
+			const clips = assets.map((asset, i) =>
+				clipSchema.parse({
+					id: `c${i}`,
+					assetId: asset.id,
+					sourceStartSec: 0,
+					sourceEndSec: 10,
+					timelineStartSec: i * 10,
+					timelineEndSec: i * 10 + 10,
+					origin: "user",
+				}),
+			);
+			const samplesOf = new Map(assets.map((asset, i) => [asset.originalPath, samples[i]]));
+			const read = vi
+				.spyOn(nativeBridgeClient.cursor, "getRecordingData")
+				.mockImplementation(async (videoPath) => ({
+					version: 2,
+					provider: "native",
+					assets: [],
+					samples: Array.from({ length: samplesOf.get(videoPath ?? "") ?? 0 }, (_, i) => ({
+						timeMs: i * 100,
+						cx: 0.5,
+						cy: 0.5,
+					})),
+				}));
+			const document = createEmptyDocument({ projectId: "p", title: "t" });
+			useProjectStore.setState({
+				projectId: "p",
+				document: { ...document, assets, timeline: { ...document.timeline, clips } },
+			});
+			return read;
+		}
+
+		/** Lets the takes' cursor files be read, so an absence is an answer and not a wait. */
+		async function readTakes(read: ReturnType<typeof openTakes>) {
+			await waitFor(() => expect(read).toHaveBeenCalled());
+			await act(async () => {
+				await Promise.all(read.mock.results.map((result) => result.value));
+			});
+		}
+
 		afterEach(() => {
+			vi.restoreAllMocks();
 			useProjectStore.setState({ document: null });
 		});
 
@@ -358,6 +525,77 @@ describe("FloatingInspector", () => {
 				editorSettings.cursorShow = true;
 				editorSettings.autoFocusAll = false;
 			}
+		});
+
+		// Issue #1397. A take recorded with the system cursor has no cursor file, so Auto focus
+		// has nothing to read and 3D Orbit would hold still — exactly the camera the reporter
+		// picked and then watched do nothing.
+		it("leaves the orbit out under Auto focus when the take has no recorded cursor", async () => {
+			const read = openTakes([0]);
+			const { tl } = zoomTl({ focusMode: "auto", clipId: "c0" });
+			render(<FloatingInspector {...defaultProps} tl={tl} />);
+			await readTakes(read);
+			expect(
+				screen.queryByRole("button", { name: "settings.zoom.camera.preset.orbit" }),
+			).toBeNull();
+			// The fixed angles need no cursor, so they stay.
+			expect(
+				screen.getByRole("button", { name: "settings.zoom.camera.preset.left" }),
+			).toBeInTheDocument();
+		});
+
+		it("offers the orbit under Auto focus once the take has a recorded cursor", async () => {
+			const read = openTakes([3]);
+			const { tl } = zoomTl({ focusMode: "auto", clipId: "c0" });
+			render(<FloatingInspector {...defaultProps} tl={tl} />);
+			await readTakes(read);
+			expect(
+				await screen.findByRole("button", { name: "settings.zoom.camera.preset.orbit" }),
+			).toBeInTheDocument();
+		});
+
+		// The recordings under the zoom decide, not the project: a zoom that stays on the recorded
+		// take still follows the cursor, next to a system-cursor take on the same timeline.
+		it("offers the orbit under Auto focus over a take with a cursor beside one without", async () => {
+			const read = openTakes([3, 0]);
+			const { tl } = zoomTl({ focusMode: "auto", clipId: "c0" });
+			render(<FloatingInspector {...defaultProps} tl={tl} />);
+			await readTakes(read);
+			expect(
+				await screen.findByRole("button", { name: "settings.zoom.camera.preset.orbit" }),
+			).toBeInTheDocument();
+		});
+
+		// ...and the opposite: a zoom on the system-cursor take is left out even though another
+		// recording on the timeline has a cursor.
+		it("leaves the orbit out under Auto focus over the take without a cursor", async () => {
+			const read = openTakes([3, 0]);
+			const { tl } = zoomTl({ focusMode: "auto", clipId: "c1" });
+			render(<FloatingInspector {...defaultProps} tl={tl} />);
+			await readTakes(read);
+			expect(
+				screen.queryByRole("button", { name: "settings.zoom.camera.preset.orbit" }),
+			).toBeNull();
+		});
+
+		// A zoom cut at a clip junction is one pill over both takes: the camera would follow on the
+		// recorded one and hold still on the other, so Auto focus must not offer it at all.
+		it("leaves the orbit out under Auto focus when the zoom runs onto a take without a cursor", async () => {
+			const read = openTakes([3, 0]);
+			const pill = [
+				{ id: "z1", clipId: "c0", startMs: 5000, endMs: 10000, depth: 3, focusMode: "auto" },
+				{ id: "z2", clipId: "c1", startMs: 10000, endMs: 15000, depth: 3, focusMode: "auto" },
+			];
+			const tl = {
+				...defaultProps.tl,
+				selection: { kind: "zoom", id: "z1" },
+				zoomRegions: pill,
+			} as unknown as React.ComponentProps<typeof FloatingInspector>["tl"];
+			render(<FloatingInspector {...defaultProps} tl={tl} />);
+			await readTakes(read);
+			expect(
+				screen.queryByRole("button", { name: "settings.zoom.camera.preset.orbit" }),
+			).toBeNull();
 		});
 	});
 
@@ -513,6 +751,8 @@ describe("FloatingInspector", () => {
 			openProject(3);
 			render(<FloatingInspector {...defaultProps} />);
 			const facet = await screen.findByRole("button", { name: "settings.cursor.title" });
+			// A keyboard focus: one the mouse gave opens no tooltip.
+			fireEvent.keyDown(window, { key: "Tab" });
 			act(() => facet.focus());
 			expect((await screen.findByRole("tooltip")).textContent).toBe("settings.facets.tips.cursor");
 			expect(facet).not.toHaveAttribute("title");
@@ -655,6 +895,93 @@ describe("FloatingInspector", () => {
 			// label — the popup's own DOM is the library's business, not this pane's.
 			expect(trigger).toHaveTextContent("timeline.easingNames.cubic");
 		});
+	});
+});
+
+describe("FloatingInspector on an agent-written effect", () => {
+	const effect = {
+		id: "fx_1",
+		name: "Dim",
+		description: "",
+		contract: 1,
+		code: "fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv) * params.level; }",
+		params: [{ type: "number", name: "level", label: "Level", default: 1, min: 0, max: 2 }],
+		origin: "agent",
+		cost: { tier: "light", frameReads: 1 },
+	};
+	const region = {
+		id: "fxr_1",
+		startMs: 0,
+		endMs: 2000,
+		effectId: "fx_1",
+		values: {},
+		target: "image",
+	};
+	const renderEffect = (shown: object = effect) => {
+		const updateShaderEffect = vi.fn();
+		const tl = {
+			selection: { kind: "shaderEffect", id: "fxr_1" },
+			clearSelection: vi.fn(),
+			selectedAudioTrackId: null,
+			shaderEffectRanges: [region],
+			shaderEffects: [shown],
+			updateShaderEffect,
+			updateShaderEffectLive: vi.fn(),
+			commitShaderEffectChange: vi.fn(),
+			removeRegion: vi.fn(),
+		} as unknown as React.ComponentProps<typeof FloatingInspector>["tl"];
+		render(
+			<FloatingInspector
+				facet="layout"
+				open
+				onFacetChange={vi.fn()}
+				onToggleOpen={vi.fn()}
+				clips={[]}
+				onEditClip={vi.fn()}
+				transcriptProps={
+					{} as unknown as React.ComponentProps<typeof FloatingInspector>["transcriptProps"]
+				}
+				tl={tl}
+			/>,
+		);
+		return { updateShaderEffect };
+	};
+
+	beforeEach(() => {
+		checkShaderEffectCode.mockReset();
+	});
+
+	it("shows its name, its cost and its code, and why it does not draw on this machine", async () => {
+		checkShaderEffectCode.mockResolvedValue({ error: "1:12 no definition in scope for `nope`" });
+		renderEffect();
+		expect(screen.getByRole("heading", { name: "Dim" })).toBeInTheDocument();
+		expect(await screen.findByRole("alert")).toHaveTextContent("no definition in scope for `nope`");
+		expect(screen.getByText("editor.inspector.effectTierLight")).toBeInTheDocument();
+		expect(screen.getByText(effect.code)).toBeInTheDocument();
+		// Checked as code that reads no image: this effect has none.
+		expect(checkShaderEffectCode).toHaveBeenCalledWith(effect.code, effect.params, false);
+	});
+
+	it("checks the code of an effect that has an image as code that may read it", async () => {
+		checkShaderEffectCode.mockResolvedValue({ tier: "light", frameReads: 2, iterations: 0 });
+		const withImage = {
+			...effect,
+			image: { path: "/recordings/effect-images/0123456789abcdef.png", width: 400, height: 160 },
+		};
+		renderEffect(withImage);
+		await waitFor(() =>
+			expect(checkShaderEffectCode).toHaveBeenCalledWith(withImage.code, withImage.params, true),
+		);
+		expect(screen.queryByRole("alert")).toBeNull();
+	});
+
+	it("retargets the effect in one write, and says nothing of code that compiles", async () => {
+		checkShaderEffectCode.mockResolvedValue({ tier: "light", frameReads: 1, iterations: 0 });
+		const { updateShaderEffect } = renderEffect();
+		fireEvent.click(screen.getByRole("button", { name: "editor.inspector.effectTargetText" }));
+		expect(updateShaderEffect).toHaveBeenCalledWith("fxr_1", { target: "text" });
+		await waitFor(() => expect(checkShaderEffectCode).toHaveBeenCalled());
+		expect(screen.queryByRole("alert")).toBeNull();
 	});
 });
 

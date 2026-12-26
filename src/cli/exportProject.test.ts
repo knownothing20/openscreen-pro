@@ -2,13 +2,22 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	normalizeProjectEditor,
 	PROJECT_VERSION,
+	type ProjectEditorState,
 	validateProjectData,
 } from "@/components/video-editor/projectPersistence";
 import { migrateProjectDataToAxcutDocument } from "@/lib/ai-edition/document/migrate";
 import { isAxcutDocumentFile } from "@/lib/ai-edition/schema";
-import { exportedInputPaths, loadDocumentProject, type VideoProbe } from "./exportProject";
+import { getEditorSettings } from "@/lib/ai-edition/store/editorSettings";
+import { buildSceneDescription } from "@/native/sceneDescription";
+import {
+	exportedInputPaths,
+	legacyProjectEditor,
+	loadDocumentProject,
+	type VideoProbe,
+} from "./exportProject";
 
 const SCREEN = "/recordings/screen.mp4";
+const CAMERA = "/recordings/camera.mp4";
 
 const v2Project = (editor: Record<string, unknown> = {}) => ({
 	version: PROJECT_VERSION,
@@ -52,7 +61,89 @@ describe("the project file shapes the CLI export reads", () => {
 	});
 });
 
+describe("legacyProjectEditor", () => {
+	it("keeps the render settings the normalizer does not know", () => {
+		const editor = {
+			cursorModel3d: true,
+			cursorClickSound: true,
+			cursorShow: false,
+			webcamBackgroundMode: "blur",
+			webcamBlurIntensity: 0.8,
+			audioGainDb: 6,
+		};
+		const document = migrateProjectDataToAxcutDocument({
+			...v2Project(),
+			editor: legacyProjectEditor(editor as Partial<ProjectEditorState>),
+		});
+		const settings = getEditorSettings(document);
+		expect(settings.cursor.model3d).toBe(true);
+		expect(settings.cursor.clickSound).toBe(true);
+		expect(settings.cursorShow).toBe(false);
+		expect(settings.webcamBackgroundMode).toBe("blur");
+		expect(settings.audioGainDb).toBe(6);
+		expect(document.legacyEditor).toMatchObject(editor);
+	});
+
+	it("still normalizes the keys it knows", () => {
+		expect(legacyProjectEditor({ aspectRatio: "nope" as never }).aspectRatio).toBe(
+			normalizeProjectEditor({}).aspectRatio,
+		);
+	});
+});
+
 describe("loadDocumentProject", () => {
+	function savedCameraProject(dimensions: { width?: number; height?: number } = {}) {
+		const raw = savedDocument({
+			webcamSizePreset: 25,
+			webcamMaskShape: "rectangle",
+			aspectRatio: "16:9",
+		});
+		const assets = raw.assets as Record<string, unknown>[];
+		assets[0].cameraTrack = {
+			sourcePath: CAMERA,
+			startMs: 0,
+			offsetMs: 0,
+			visible: true,
+			...dimensions,
+		};
+		return raw;
+	}
+
+	it("matches preview PiP framing when only the camera metadata needs probing", async () => {
+		const dimensions = { width: 1920, height: 1080 };
+		const probe = vi.fn<VideoProbe>().mockResolvedValue({ ...dimensions, durationMs: 12000 });
+		const cli = await loadDocumentProject(savedCameraProject(), probe);
+		const preview = await loadDocumentProject(savedCameraProject(dimensions), noProbe);
+		const cliScene = buildSceneDescription(cli.document);
+		const previewScene = buildSceneDescription(preview.document);
+		const rect = previewScene.layout.webcamRect!;
+		expect(Math.round(rect.width * previewScene.output.width)).toBe(270);
+		expect(Math.round(rect.height * previewScene.output.height)).toBe(152);
+		expect(cliScene.layout.webcamRect).toEqual(rect);
+		expect(probe.mock.calls).toEqual([[CAMERA]]);
+	});
+
+	it("preserves saved camera dimensions without probing", async () => {
+		const dimensions = { width: 640, height: 480 };
+		const probe = vi.fn<VideoProbe>();
+		const project = await loadDocumentProject(savedCameraProject(dimensions), probe);
+		expect(project.document.assets[0]?.cameraTrack).toMatchObject(dimensions);
+		expect(probe).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		"unreadable",
+		"empty",
+	])("retains the fallback when camera metadata is %s", async (failure) => {
+		const probe = vi.fn<VideoProbe>();
+		if (failure === "unreadable") probe.mockRejectedValue(new Error("Cannot read camera"));
+		else probe.mockResolvedValue({ width: 0, height: 0, durationMs: 0 });
+		const project = await loadDocumentProject(savedCameraProject(), probe);
+		expect(project.document.assets[0]?.cameraTrack?.width).toBeUndefined();
+		expect(project.document.assets[0]?.cameraTrack?.height).toBeUndefined();
+		expect(probe.mock.calls).toEqual([[CAMERA]]);
+	});
+
 	it("reads the media, length and size off the document without probing", async () => {
 		const project = await loadDocumentProject(savedDocument(), noProbe);
 		expect(project.screenVideoPath).toBe(SCREEN);
@@ -74,7 +165,7 @@ describe("loadDocumentProject", () => {
 		const raw = savedDocument({}, 7);
 		delete (raw.legacyEditor as Record<string, unknown>).aspectRatio;
 		const project = await loadDocumentProject(raw, noProbe);
-		expect(project.document.schemaVersion).toBe(8);
+		expect(project.document.schemaVersion).toBe(9);
 		expect(project.document.legacyEditor?.aspectRatio).toBe("16:9");
 	});
 

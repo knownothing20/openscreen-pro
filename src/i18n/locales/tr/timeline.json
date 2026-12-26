@@ -1,63 +1,15 @@
 {
-	"cameraMotion": {
-		"title": "Kamera hareketi",
-		"positionX": "Yatay konum",
-		"positionY": "Dikey konum",
-		"size": "Boyut",
-		"roundness": "Köşe yuvarlaklığı",
-		"opacity": "Opaklık",
-		"toPip": "Resim içinde resme dön",
-		"toFullscreen": "Tam ekran",
-		"easing": "Yumuşatma"
-	},
-	"screenMotion": {
-		"title": "Ekran hareketi",
-		"positionX": "Yatay konum",
-		"positionY": "Dikey konum",
-		"scale": "Ölçek",
-		"rotationX": "Eğim (X)",
-		"rotationY": "Dönüş (Y)",
-		"rotationZ": "Yatış (Z)",
-		"easing": "Yumuşatma",
-		"focus": {
-			"title": "Odak",
-			"shape": "Şekil",
-			"angle": "Açı",
-			"size": "Net alan",
-			"softness": "Yumuşatma",
-			"dimming": "Karartma",
-			"target": "Merkez",
-			"centerX": "Yatay merkez",
-			"centerY": "Dikey merkez"
-		},
-		"transform": {
-			"title": "Dönüşüm"
-		}
-	},
-	"easingNames": {
-		"linear": "Doğrusal",
-		"quadratic": "İkinci derece",
-		"cubic": "Üçüncü derece",
-		"quintic": "Beşinci derece",
-		"spring": "Yay"
-	},
-	"marker": {
-		"seek": "{{time}} işaretine git",
-		"edit": "İşareti yeniden adlandır",
-		"delete": "İşareti sil",
-		"labelPlaceholder": "İşaret etiketi"
-	},
 	"buttons": {
 		"addZoom": "Şu anki zamanda yakınlaştırma ekle",
 		"autoFocusAll": "Tüm yakınlaştırmalar için Otomatik Odak",
 		"autoFocusAllTip": "Tüm yakınlaştırmalar imleci takip eder. Kapalı: her yakınlaştırmanın odağını siz seçersiniz.",
 		"clearTimeline": "Tüm yakınlaştırma, kırpma, hız, açıklama ve Tam Ekran Kamera öğelerini kaldır. Klipler, ses ve altyazılar kalır.",
 		"addTrim": "Kırpma ekle: videonun bir bölümünü şu anki zamanda çıkarır",
-		"split": "Split",
 		"addAnnotation": "Şu anki zamanda metin, ok, resim veya bulanıklık ekle",
 		"addSpeed": "Şu anki zamanda hız değişikliği ekle",
 		"addCameraFullscreen": "Tam Ekran Kamera ekle: kamerayı şu anki zamanda tam ekran gösterir",
-		"addScreenMotion": "Ekran Hareketi ekle: ekranı şu anki zamanda hareket ettirir"
+		"addScreenMotion": "Ekran Hareketi ekle: ekranı şu anki zamanda hareket ettirir",
+		"split": "Split"
 	},
 	"hints": {
 		"pressZoom": "Yakınlaştırma eklemek için {{key}} tuşuna basın",
@@ -83,6 +35,15 @@
 		"emptyText": "Boş metin",
 		"cameraFullscreen": "Tam Ekran Kamera",
 		"cameraFullscreenItem": "Tam Ekran Kamera {{index}}"
+	},
+	"trails": {
+		"zoomIn": "Yakınlaşma: görüntü, yakınlaştırma başlayana kadar yaklaşır",
+		"zoomOut": "Uzaklaşma: görüntü, yakınlaştırma bittikten sonra yeniden uzaklaşır",
+		"zoomInCut": "Bir kırpma, yakınlaşmanın {{seconds}} sn'sini kaldırır. Dışa aktarım kesimde atlar.",
+		"zoomOutCut": "Bir kırpma, uzaklaşmanın {{seconds}} sn'sini kaldırır. Dışa aktarım kesimde atlar.",
+		"zoomInJunction": "Bir klip birleşimi, yakınlaşmanın {{seconds}} sn'sini kaldırır. Dışa aktarım birleşimde atlar.",
+		"zoomOutJunction": "Bir klip birleşimi, uzaklaşmanın {{seconds}} sn'sini kaldırır. Dışa aktarım birleşimde atlar.",
+		"pan": "Kaydırma: görüntü doğrudan sonraki yakınlaştırmaya geçer"
 	},
 	"emptyState": {
 		"noVideo": "Video Yüklenmedi",
@@ -149,18 +110,90 @@
 		"importFileHint": "Müzik veya ses dosyası içe aktarın",
 		"recording": "Kaydediliyor",
 		"recordingHint": "Videoyla birlikte anlatın — kayıt sırasında oynamaya devam eder",
+		"pause": "Duraklat",
+		"resume": "Devam et",
+		"paused": "Duraklatıldı",
+		"pausedHint": "Kayıt ve video duraklatıldı. Sürdürmek için Devam et seçeneğine tıklayın.",
 		"stop": "Durdur",
 		"micDenied": "Mikrofon erişimi reddedildi",
 		"recordingUnavailable": "Burada kayıt kullanılamıyor",
+		"emptyRecording": "Ses kaydedilmedi. Aygıt ayarlarında mikrofonunuzu kontrol edip tekrar deneyin.",
 		"saveFailed": "Kayıt kaydedilemedi",
 		"importFailed": "Ses dosyası içe aktarılamadı"
 	},
-	"focusShapes": {
-		"radial": "Işıldak",
-		"linear": "Şerit"
+	"tracks": {
+		"annotation": "Açıklama katmanı {{index}}",
+		"dragHint": "Zamanı değiştirmek için sola veya sağa sürükleyin. Katmanı değiştirmek için yukarı veya aşağı sürükleyin; üst katmanlar önde görünür."
+	},
+	"layouts": {
+		"title": "Yerleşimler",
+		"changeHere": "Yerleşimi burada değiştir",
+		"wholeVideo": "Videonun tamamı",
+		"sharedSettings": "Web kamerası ayarları · tüm video",
+		"fromUntil": "{{start}} – {{end}}",
+		"noCamera": "Bu görüntüde web kamerası yok; yalnızca ekran gösterilir.",
+		"removeChange": "Bu değişikliği kaldır",
+		"moveBoundary": "{{time}} konumundaki değişikliği taşı",
+		"picture-in-picture": "Resim içinde resim",
+		"dual-frame": "Yan yana",
+		"vertical-stack": "Üst / alt",
+		"camera-only": "Yalnızca kamera",
+		"no-webcam": "Yalnızca ekran"
+	},
+	"cameraMotion": {
+		"toFullscreen": "Tam ekran",
+		"toPip": "Resim içinde resme dön",
+		"size": "Boyut",
+		"opacity": "Opaklık",
+		"positionX": "Yatay konum",
+		"roundness": "Köşe yuvarlaklığı",
+		"positionY": "Dikey konum",
+		"title": "Kamera hareketi",
+		"easing": "Yumuşatma"
+	},
+	"screenMotion": {
+		"focus": {
+			"target": "Merkez",
+			"shape": "Şekil",
+			"angle": "Açı",
+			"softness": "Yumuşatma",
+			"centerX": "Yatay merkez",
+			"title": "Odak",
+			"centerY": "Dikey merkez",
+			"dimming": "Karartma",
+			"size": "Net alan"
+		},
+		"transform": {
+			"title": "Dönüşüm"
+		},
+		"positionY": "Dikey konum",
+		"title": "Ekran hareketi",
+		"positionX": "Yatay konum",
+		"rotationZ": "Yatış (Z)",
+		"rotationX": "Eğim (X)",
+		"rotationY": "Dönüş (Y)",
+		"easing": "Yumuşatma",
+		"scale": "Ölçek"
+	},
+	"easingNames": {
+		"cubic": "Üçüncü derece",
+		"linear": "Doğrusal",
+		"quintic": "Beşinci derece",
+		"spring": "Yay",
+		"quadratic": "İkinci derece"
+	},
+	"marker": {
+		"labelPlaceholder": "İşaret etiketi",
+		"delete": "İşareti sil",
+		"seek": "{{time}} işaretine git",
+		"edit": "İşareti yeniden adlandır"
 	},
 	"focusTargets": {
-		"animation": "Hareketi takip et",
-		"fixed": "Sabit nokta"
+		"fixed": "Sabit nokta",
+		"animation": "Hareketi takip et"
+	},
+	"focusShapes": {
+		"linear": "Şerit",
+		"radial": "Işıldak"
 	}
 }

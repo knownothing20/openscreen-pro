@@ -1,67 +1,19 @@
 {
-	"cameraMotion": {
-		"title": "鏡頭運動",
-		"positionX": "水平位置",
-		"positionY": "垂直位置",
-		"size": "大小",
-		"roundness": "圓角",
-		"opacity": "不透明度",
-		"toPip": "回到子母畫面",
-		"toFullscreen": "切換為全螢幕",
-		"easing": "緩動"
-	},
-	"screenMotion": {
-		"title": "螢幕運鏡",
-		"positionX": "水平位置",
-		"positionY": "垂直位置",
-		"scale": "縮放",
-		"rotationX": "俯仰 (X)",
-		"rotationY": "偏轉 (Y)",
-		"rotationZ": "翻滾 (Z)",
-		"easing": "緩動",
-		"focus": {
-			"title": "聚焦",
-			"shape": "形狀",
-			"angle": "角度",
-			"size": "清晰區域",
-			"softness": "羽化",
-			"dimming": "壓暗",
-			"target": "中心",
-			"centerX": "水平中心",
-			"centerY": "垂直中心"
-		},
-		"transform": {
-			"title": "變換"
-		}
-	},
-	"easingNames": {
-		"linear": "線性",
-		"quadratic": "二次",
-		"cubic": "三次",
-		"quintic": "五次",
-		"spring": "彈簧"
-	},
-	"marker": {
-		"seek": "跳轉到標記 {{time}}",
-		"edit": "重新命名標記",
-		"delete": "刪除標記",
-		"labelPlaceholder": "標記備註"
-	},
 	"buttons": {
-		"addZoom": "在目前時間新增縮放",
-		"autoFocusAll": "所有縮放的自動對焦",
-		"autoFocusAllTip": "所有縮放都跟隨游標。關：每個縮放的對焦由你選擇。",
-		"clearTimeline": "移除所有縮放、剪輯、速度、標註和全螢幕攝影機。片段、音訊和字幕會保留。",
-		"addTrim": "新增剪輯：在目前時間移除一段影片",
-		"split": "分割",
-		"addAnnotation": "在目前時間新增文字、箭頭、圖片或模糊",
-		"addSpeed": "在目前時間新增速度變化",
+		"addZoom": "在目前時間新增縮放效果",
+		"autoFocusAll": "所有縮放自動對焦",
+		"autoFocusAllTip": "開啟後，所有縮放效果自動跟隨游標；關閉後，可分別設定對焦位置",
+		"clearTimeline": "清除所有縮放、刪減區間、變速、標註和版面配置變更，保留影片片段、音訊和字幕",
+		"addTrim": "在目前時間新增刪減區間，移除這段影片",
+		"addAnnotation": "在目前時間新增文字、箭頭、圖片或模糊效果",
+		"addSpeed": "在目前時間新增變速效果",
 		"addCameraFullscreen": "新增全螢幕攝影機：在目前時間全螢幕顯示攝影機",
-		"addScreenMotion": "新增螢幕運鏡：在目前時間移動螢幕"
+		"addScreenMotion": "新增螢幕運鏡：在目前時間移動螢幕",
+		"split": "分割"
 	},
 	"hints": {
 		"pressZoom": "按 {{key}} 新增縮放",
-		"pressTrim": "按 {{key}} 新增剪輯",
+		"pressTrim": "按 {{key}} 新增刪減區間",
 		"pressAnnotation": "按 {{key}} 新增標註",
 		"pressAudio": "按 {{audioKey}} 新增音訊，按 {{voiceoverKey}} 錄製配音",
 		"pressSpeed": "按 {{key}} 新增速度",
@@ -73,16 +25,25 @@
 		"panTip": "捲動時間軸",
 		"zoom": "縮放",
 		"zoomTip": "縮放時間軸",
-		"trim": "剪輯",
+		"trim": "刪減區間",
 		"speed": "速度",
 		"zoomItem": "縮放 {{index}}",
-		"trimItem": "剪輯 {{index}}",
+		"trimItem": "刪減區間 {{index}}",
 		"speedItem": "速度 {{index}}",
 		"annotationItem": "標註",
 		"imageItem": "圖片",
 		"emptyText": "空文字",
 		"cameraFullscreen": "全螢幕攝影機",
 		"cameraFullscreenItem": "全螢幕攝影機 {{index}}"
+	},
+	"trails": {
+		"zoomIn": "放大過程：畫面在縮放開始前逐漸放大",
+		"zoomOut": "縮小過程：畫面在縮放結束後逐漸恢復",
+		"zoomInCut": "刪減區間移除了放大過程中的 {{seconds}} 秒，匯出時畫面會在剪切處跳動",
+		"zoomOutCut": "刪減區間移除了縮小過程中的 {{seconds}} 秒，匯出時畫面會在剪切處跳動",
+		"zoomInJunction": "片段銜接處移除了放大過程的 {{seconds}} 秒。匯出時畫面會在銜接處跳動。",
+		"zoomOutJunction": "片段銜接處移除了縮小過程的 {{seconds}} 秒。匯出時畫面會在銜接處跳動。",
+		"pan": "平移：畫面直接移到下一個縮放"
 	},
 	"emptyState": {
 		"noVideo": "未載入影片",
@@ -100,8 +61,8 @@
 		"noDwellMomentsDescription": "請嘗試在重要操作上進行較慢游標停留的錄製。",
 		"noAutoZoomSlots": "無可用的自動縮放位置",
 		"noAutoZoomSlotsDescription": "偵測到的停留點與現有縮放區域重疊。",
-		"cannotPlaceTrim": "無法在此處放置剪輯",
-		"trimExistsAtLocation": "此位置已存在剪輯或沒有足夠的空間。",
+		"cannotPlaceTrim": "無法在此處新增刪減區間",
+		"trimExistsAtLocation": "此處已有刪減區間，或沒有足夠的空間",
 		"cannotPlaceSpeed": "無法在此處放置速度",
 		"speedExistsAtLocation": "此位置已存在速度區域或沒有足夠的空間。",
 		"cannotPlaceCameraFullscreen": "無法在此處放置全螢幕攝影機",
@@ -149,18 +110,90 @@
 		"importFileHint": "匯入音樂或音訊檔案",
 		"recording": "錄製中",
 		"recordingHint": "跟著影片講解 — 錄製時影片會繼續播放",
+		"pause": "暫停",
+		"resume": "繼續",
+		"paused": "已暫停",
+		"pausedHint": "錄音與影片已暫停，點擊「繼續」接著錄製。",
 		"stop": "停止",
 		"micDenied": "麥克風存取遭拒絕",
 		"recordingUnavailable": "此處無法錄音",
+		"emptyRecording": "未錄製到音訊。請在裝置設定中檢查麥克風，然後重試。",
 		"saveFailed": "無法儲存錄音",
 		"importFailed": "無法匯入音訊檔案"
 	},
-	"focusShapes": {
-		"radial": "聚光",
-		"linear": "光帶"
+	"tracks": {
+		"annotation": "註解圖層 {{index}}",
+		"dragHint": "左右拖曳以調整時間。上下拖曳以切換圖層；上方圖層顯示在前面。"
+	},
+	"layouts": {
+		"title": "版面配置",
+		"changeHere": "在此變更版面配置",
+		"wholeVideo": "整段影片",
+		"sharedSettings": "攝影機設定 · 整段影片",
+		"fromUntil": "{{start}} 至 {{end}}",
+		"noCamera": "此片段沒有攝影機，僅顯示螢幕。",
+		"removeChange": "移除此變更",
+		"moveBoundary": "移動 {{time}} 處的變更",
+		"picture-in-picture": "子母畫面",
+		"dual-frame": "並排",
+		"vertical-stack": "上下排列",
+		"camera-only": "僅攝影機",
+		"no-webcam": "僅螢幕"
+	},
+	"cameraMotion": {
+		"toFullscreen": "切換為全螢幕",
+		"toPip": "回到子母畫面",
+		"size": "大小",
+		"opacity": "不透明度",
+		"positionX": "水平位置",
+		"roundness": "圓角",
+		"positionY": "垂直位置",
+		"title": "鏡頭運動",
+		"easing": "緩動"
+	},
+	"screenMotion": {
+		"focus": {
+			"target": "中心",
+			"shape": "形狀",
+			"angle": "角度",
+			"softness": "羽化",
+			"centerX": "水平中心",
+			"title": "聚焦",
+			"centerY": "垂直中心",
+			"dimming": "壓暗",
+			"size": "清晰區域"
+		},
+		"transform": {
+			"title": "變換"
+		},
+		"positionY": "垂直位置",
+		"title": "螢幕運鏡",
+		"positionX": "水平位置",
+		"rotationZ": "翻滾 (Z)",
+		"rotationX": "俯仰 (X)",
+		"rotationY": "偏轉 (Y)",
+		"easing": "緩動",
+		"scale": "縮放"
+	},
+	"easingNames": {
+		"cubic": "三次",
+		"linear": "線性",
+		"quintic": "五次",
+		"spring": "彈簧",
+		"quadratic": "二次"
+	},
+	"marker": {
+		"labelPlaceholder": "標記備註",
+		"delete": "刪除標記",
+		"seek": "跳轉到標記 {{time}}",
+		"edit": "重新命名標記"
 	},
 	"focusTargets": {
-		"animation": "跟隨運鏡",
-		"fixed": "固定位置"
+		"fixed": "固定位置",
+		"animation": "跟隨運鏡"
+	},
+	"focusShapes": {
+		"linear": "光帶",
+		"radial": "聚光"
 	}
 }

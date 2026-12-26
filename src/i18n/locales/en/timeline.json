@@ -1,63 +1,15 @@
 {
-	"cameraMotion": {
-		"title": "Camera motion",
-		"positionX": "Horizontal position",
-		"positionY": "Vertical position",
-		"size": "Size",
-		"roundness": "Corner roundness",
-		"opacity": "Opacity",
-		"toPip": "Back to picture-in-picture",
-		"toFullscreen": "Go fullscreen",
-		"easing": "Easing"
-	},
-	"screenMotion": {
-		"title": "Screen motion",
-		"positionX": "Horizontal position",
-		"positionY": "Vertical position",
-		"scale": "Scale",
-		"rotationX": "Tilt (X)",
-		"rotationY": "Turn (Y)",
-		"rotationZ": "Roll (Z)",
-		"easing": "Easing",
-		"focus": {
-			"title": "Focus",
-			"shape": "Shape",
-			"angle": "Angle",
-			"size": "Clear area",
-			"softness": "Feather",
-			"dimming": "Dimming",
-			"target": "Centre",
-			"centerX": "Horizontal centre",
-			"centerY": "Vertical centre"
-		},
-		"transform": {
-			"title": "Transform"
-		}
-	},
-	"easingNames": {
-		"linear": "Linear",
-		"quadratic": "Quadratic",
-		"cubic": "Cubic",
-		"quintic": "Quintic",
-		"spring": "Spring"
-	},
-	"marker": {
-		"seek": "Jump to marker at {{time}}",
-		"edit": "Rename marker",
-		"delete": "Delete marker",
-		"labelPlaceholder": "Marker label"
-	},
 	"buttons": {
 		"addZoom": "Add a zoom at the current time",
 		"autoFocusAll": "Auto-Focus for all zooms",
 		"autoFocusAllTip": "All zooms follow the cursor. Off: you choose the focus of each zoom.",
 		"clearTimeline": "Remove all zooms, trims, speeds, annotations and Full Camera. Clips, audio and captions stay.",
 		"addTrim": "Add a trim: removes a section of the video at the current time",
-		"split": "Split",
 		"addAnnotation": "Add text, an arrow, an image or a blur at the current time",
 		"addSpeed": "Add a speed change at the current time",
 		"addCameraFullscreen": "Add Full Camera: shows the camera full screen at the current time",
-		"addScreenMotion": "Add Screen Motion: moves the screen at the current time"
+		"addScreenMotion": "Add Screen Motion: moves the screen at the current time",
+		"split": "Split"
 	},
 	"hints": {
 		"pressZoom": "Press {{key}} to add zoom",
@@ -83,6 +35,15 @@
 		"emptyText": "Empty text",
 		"cameraFullscreen": "Full Camera",
 		"cameraFullscreenItem": "Full Camera {{index}}"
+	},
+	"trails": {
+		"zoomIn": "Zoom-in: the view moves in until the zoom starts",
+		"zoomOut": "Zoom-out: the view moves back out after the zoom ends",
+		"zoomInCut": "A trim removes {{seconds}} s of the zoom-in. The export jumps at the cut.",
+		"zoomOutCut": "A trim removes {{seconds}} s of the zoom-out. The export jumps at the cut.",
+		"zoomInJunction": "A clip junction removes {{seconds}} s of the zoom-in. The export jumps at the junction.",
+		"zoomOutJunction": "A clip junction removes {{seconds}} s of the zoom-out. The export jumps at the junction.",
+		"pan": "Pan: the view moves straight to the next zoom"
 	},
 	"emptyState": {
 		"noVideo": "No video loaded",
@@ -149,18 +110,90 @@
 		"importFileHint": "Bring in music or an audio file",
 		"recording": "Recording",
 		"recordingHint": "Narrate along with the video — it plays while you record",
+		"pause": "Pause",
+		"resume": "Resume",
+		"paused": "Paused",
+		"pausedHint": "Recording and video are paused. Resume to continue.",
 		"stop": "Stop",
 		"micDenied": "Microphone access was denied",
 		"recordingUnavailable": "Recording is not available here",
+		"emptyRecording": "No audio was recorded. Check your microphone in Device settings and try again.",
 		"saveFailed": "Could not save the recording",
 		"importFailed": "Could not import the audio file"
 	},
-	"focusShapes": {
-		"radial": "Spotlight",
-		"linear": "Band"
+	"tracks": {
+		"annotation": "Annotation layer {{index}}",
+		"dragHint": "Drag left or right to move in time. Drag up or down to change layer; higher layers appear on top."
+	},
+	"layouts": {
+		"title": "Layouts",
+		"changeHere": "Change layout here",
+		"wholeVideo": "Entire video",
+		"sharedSettings": "Webcam settings · entire video",
+		"fromUntil": "From {{start}} to {{end}}",
+		"noCamera": "No webcam on this footage; screen only is shown.",
+		"removeChange": "Remove this change",
+		"moveBoundary": "Move the change at {{time}}",
+		"picture-in-picture": "Picture in picture",
+		"dual-frame": "Side by side",
+		"vertical-stack": "Top / bottom",
+		"camera-only": "Camera only",
+		"no-webcam": "Screen only"
+	},
+	"cameraMotion": {
+		"toFullscreen": "Go fullscreen",
+		"toPip": "Back to picture-in-picture",
+		"size": "Size",
+		"opacity": "Opacity",
+		"positionX": "Horizontal position",
+		"roundness": "Corner roundness",
+		"positionY": "Vertical position",
+		"title": "Camera motion",
+		"easing": "Easing"
+	},
+	"screenMotion": {
+		"focus": {
+			"target": "Centre",
+			"shape": "Shape",
+			"angle": "Angle",
+			"softness": "Feather",
+			"centerX": "Horizontal centre",
+			"title": "Focus",
+			"centerY": "Vertical centre",
+			"dimming": "Dimming",
+			"size": "Clear area"
+		},
+		"transform": {
+			"title": "Transform"
+		},
+		"positionY": "Vertical position",
+		"title": "Screen motion",
+		"positionX": "Horizontal position",
+		"rotationZ": "Roll (Z)",
+		"rotationX": "Tilt (X)",
+		"rotationY": "Turn (Y)",
+		"easing": "Easing",
+		"scale": "Scale"
+	},
+	"easingNames": {
+		"cubic": "Cubic",
+		"linear": "Linear",
+		"quintic": "Quintic",
+		"spring": "Spring",
+		"quadratic": "Quadratic"
+	},
+	"marker": {
+		"labelPlaceholder": "Marker label",
+		"delete": "Delete marker",
+		"seek": "Jump to marker at {{time}}",
+		"edit": "Rename marker"
 	},
 	"focusTargets": {
-		"animation": "Follow the move",
-		"fixed": "Fixed point"
+		"fixed": "Fixed point",
+		"animation": "Follow the move"
+	},
+	"focusShapes": {
+		"linear": "Band",
+		"radial": "Spotlight"
 	}
 }

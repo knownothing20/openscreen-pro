@@ -16,11 +16,51 @@ flowchart LR
 
 The HUD starts and controls a recording. The source selector chooses a display or window and the countdown gives the user time to prepare. On Linux there is no in-app source selector: the compositor's portal picker takes its place. It is raised before the countdown, not during it — the helper negotiates the portal, reports `source-selected`, and then waits for `record` on stdin while the app counts down. Electron resolves the source and output paths, starts the selected capture backend, and records cursor telemetry alongside media. Stop finalizes the media and session files; the resulting paths are passed to the editor as recording assets.
 
+The in-app MCP server can observe this lifecycle through
+[`waitForRecording`](mcp-server.md#waiting-for-a-user-controlled-take). Its target is
+the current recording ID, not the current project or a newly created file. The
+recorder reports failure/discard explicitly; the editor acknowledges completion
+after the project's duration and automatic-zoom saves. Waiting never controls
+capture, and timing out or cancelling a request leaves the take running.
+
 ## The HUD
 
 `LaunchWindow` is the recording controller. Its control row exposes recording, pause, source, microphone, system-audio, webcam, cursor, settings, and stop/restart actions through the HUD controls. The overlay is click-through, so it does not intercept the application being recorded — but it is never *born* that way: the renderer asks for it on mount over `hud-overlay-ignore-mouse-events`, and `electron/windows.ts` applies it as `setIgnoreMouseEvents(ignore)`, with no `{ forward: true }`. While the window is input-transparent Chromium delivers it no pointer events at all, so the way back out is a poll: the main process samples the OS cursor and pushes the window-relative point over `hud-overlay-cursor`, and the renderer hit-tests it to decide when the HUD's own controls temporarily opt into pointer handling. On Linux none of this runs: `setIgnoreMouseEvents` is a no-op there, so the renderer never asks for click-through and the HUD stays interactive — which is why its drag region sits on the grab handle rather than on the transparent root. (Until #385 the lift was Electron's `{ forward: true }` — a global `WH_MOUSE_LL` hook on Windows that Windows can revoke without telling the app, leaving the HUD painted and permanently dead. The poll replaced it.)
 
-Electron applies `setContentProtection(true)` to the HUD window (`electron/windows.ts:83`). This keeps the controller out of captures and also makes it invisible in screenshots. For a testing session only, `OPENSCREEN_DISABLE_CONTENT_PROTECTION=1` disables the protection; the code warns that the HUD then appears in captures. The tray icon is the reliable way to refocus OpenScreen or stop a recording when the click-through HUD is not convenient or is not visible.
+Electron applies `setContentProtection(true)` to the HUD window (`applyContentProtection` in `electron/windows.ts`). This keeps the controller out of captures and also makes it invisible in screenshots. It is skipped on macOS 26 and later, which never displays a protected window, and on Windows before 11 22H2 (build 22621), where it leaves the click-through HUD unable to take a click (#1105). On those Windows versions the HUD can appear in recordings; on macOS the ScreenCaptureKit helper still excludes it by window id. For a testing session only, `OPENSCREEN_DISABLE_CONTENT_PROTECTION=1` disables the protection; the code warns that the HUD then appears in captures. The tray icon is the reliable way to refocus OpenScreen or stop a recording when the click-through HUD is not convenient or is not visible.
+
+## Presenter camera preview
+
+The HUD camera has a draggable rounded rectangular self-view with show/hide and three width choices.
+It shows the complete camera frame at the shared recording stream’s aspect ratio, including when resized.
+Its preview button is hidden when the camera is off. The preview shares
+`useScreenRecorder`'s stream and stops with its owning HUD; it does not acquire another camera.
+`useFloatingCameraPreview` publishes small JPEG frames to the auxiliary window, with bounded
+payloads and one IPC request in flight. Audio preference broadcasts in the HUD preserve
+its resolved camera selection so the preview does not blink when audio is toggled.
+
+On Windows, the renderer releases its validation stream before the native helper opens the
+camera. A separate helper worker samples that same native camera at up to 5 fps into a bounded,
+320px-wide top-down BMP mailbox, atomically replacing the latest frame in a private temporary
+directory. Electron reads one frame at a time and relays a JPEG through the same preview
+controller. Closing the helper stops polling and removes the directory, including incomplete
+writes. The worker does not change the recording encoder or its clock. Rebuild the Windows
+helper to enable preview during native takes; an older helper cannot publish those frames.
+
+Hiding or resizing retains the window id. macOS capture excludes that id alongside the HUD
+and Notes, including windows hidden when capture starts: the helper lists off-screen windows
+only while one of the windows it must exclude is hidden, and on-screen windows otherwise. This
+requires rebuilding the native helper. Windows uses content protection for the preview (which does not use click-through).
+`OPENSCREEN_DISABLE_CONTENT_PROTECTION=1` also disables Windows preview exclusion: use it
+only for UI inspection, never for capture-exclusion evidence.
+
+Linux has no portal API to exclude an app window from a monitor capture. Preview is available
+while idle and during native **window** recordings. Before opening the portal, the controller
+hides it; only a confirmed `window` source allows it to return. Monitor, virtual, unknown, and
+browser-fallback takes keep it hidden, including after show/hide requests. The HUD hides
+the preview toggle until recording ends. The camera sidecar
+continues recording normally. Supporting a visible preview during full-monitor Linux capture
+would require compositor-specific exclusion support; this implementation does not claim it.
 
 ## Capture backends
 
@@ -43,7 +83,7 @@ Stopping is the part of that boundary that has broken repeatedly (issues #34, #1
 | Schema | `schemaVersion: 2` | `schemaVersion: 1` | `schemaVersion: 1` |
 | Source identity | `sourceId`, `displayId`, optional `windowHandle` | `sourceId`, `displayId`, optional `windowId` | **None, and none is possible.** See below |
 | Video | FPS, dimensions, bitrate | FPS, dimensions, bitrate, and `hideSystemCursor` | FPS and optional bitrate; dimensions come from what the compositor negotiates |
-| Audio | System loopback and selected microphone flags/device metadata | System audio and microphone flags/device metadata; the microphone needs macOS 15 (`captureMicrophone`), so the HUD and the Rec stage do not offer it on 13 and 14, and a take that asks anyway records without it and reports `microphone-unavailable` | System and microphone flags; the microphone is matched by PipeWire `node.description`, not by Chromium device id |
+| Audio | System loopback and selected microphone flags/device metadata | System audio and microphone flags/device metadata; the microphone needs macOS 15 (`captureMicrophone`), so the HUD and the Rec stage do not offer it on 13 and 14, and a take that asks anyway records without it and reports `microphone-unavailable`; with no audio input listed it records without it and reports `microphone-not-found` | System and microphone flags; the microphone is matched by PipeWire `node.description`, not by Chromium device id |
 | Webcam | Native Media Foundation first, exact Electron-resolved DirectShow fallback; muxed into primary MP4 by default | Electron sidecar attached to the session | Electron sidecar attached to the session |
 | Output | `screenPath`, session manifest, and optional `webcamPath` | `screenPath` and session manifest | `screenPath`, session manifest, and a `.cursor.json` sidecar |
 | Runtime control | stdin pause/resume/stop/cancel; JSON events plus legacy text compatibility | Process events and the same lifecycle commands as the process boundary evolves | stdin pause/resume/stop; NDJSON events on stdout |
@@ -80,6 +120,38 @@ The Linux helper mixes the same two sources into one AAC track as well (`AudioMi
 
 Cursor samples are persisted as cursor telemetry rather than baked into editable-overlay recordings. The loader resolves the sidecar at `<videoPath>.cursor.json` or through the recording links; see [cursor.md](cursor.md) for the telemetry format and rendering path.
 
+## macOS Presenter Overlay and independent camera recording
+
+Presenter Overlay is a macOS screen-sharing effect. It composites the person into the
+screen video; it does not create OpenScreen's independently editable camera track.
+Apple documents that enabling the effect changes the camera feed available to other
+capture sessions ([ScreenCaptureKit at WWDC23](https://developer.apple.com/videos/play/wwdc2023/10136/)).
+
+The effect is observed through the primary screen stream's
+`SCStreamDelegate.outputVideoEffectDidStart(for:)` and
+`outputVideoEffectDidStop(for:)` callbacks. The auxiliary system-audio stream is ignored.
+
+The helper emits additive warning events. The main process associates them with the
+current take and whether an independent camera recorder actually started; the renderer
+accepts only its starting or current recording ID. `webcam.enabled` reports that recorder,
+not the UI toggle, so a camera that failed to start does not produce a false warning. The
+start response also carries a state snapshot so early callbacks are not lost. Duplicate
+transitions are coalesced.
+
+Once an effect has overlapped independent camera recording, disabling it does not clear
+the warning: missing earlier frames cannot be recovered by switching the effect off.
+The HUD shows only this in-take camera warning. The same short message travels through
+the existing recording-import warning path into the editor as a toast. Camera-off
+effect changes do not produce UI. Starting a new take resets this history. No effect
+notification automatically stops or pauses a take, deletes a track, switches modes, or
+promises camera recovery.
+
+These notices do not implement simultaneous independent-camera compatibility with
+Presenter Overlay. System effect availability and composition remain controlled by
+macOS and the selected source. Not validated: Presenter Overlay already active when a
+take starts, Large mode, full-display captures, other macOS versions or devices, and
+packaged builds.
+
 ## Known gaps
 
 - A window with odd client dimensions can produce black video: H.264 encoding requires even dimensions (`electron/native/wgc-capture/src/wgc_session.cpp:38`).
@@ -88,5 +160,7 @@ Cursor samples are persisted as cursor telemetry rather than baked into editable
 - Linux/Wayland can produce no usable frames on the `getDisplayMedia` fallback because Chromium initializes Vulkan against the Ozone Wayland backend. The PipeWire helper path is unaffected.
 - On Linux the compositor's source picker appears on every recording. That is deliberate — see "Why Linux sends no source identity" — but it is an interruption, and there is currently no way to reuse a previous choice without also making it impossible to change.
 - Holding a portal session across the countdown means the compositor's "screen is being shared" indicator is up before recording begins. That is honest — access really has been granted — but the user can click it to revoke, or close the window they picked. The helper's exit surfaces as a rejected `waitUntilSourceSelected`; the session is not yet subscribed to the portal's `Session::Closed` signal, so a revocation is reported as a failed start rather than a specific message.
+- On Linux a window take keeps the window's client-side shadow as an opaque black border. The helper does honour mutter's `SPA_META_VideoCrop`, but for a window that crop is the window's *buffer* (`meta_window_actor_get_buffer_bounds`: the whole surface, at 0,0). A client that draws its own decorations, such as GTK or libadwaita, draws its drop shadow inside that buffer, around the visible geometry it declares through `xdg_surface.set_window_geometry`. mutter knows that geometry but puts nothing in the stream that carries it. It clears the stream buffer to transparent before painting the window, so the shadow arrives with alpha below 255 and the margin beyond it with alpha 0. H.264 has no alpha, so all of it encodes as black. Measured on a GNOME 46 terminal take of 866×628: bands of exact RGB 0,0,0, 26, 23, 26 and 28 px wide on the left, top, right and bottom. Cropping to the window means finding its opaque bounds in the alpha channel. On the default zero-copy path (dmabuf → VAAPI) that needs a GPU readback, which the importer deliberately never does (`dmabuf_import.rs`, #534 and #576). It also needs a rule for translucent windows and for a window resized after the encoder size is committed. Until then, the editor's Crop tool removes the band. A maximized window draws no shadow.
+- On Linux a window take in which the pointer never enters the window has no cursor data. This was observed in the v2.1.0-rc.1 pass (GNOME 46). In a 22.8 s take of a terminal window, the pointer went only to the top-bar tray icon and its *Stop Recording* item, never over the window. The take logged `cursorSamples: 0` and wrote no `.cursor.json`. The two screen takes of the same session logged 1867 and 464. `stop-native-linux-recording` writes no sidecar for a take without samples, so the editor shows no Cursor facet for it. No `no-cursor-metadata` warning was logged, so the cursor metadata block was negotiated; no valid cursor arrived in it. The explanation comes from reading the mutter 46.2 source, and is consistent with this take. In `meta_screen_cast_window_stream_src_set_cursor_metadata`, mutter writes `SPA_META_Cursor` into a window stream only while `meta_window_has_pointer()` holds, meaning the pointer's actor is inside the window's. Otherwise it clears the metadata (`id = 0`). A take with the pointer *inside* the window has not been observed yet. Per that code, mutter then reports the pointer relative to the window buffer, and `emit_sample` records it against the same rectangle the file shows. So the gap would come from the compositor, not from the mapping.
 - `preferSoftwareEncoder` is read when recording starts. The recorder has no UI for setting it; Windows also accepts `OPENSCREEN_WGC_PREFER_SOFTWARE_ENCODER=true` in the helper request path.
 - The `encoder-selection` event's `video` field ("default", "software-preferred", "software-fallback") names which *configuration path* `MFEncoder::initialize` took, not which encoder Media Foundation actually picked; `videoEncoderRuntime` ("hardware", "software", or "unknown") answers that, by walking the sink writer's own transform pipeline after `BeginWriting()` for a node that self-identifies as hardware (`MFT_ENUM_HARDWARE_URL_Attribute`). It exists because of what it found (getopenscreen/openscreen#460): `MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS` defaults to FALSE, and until this was fixed, leaving it unset on the "default" (non-DXGI) path meant the sink writer only ever considered software MFTs there, even on a machine with a working hardware H.264 encoder — "default" recording was, in practice, software-encoded on every machine that had not separately opted into the DXGI path above. `createSinkWriter` now sets that attribute to TRUE whenever `forceSoftwareEncoder` is false, DXGI device manager or not, so a hardware encoder is used on the "default" path when one is registered and working — which is most of the point, since it is weak-CPU machines running the software encoder that blow the stop-timeout budget in the first place. `videoEncoderRuntime` stays in the event to catch the cases that don't fit that story: a machine with no real hardware encoder falling back to software regardless, or a hardware encoder that itself turns out to be the slow or unstable one.

@@ -42,6 +42,13 @@ const TOOLTIP_KEYS: Record<string, string[]> = {
 		"deviceSettings.title",
 		"deviceSettings.close",
 	],
+	timeline: [
+		"trails.zoomIn",
+		"trails.zoomOut",
+		"trails.zoomInCut",
+		"trails.zoomOutCut",
+		"trails.pan",
+	],
 };
 
 function read(locale: string, namespace: string, key: string): string {
@@ -91,7 +98,7 @@ const LONG_TAIL_KEYS: Record<string, string[]> = {
 		"transcript.correctedWord",
 	],
 	launch: ["tooltips.notesToolbar.mirrorTip"],
-	editor: ["preview.webcamPreview"],
+	editor: ["preview.webcamPreview", "editClipDialog.rotationTip"],
 };
 const longTailEntries = Object.entries(LONG_TAIL_KEYS).flatMap(([namespace, keys]) =>
 	keys.map((key) => [namespace, key] as const),

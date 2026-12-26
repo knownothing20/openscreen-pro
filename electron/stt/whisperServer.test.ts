@@ -4,7 +4,17 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeSamplesAsWav } from "./wav";
-import { WhisperServerManager } from "./whisperServer";
+import { inferenceThreads, WhisperServerManager } from "./whisperServer";
+
+// Every fake child carries a made-up pid: renicing it for real would touch
+// whatever process on the test machine happens to own that number.
+vi.mock("node:os", async (importOriginal) => {
+	const actual = await importOriginal<
+		typeof import("node:os") & { default?: Partial<typeof import("node:os")> }
+	>();
+	const setPriority = vi.fn();
+	return { ...actual, setPriority, default: { ...(actual.default ?? {}), setPriority } };
+});
 
 vi.mock("node:child_process", async (importOriginal) => {
 	// `node:child_process` is CJS, so the ESM namespace also carries a `default`
@@ -255,7 +265,11 @@ describe("WhisperServerManager", () => {
 	});
 
 	describe("WhisperServerManager language normalization", () => {
-		function captureFormField(language: string | undefined): Promise<string | null> {
+		function captureFormField(
+			language: string | undefined,
+			prompt?: string,
+			field = "language",
+		): Promise<string | null> {
 			return new Promise((resolve, reject) => {
 				let resolvedText: string | null = null;
 				const fakeJson = {
@@ -268,7 +282,7 @@ describe("WhisperServerManager", () => {
 					vi.fn(async (_url: string, init: RequestInit) => {
 						const body = init?.body as FormData | undefined;
 						if (body && typeof (body as FormData).get === "function") {
-							resolvedText = (body as FormData).get("language") as string | null;
+							resolvedText = (body as FormData).get(field) as string | null;
 						}
 						return new Response(JSON.stringify(fakeJson), { status: 200 });
 					}),
@@ -281,6 +295,7 @@ describe("WhisperServerManager", () => {
 						await mgr.transcribe({
 							samples: new Float32Array(1600),
 							language,
+							prompt,
 						});
 						resolve(resolvedText);
 					} catch (e) {
@@ -303,6 +318,16 @@ describe("WhisperServerManager", () => {
 		it("passes through an explicit ISO 639-1 code like 'fr' unchanged", async () => {
 			const sent = await captureFormField("fr");
 			expect(sent).toBe("fr");
+		});
+
+		it("sends the project's names and terms as a glossary prompt", async () => {
+			const sent = await captureFormField("auto", "  OpenScreen, whisper.cpp. \n", "prompt");
+			expect(sent).toBe("Glossary: OpenScreen, whisper.cpp.");
+		});
+
+		it("sends no prompt field when the names and terms are blank", async () => {
+			expect(await captureFormField("auto", undefined, "prompt")).toBeNull();
+			expect(await captureFormField("auto", "   ", "prompt")).toBeNull();
 		});
 
 		afterEach(() => {
@@ -534,11 +559,53 @@ describe("WhisperServerManager", () => {
 				expect(args).not.toContain("--cuda");
 				expect(args).not.toContain("--int8");
 				expect(args).not.toContain("--vad");
+				// A CPU-labelled helper is CPU from the first launch: the macOS x64 build
+				// still carries ggml's default-on Metal backend (#1594).
+				expect(args).toContain("--cpu");
+				expect(args[args.indexOf("--threads") + 1]).toBe(String(inferenceThreads()));
+				const os = await import("node:os");
+				expect(vi.mocked(os.default.setPriority)).toHaveBeenCalledWith(1234, 10);
+
+				// An explicit binary with no backend is auto: its CPU default is a label only.
+				await new WhisperServerManager().start({ modelPath, binaryPath: fakeBinaryPath });
+				expect(vi.mocked(spawn).mock.calls[1]?.[1]).not.toContain("--cpu");
 			} finally {
 				vi.unstubAllGlobals();
 			}
 		} finally {
 			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("decodes on the physical cores, not every logical one", () => {
+		expect(inferenceThreads(12)).toBe(6);
+		expect(inferenceThreads(1)).toBe(1);
+	});
+
+	it("kills a helper whose /inference timed out, so a retry does not queue behind it", async () => {
+		const child = Object.assign(new EventEmitter(), {
+			kill: vi.fn(() => {
+				queueMicrotask(() => child.emit("exit", null));
+				return true;
+			}),
+		});
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				throw new DOMException("The operation timed out.", "TimeoutError");
+			}),
+		);
+		try {
+			const mgr = new WhisperServerManager();
+			(mgr as unknown as { process: unknown; port: number }).process = child;
+			(mgr as unknown as { process: unknown; port: number }).port = 9999;
+			await expect(mgr.transcribe({ samples: new Float32Array(1600) })).rejects.toThrow(
+				/timed out after 280s/,
+			);
+			expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+			expect(mgr.status.running).toBe(false);
+		} finally {
+			vi.unstubAllGlobals();
 		}
 	});
 

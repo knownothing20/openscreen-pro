@@ -54,6 +54,26 @@ function bindingToAccelerator(binding: ShortcutBinding): string {
 // to register the other, and the marker's teardown would take the app's shortcut with it.
 const registeredAccelerators = new Map<string, string>();
 
+let globalShortcutsGranted = true;
+
+/**
+ * Whether the session grants global shortcuts at all, asked only once a registration
+ * failed: a key nothing uses, so a refusal of it means "none", not "this one is taken".
+ */
+function sessionGrantsGlobalShortcuts(): boolean {
+	const probe = "CommandOrControl+Alt+Shift+F24";
+	if (!globalShortcut.register(probe, () => undefined)) {
+		return false;
+	}
+	globalShortcut.unregister(probe);
+	return true;
+}
+
+/** Whether Open App can be a global shortcut in this session. */
+export function isGlobalShortcutAvailable(): boolean {
+	return globalShortcutsGranted;
+}
+
 function registerShortcut(
 	action: string,
 	binding: ShortcutBinding,
@@ -61,7 +81,7 @@ function registerShortcut(
 ): boolean {
 	const accelerator = bindingToAccelerator(binding);
 
-	if (accelerator === registeredAccelerators.get(action)) {
+	if (!globalShortcutsGranted || accelerator === registeredAccelerators.get(action)) {
 		return true;
 	}
 
@@ -78,8 +98,16 @@ function registerShortcut(
 	} else {
 		console.warn(`Failed to register global shortcut: ${accelerator} (${action})`);
 	}
-
-	return success;
+	if (success) return true;
+	if (registeredAccelerators.size === 0 && !sessionGrantsGlobalShortcuts()) {
+		globalShortcutsGranted = false;
+		console.warn(
+			`This session grants no global shortcut; Open App (${accelerator}) is unavailable.`,
+		);
+		return true;
+	}
+	console.warn(`Failed to register global shortcut: ${accelerator}`);
+	return false;
 }
 
 function unregisterShortcut(action: string): void {

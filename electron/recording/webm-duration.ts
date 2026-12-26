@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import { fixParsedWebmDuration } from "@fix-webm-duration/fix";
 import { WebmFile } from "@fix-webm-duration/parser";
+import { renameWithRetry } from "../atomic-rename";
 
 export type DurationPatchResult =
 	| { patched: true }
@@ -31,12 +32,10 @@ export async function patchWebmDurationOnDisk(
 	let fileHandle: fs.FileHandle | null = null;
 	const tmpPath = `${filePath}.duration-patch.tmp`;
 	try {
-		const stat = await fs.stat(filePath);
-		if (stat.size < HEADER_CHUNK_SIZE) {
-			// Fallback: If file is smaller than 2MB, just use the in-memory method.
-			return await patchWebmDurationInMemory(filePath, durationMs);
-		}
-
+		// Use the header-only splice even for small recordings. The parser treats an
+		// unknown-sized Cluster as opaque bytes, then serializes it with a finite
+		// size enclosing every later Cluster. That corrupts MediaRecorder's stream.
+		// Keeping all Cluster bytes verbatim preserves their original boundaries.
 		fileHandle = await fs.open(filePath, "r");
 		const buffer = Buffer.alloc(HEADER_CHUNK_SIZE);
 		const { bytesRead } = await fileHandle.read(buffer, 0, HEADER_CHUNK_SIZE, 0);
@@ -143,7 +142,7 @@ export async function patchWebmDurationOnDisk(
 			ws.destroy();
 		}
 
-		await fs.rename(tmpPath, filePath);
+		await renameWithRetry(tmpPath, filePath);
 		return { patched: true };
 	} catch (error) {
 		console.error(`[webm-duration] failed to patch ${filePath} using optimized method:`, error);
@@ -187,7 +186,7 @@ async function patchWebmDurationInMemory(
 		);
 		try {
 			await fs.writeFile(tmpPath, patchedBytes);
-			await fs.rename(tmpPath, filePath);
+			await renameWithRetry(tmpPath, filePath);
 			return { patched: true };
 		} catch (writeError) {
 			console.error(`[webm-duration] failed to write patched ${filePath}:`, writeError);

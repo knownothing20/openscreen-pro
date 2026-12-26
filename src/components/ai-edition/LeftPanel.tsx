@@ -1,18 +1,23 @@
-import { ArrowLeft, Check, Loader2, X } from "lucide-react";
+import { ArrowLeft, Check, Loader2, Square, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useEditorDialogActions, useEditorDialogSection } from "@/contexts/EditorDialogsContext";
 import { useScopedT } from "@/contexts/I18nContext";
+import { type ChatExecutionStep, updateExecutionStep } from "@/lib/ai-edition/chatExecution";
+import { ensureDocument } from "@/lib/ai-edition/schema";
 import {
 	applyAgentDocumentIfCurrent,
 	runAgentTurn,
 } from "@/lib/ai-edition/store/agentDocumentApply";
 import { useProjectStore } from "@/lib/ai-edition/store/projectStore";
+import { past, type Snapshot } from "@/lib/ai-edition/store/undoStack";
 import { useChatPromptBus } from "@/lib/ai-edition/store/useChatPromptBus";
 import { nativeBridgeClient } from "@/native/client";
 import type {
+	AgentTurnUsage,
 	AiEditionChatEvent,
 	AiEditionLlmConfig,
 	AiEditionToolCallSummary,
@@ -23,16 +28,26 @@ import {
 	PROVIDER_DEFINITIONS,
 	type ReasoningEffort,
 } from "../../../electron/ai-edition/provider-registry";
+import { ChatExecutionSteps } from "./ChatExecutionSteps";
+import { ChatMarkdown } from "./ChatMarkdown";
+import { ChatUsageSummary } from "./ChatUsageSummary";
 import { ChatWelcome } from "./ChatWelcome";
 import { canSendChat } from "./chatAvailability";
+import { adoptStoredUserMessage } from "./chatTranscript";
 import { ChatHistoryModal } from "./Modals";
 import styles from "./NewEditorShell.module.css";
+import { type Review, TurnReview } from "./TurnReview";
 import { useChatBudget } from "./useChatBudget";
 
 interface ChatDisplayMessage {
+	usage?: AgentTurnUsage;
+	durationMs?: number;
+	executionSteps?: ChatExecutionStep[];
+	stopped?: boolean;
 	id?: string;
 	role: string;
 	content: string;
+	/** ISO timestamp, as the main process stores it; formatted only where it is drawn (#1134). */
 	time?: string;
 	toolCalls?: AiEditionToolCallSummary[];
 	// ponytail: axcut parity — non-null on user messages that have a
@@ -43,6 +58,12 @@ interface ChatDisplayMessage {
 	// above the answer. Ephemeral — only present for the turn that streamed it;
 	// reloading a session won't show past traces.
 	thinking?: string;
+}
+
+/** A message's clock time; a stored value that is no date is shown as stored. */
+function formatMessageTime(time: string): string {
+	const date = new Date(time);
+	return Number.isNaN(date.getTime()) ? time : date.toLocaleTimeString();
 }
 
 // Quick-access model picker anchored to the composer's model pill — mirrors
@@ -399,7 +420,7 @@ function ThinkingBlock({
 						font: "400 12px/1.5 var(--font-body)",
 					}}
 				>
-					{text}
+					<ChatMarkdown text={text} />
 				</div>
 			) : (
 				<div
@@ -419,7 +440,16 @@ function ThinkingBlock({
 	);
 }
 
-export function ChatStripPanel() {
+export function ChatStripPanel({ onUndoTurn }: { onUndoTurn?: () => void } = {}) {
+	const [previewFirst, setPreviewFirst] = useState(false);
+	const [review, setReview] = useState<Review | null>(null);
+	const pendingReview = useRef<Review | null>(null);
+	const [lastTurn, setLastTurn] = useState<{
+		revision: number;
+		session: string;
+		entry: Snapshot;
+	} | null>(null);
+	const revision = useProjectStore((s) => s.revision);
 	const t = useScopedT("editor");
 	const tc = useScopedT("common");
 	// The Auto-enhance confirmation is timeline-owned copy, fired from here —
@@ -429,7 +459,28 @@ export function ChatStripPanel() {
 	const [messages, setMessages] = useState<ChatDisplayMessage[]>([]);
 	const [input, setInput] = useState("");
 	const [busy, setBusy] = useState(false);
+	const [rewinding, setRewinding] = useState(false);
+	const rewindInFlight = useRef(false);
+	const [stopping, setStopping] = useState(false);
+	const [liveText, setLiveText] = useState("");
+	const [liveUsage, setLiveUsage] = useState<AgentTurnUsage>();
+	const [sessionReloadVersion, setSessionReloadVersion] = useState(0);
+	const transcriptVersionRef = useRef(0);
+	const viewVersionRef = useRef(0);
+	const sessionListRequestRef = useRef(0);
+	const [liveSteps, setLiveSteps] = useState<ChatExecutionStep[]>([]);
+	const latestRunIdRef = useRef<string | null>(null);
+	const runRef = useRef<{
+		id: string;
+		projectId: string;
+		sessionId: string | null;
+		stopping: boolean;
+		thinking: string;
+	} | null>(null);
+	const viewRef = useRef({ projectId, sessionId: null as string | null });
 	const [llmConfig, setLlmConfig] = useState<AiEditionLlmConfig | null>(null);
+	const [llmSnapshotLoading, setLlmSnapshotLoading] = useState(true);
+	const llmSnapshotRequestRef = useRef(0);
 	// The dialog itself is mounted in App.tsx so the app menu can reach it from every mode
 	// (issue #420); this panel only asks for it to be opened, and watches it close.
 	const dialogSection = useEditorDialogSection();
@@ -449,30 +500,25 @@ export function ChatStripPanel() {
 	// freshly-created empty one.
 	const activeSessionIdRef = useRef<string | null>(activeSessionId);
 	activeSessionIdRef.current = activeSessionId;
+	if (viewRef.current.projectId !== projectId) viewVersionRef.current += 1;
+	viewRef.current = { projectId, sessionId: activeSessionId };
 	const scrollRef = useRef<HTMLDivElement | null>(null);
 	// ponytail: live reasoning trace for the in-flight turn. Reset at send()
 	// start; deltas append through the chat-event subscription; once the run
 	// resolves we copy it onto the assistant message and clear it.
 	const [thinkingText, setThinkingText] = useState("");
 	const [thinkingExpanded, setThinkingExpanded] = useState(false);
-	// sessionId of the in-flight run — late events for prior runs (or for
-	// other windows) are ignored so a stale stream can't pollute the new turn.
-	const thinkingRunSessionRef = useRef<string | null>(null);
+
 	// Per-message expand state for completed turns. Using a Set keeps the
 	// default-collapsed preview lightweight and the click-to-expand obvious.
 	const [thinkingExpandedIds, setThinkingExpandedIds] = useState<Set<string>>(() => new Set());
 	const [reasoningOpen, setReasoningOpen] = useState(false);
-	const reasoningButtonRef = useRef<HTMLButtonElement | null>(null);
-	const [reasoningMenuRect, setReasoningMenuRect] = useState<{
-		left: number;
-		bottom: number;
-	} | null>(null);
 	const [reasoningBusy, setReasoningBusy] = useState(false);
 	// null until the first llmGetSnapshot() lands: "unknown", not "none".
 	const [connectedProviders, setConnectedProviders] = useState<string[] | null>(null);
 	// unknown ≠ none; see chatAvailability.ts.
 	const canChat = canSendChat(llmConfig, connectedProviders);
-	const sendDisabled = busy || !input.trim() || !canChat;
+	const sendDisabled = busy || rewinding || !input.trim() || !canChat;
 	const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
 	const modelButtonRef = useRef<HTMLButtonElement | null>(null);
 	const [modelPopoverRect, setModelPopoverRect] = useState<{
@@ -482,18 +528,33 @@ export function ChatStripPanel() {
 	} | null>(null);
 
 	const refreshLlm = useCallback(async () => {
+		const request = ++llmSnapshotRequestRef.current;
+		setLlmSnapshotLoading(true);
 		try {
 			const snap = await nativeBridgeClient.aiEdition.llmGetSnapshot();
+			if (request !== llmSnapshotRequestRef.current) return;
 			setLlmConfig(snap.config);
 			setConnectedProviders(snap.connectedProviders);
 		} catch {
 			// ponytail: silent
+		} finally {
+			if (request === llmSnapshotRequestRef.current) setLlmSnapshotLoading(false);
 		}
 	}, []);
 
 	const refreshSessions = useCallback(async (pid: string, preferFirst = false) => {
+		const request = ++sessionListRequestRef.current;
+		const version = viewVersionRef.current;
+		const transcriptVersion = transcriptVersionRef.current;
 		try {
 			const list = await nativeBridgeClient.aiEdition.chatListSessions(pid);
+			if (
+				viewRef.current.projectId !== pid ||
+				request !== sessionListRequestRef.current ||
+				version !== viewVersionRef.current ||
+				transcriptVersion !== transcriptVersionRef.current
+			)
+				return;
 			setSessions(list);
 			if (list.length === 0) {
 				setActiveSessionId(null);
@@ -516,22 +577,84 @@ export function ChatStripPanel() {
 		if (!providerSettingsOpen) void refreshLlm();
 	}, [providerSettingsOpen, refreshLlm]);
 
-	// ponytail: subscribe to streamed chat events so the reasoning trace (and
-	// any future streaming text deltas) lands live instead of arriving all at
-	// once when chatRun resolves. We only act on `thinking` here — text deltas
-	// are ignored in the renderer today because the chat already renders the
-	// final assistant text on chatRun resolve, and a parallel live stream
-	// would race the final message. Add `text` handling when that flow lands.
-	useEffect(() => {
-		const unsubChatEvent = window.electronAPI.onAiEditionChatEvent((event: AiEditionChatEvent) => {
-			if (event.kind !== "thinking") return;
-			if (event.sessionId !== thinkingRunSessionRef.current) return;
-			setThinkingText((prev) => prev + event.delta);
-		});
-		return unsubChatEvent;
+	const abandonRun = useCallback(() => {
+		pendingReview.current?.resolve(false);
+		const run = runRef.current;
+		if (!run) return;
+		runRef.current = null;
+		if (run.sessionId) {
+			void nativeBridgeClient.aiEdition
+				.chatCancel(run.projectId, run.sessionId, run.id)
+				.catch(() => undefined);
+		}
 	}, []);
 
 	useEffect(() => {
+		const unsubscribe = window.electronAPI.onAiEditionChatEvent((event: AiEditionChatEvent) => {
+			const run = runRef.current;
+			if (
+				!run ||
+				event.runId !== run.id ||
+				event.projectId !== run.projectId ||
+				event.sessionId !== run.sessionId
+			)
+				return;
+			if (
+				viewRef.current.projectId !== run.projectId ||
+				viewRef.current.sessionId !== run.sessionId
+			)
+				return;
+			if (event.kind === "thinking") {
+				run.thinking += event.delta;
+				setThinkingText(run.thinking);
+			} else if (event.kind === "text") setLiveText((prev) => prev + event.delta);
+			else if (event.kind === "usage") setLiveUsage(event.usage);
+			else if (event.kind === "executionStep")
+				setLiveSteps((previous) => updateExecutionStep(previous, event.step));
+		});
+		return () => {
+			unsubscribe();
+			abandonRun();
+		};
+	}, [abandonRun]);
+
+	useEffect(() => {
+		const run = runRef.current;
+		if (run && (run.projectId !== projectId || run.sessionId !== activeSessionId)) {
+			abandonRun();
+			setBusy(false);
+			setStopping(false);
+			setThinkingText("");
+			setLiveText("");
+			setLiveUsage(undefined);
+			setLiveSteps([]);
+		}
+	}, [projectId, activeSessionId, abandonRun]);
+
+	const stop = async () => {
+		const run = runRef.current;
+		if (!run || run.stopping) return;
+		run.stopping = true;
+		setStopping(true);
+		if (!run.sessionId) return; // session creation is still pending; send() will stop there.
+		try {
+			await nativeBridgeClient.aiEdition.chatCancel(run.projectId, run.sessionId, run.id);
+		} catch (error) {
+			if (runRef.current !== run) return;
+			run.stopping = false;
+			setStopping(false);
+			toast.error(t("chat.stopFailed"), {
+				description: error instanceof Error ? error.message : String(error),
+			});
+		}
+	};
+
+	useEffect(() => {
+		setSessions([]);
+		setActiveSessionId(null);
+		activeSessionIdRef.current = null;
+		setMessages([]);
+		setLiveUsage(undefined);
 		if (!projectId) {
 			setSessions([]);
 			setActiveSessionId(null);
@@ -541,17 +664,30 @@ export function ChatStripPanel() {
 		void refreshSessions(projectId, true);
 	}, [projectId, refreshSessions]);
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reload persisted results when an abandoned turn finishes saving.
 	useEffect(() => {
 		if (!projectId || !activeSessionId) {
 			setMessages([]);
 			return;
 		}
+		if (runRef.current?.projectId === projectId && runRef.current.sessionId === activeSessionId)
+			return;
+		let disposed = false;
+		const version = transcriptVersionRef.current;
 		void (async () => {
 			try {
 				const session = await nativeBridgeClient.aiEdition.chatSelectSession(
 					projectId,
 					activeSessionId,
 				);
+				if (
+					disposed ||
+					version !== transcriptVersionRef.current ||
+					runRef.current ||
+					viewRef.current.projectId !== projectId ||
+					viewRef.current.sessionId !== activeSessionId
+				)
+					return;
 				if (session) {
 					setMessages(
 						session.messages.map((m) => ({
@@ -560,7 +696,11 @@ export function ChatStripPanel() {
 							content: m.content,
 							time: m.createdAt,
 							toolCalls: m.toolCalls,
+							usage: m.usage,
+							durationMs: m.durationMs,
+							executionSteps: m.executionSteps,
 							checkpointId: m.checkpointId ?? null,
+							stopped: m.stopped,
 						})),
 					);
 				} else {
@@ -570,15 +710,18 @@ export function ChatStripPanel() {
 				// ponytail: silent — shim mode
 			}
 		})();
-	}, [projectId, activeSessionId]);
+		return () => {
+			disposed = true;
+		};
+	}, [projectId, activeSessionId, sessionReloadVersion]);
 
 	useEffect(() => {
 		scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
 	});
 
 	const send = async (overrideText?: string) => {
-		const text = (overrideText ?? input).trim();
-		if (!projectId || !text || busy) return;
+		const text = overrideText ?? input;
+		if (!projectId || !text.trim() || busy || runRef.current || rewindInFlight.current) return;
 		// ponytail: nothing to talk to. Bounce to the settings modal instead of
 		// firing a doomed request. The composer is disabled in this state too,
 		// but Auto-enhance calls send() directly and Enter can slip through.
@@ -587,14 +730,32 @@ export function ChatStripPanel() {
 			openProviderSettings();
 			return;
 		}
+		const run = {
+			id: crypto.randomUUID(),
+			projectId,
+			sessionId: activeSessionId,
+			stopping: false,
+			thinking: "",
+		};
+		runRef.current = run;
+		latestRunIdRef.current = run.id;
+		const isCurrent = () =>
+			runRef.current === run &&
+			viewRef.current.projectId === projectId &&
+			viewRef.current.sessionId === run.sessionId;
+		transcriptVersionRef.current += 1;
+		setLiveUsage(undefined);
 		setInput("");
 		setBusy(true);
+		setStopping(false);
+		setLiveText("");
+		setLiveSteps([]);
 		// ponytail: prepare the live reasoning-trace accumulator. Late events
 		// from a previous run (or from another panel/window) won't match this
 		// sessionId and are dropped by the subscription above.
 		setThinkingText("");
 		setThinkingExpanded(false);
-		thinkingRunSessionRef.current = null;
+
 		// ponytail: pre-seed the user message so the rewind ↩ button is
 		// available before the server confirms. Mirrors axcut's
 		// `before-message` checkpoint that runChat records in chat-service.
@@ -605,7 +766,7 @@ export function ChatStripPanel() {
 				id: optimisticUserId,
 				role: "user",
 				content: text,
-				time: new Date().toLocaleTimeString(),
+				time: new Date().toISOString(),
 				checkpointId: optimisticUserId,
 			},
 		]);
@@ -617,90 +778,174 @@ export function ChatStripPanel() {
 			if (!sessionId) {
 				const created = await nativeBridgeClient.aiEdition.chatCreateSession(projectId);
 				sessionId = created.id;
+				if (!isCurrent()) return;
+				if (run.stopping) {
+					setMessages((prev) => prev.filter((message) => message.id !== optimisticUserId));
+					setInput(text);
+					return;
+				}
+				run.sessionId = sessionId;
+				viewRef.current.sessionId = sessionId;
 				setSessions((prev) => [...prev, created]);
 				setActiveSessionId(sessionId);
 			}
-			// ponytail: start collecting the live reasoning trace for THIS run —
-			// the subscription only appends deltas whose sessionId matches.
-			thinkingRunSessionRef.current = sessionId;
-			// Send the current document snapshot so the agent can run edit tools
-			// against it (P1). Falls back to text-only chat when no doc is open.
-			// `runAgentTurn` reads the document AND the revision it is at from one snapshot
-			// before the turn starts, so a manual edit landing while the agent works is
-			// detectable when its answer comes back.
+			if (!isCurrent() || run.stopping) return;
+			run.sessionId = sessionId;
+			// Capture the document and its revision together before awaiting the turn.
+			// Stop returns the completed tools' aggregate too: commit it once so the
+			// entire turn has one save and one undo step, regardless of tool count.
+			const before = useProjectStore.getState().document;
 			const { result, applyDocument } = await runAgentTurn((documentSnapshot) =>
-				nativeBridgeClient.aiEdition.chatRun(projectId, sessionId, text, documentSnapshot),
+				nativeBridgeClient.aiEdition.chatRun(projectId, sessionId, text, documentSnapshot, run.id),
 			);
+			if (!isCurrent()) return;
+			if (result.document) {
+				const applyEdits = async (options?: { ignoreConflict?: boolean }) => {
+					try {
+						const oldTop = past.at(-1);
+						const applied = await applyDocument(options);
+						const top = past.at(-1);
+						if (
+							applied === "applied" &&
+							top &&
+							top !== oldTop &&
+							top.projectId === projectId &&
+							latestRunIdRef.current === run.id
+						) {
+							setLastTurn({
+								entry: top,
+								revision: useProjectStore.getState().revision,
+								session: sessionId,
+							});
+						}
+						if (applied === "save-failed") toast.error(t("chat.applyEditsFailed"));
+						return applied;
+					} catch (error) {
+						toast.error(t("chat.applyEditsFailed"), {
+							description: error instanceof Error ? error.message : String(error),
+						});
+						return "malformed" as const;
+					}
+				};
+				let accepted = true;
+				if (previewFirst && before) {
+					const after = ensureDocument(result.document);
+					if (after.project.id !== before.project.id) throw Error(t("chat.applyEditsFailed"));
+					accepted = await new Promise<boolean>((resolve) => {
+						const prompt: Review = {
+							before,
+							after,
+							resolve: (ok) => {
+								if (pendingReview.current !== prompt) return;
+								pendingReview.current = null;
+								setReview(null);
+								resolve(ok);
+							},
+						};
+						pendingReview.current = prompt;
+						setReview(prompt);
+					});
+					if (!isCurrent()) return;
+					if (!accepted) toast.info(t("phase.skipped"));
+				}
+				const applied = accepted ? await applyEdits() : null;
+				if (!isCurrent()) return;
+				if (applied === "conflict")
+					toast.warning(t("chat.agentEditConflict"), {
+						duration: Number.POSITIVE_INFINITY,
+						action: {
+							label: t("chat.applyAnyway"),
+							onClick: () => {
+								if (
+									latestRunIdRef.current !== run.id ||
+									viewRef.current.projectId !== projectId ||
+									viewRef.current.sessionId !== sessionId
+								)
+									return;
+								void applyEdits({ ignoreConflict: true });
+							},
+						},
+					});
+			}
+			setMessages((prev) => adoptStoredUserMessage(prev, optimisticUserId, result));
+			// A rewind confirmation opened during the turn names the message too. Stored without a
+			// checkpoint, the message has nothing to rewind to and the confirmation closes.
+			const storedId = result.userMessageId;
+			if (storedId) {
+				setRewindFor((open) =>
+					open?.messageId !== optimisticUserId
+						? open
+						: result.userMessageCheckpointId
+							? { ...open, messageId: storedId }
+							: null,
+				);
+			}
 			const assistant = result.assistantMessage;
 			if (result.success && assistant) {
-				if (result.document) {
-					const applyEdits = async (options?: { ignoreConflict?: boolean }) => {
-						try {
-							return await applyDocument(options);
-						} catch (err) {
-							// Only `ensureDocument` still throws here -- the agent handed back
-							// something that is not a document. A failed WRITE does not reach this:
-							// the store reports it itself and `applyDocument` answers "save-failed".
-							toast.error(t("chat.applyEditsFailed"), {
-								description: err instanceof Error ? err.message : String(err),
-							});
-							return "malformed" as const;
-						}
-					};
-					const applyResult = await applyEdits();
-					if (applyResult === "save-failed") {
-						// The store has already said WHY the write failed, with the native error.
-						// This says what it COST, without a description so the two do not repeat
-						// each other: the assistant's "done, I removed 14 silences" renders either
-						// way, so a bare save error next to it leaves the two unconnected.
-						toast.error(t("chat.applyEditsFailed"));
-					} else if (applyResult === "conflict") {
-						// The turn is not lost, it is just not automatically applied: the document
-						// is still in hand and the assistant's reply is about to be rendered as if
-						// the edits had landed. The thing that usually moves `revision` here is a
-						// background transcription finishing, not the user -- so dropping the whole
-						// turn on the floor and blaming "the project changed" costs them a minute
-						// of waiting and their tokens for something they never did. Let them take
-						// it. No auto-dismiss: it is the only way back to this document.
-						toast.warning(t("chat.agentEditConflict"), {
-							duration: Number.POSITIVE_INFINITY,
-							action: {
-								label: t("chat.applyAnyway"),
-								onClick: () => void applyEdits({ ignoreConflict: true }),
-							},
-						});
-					}
-				}
 				setMessages((prev) => [
 					...prev,
 					{
 						role: "assistant",
+						id: assistant.id,
+						usage: assistant.usage,
+						durationMs: assistant.durationMs,
 						content: assistant.content,
-						time: new Date().toLocaleTimeString(),
+						executionSteps: assistant.executionSteps,
+						stopped: assistant.stopped,
+						time: new Date().toISOString(),
 						toolCalls: assistant.toolCalls,
 						// ponytail: snapshot the live reasoning trace onto the
 						// finished message so it can be revisited (collapsed by
 						// default, click-to-expand) instead of vanishing. The
 						// live accumulator is cleared in `finally`.
-						thinking: thinkingText || undefined,
+						thinking: run.thinking || undefined,
 					},
 				]);
 				void refreshSessions(projectId);
 			} else {
+				if (result.userMessage) {
+					const user = result.userMessage;
+					setMessages((previous) =>
+						previous.map((message) =>
+							message.id === optimisticUserId || message.id === user.id
+								? {
+										...message,
+										id: user.id,
+										checkpointId: user.checkpointId ?? null,
+										usage: user.usage,
+										durationMs: user.durationMs,
+										executionSteps: user.executionSteps,
+									}
+								: message,
+						),
+					);
+				}
 				toast.error(result.error ?? t("chat.chatFailed"));
 			}
 		} catch (err) {
+			if (!isCurrent()) return;
 			toast.error(t("chat.chatFailed"), {
 				description: err instanceof Error ? err.message : String(err),
 			});
 		} finally {
-			setBusy(false);
-			// ponytail: stop accepting thinking deltas and drop the in-flight
-			// preview — the snapshot was either attached to the assistant
-			// message above, or there's no message to attach it to (failure).
-			thinkingRunSessionRef.current = null;
-			setThinkingText("");
-			setThinkingExpanded(false);
+			if (isCurrent()) {
+				runRef.current = null;
+				setBusy(false);
+				setStopping(false);
+				setThinkingText("");
+				setLiveText("");
+				setLiveUsage(undefined);
+				setLiveSteps([]);
+				setThinkingExpanded(false);
+			} else if (
+				!runRef.current &&
+				viewRef.current.projectId === projectId &&
+				viewRef.current.sessionId === run.sessionId
+			) {
+				// A cancelled turn can finish saving after the user returns to its session.
+				transcriptVersionRef.current += 1;
+				setSessionReloadVersion((version) => version + 1);
+			}
 		}
 	};
 
@@ -713,14 +958,33 @@ export function ChatStripPanel() {
 	// ponytail: one producer today, so the toast copy is assumed to be its own.
 	// A second producer needs the bus to carry its confirmation string.
 	const pendingPrompt = useChatPromptBus((s) => s.pending);
+	const pendingProjectId = useChatPromptBus((s) => s.pendingProjectId);
 	const consumePrompt = useChatPromptBus((s) => s.consume);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: send() is intentionally not a dep (recreated each render); consume() clears `pending` so this fires once per queued prompt.
 	useEffect(() => {
-		if (!pendingPrompt || !projectId || busy) return;
+		if (!pendingPrompt || !projectId) return;
+		// Discard a queued prompt rather than firing it against a newly opened project.
+		if (pendingProjectId !== null && pendingProjectId !== projectId) {
+			consumePrompt();
+			return;
+		}
+		// A prompt can mount the panel before its provider snapshot has arrived, or while
+		// a rewind save is flushing. Keep the queued prompt intact until both settle.
+		if (busy || llmSnapshotLoading || rewinding) return;
 		consumePrompt();
 		if (canChat) toast.success(tTimeline("toolbar.aiEnhanceRequested"));
 		void send(pendingPrompt);
-	}, [pendingPrompt, projectId, busy, consumePrompt, canChat, tTimeline]);
+	}, [
+		pendingPrompt,
+		pendingProjectId,
+		projectId,
+		busy,
+		consumePrompt,
+		canChat,
+		llmSnapshotLoading,
+		rewinding,
+		tTimeline,
+	]);
 
 	// ponytail: per-user-message rewind. Pops a confirmation popover, then
 	// asks the main process to roll the session + document back to the
@@ -731,13 +995,31 @@ export function ChatStripPanel() {
 	} | null>(null);
 	const confirmRewind = useCallback(
 		async (messageId: string) => {
-			if (!projectId || !activeSessionId) return;
+			if (!projectId || !activeSessionId || rewindInFlight.current) return;
+			rewindInFlight.current = true;
+			setRewinding(true);
+			const version = viewVersionRef.current;
+			const isCurrent = () =>
+				viewRef.current.projectId === projectId &&
+				viewRef.current.sessionId === activeSessionId &&
+				version === viewVersionRef.current;
 			try {
 				const result = await nativeBridgeClient.aiEdition.chatRewind(
 					projectId,
 					activeSessionId,
 					messageId,
 				);
+				// History belongs to the project, even if a different conversation is selected now.
+				if (result.success && viewRef.current.projectId === projectId) {
+					sessionListRequestRef.current += 1;
+					const messageCount = result.messages.length;
+					setSessions((previous) =>
+						previous.map((session) =>
+							session.id === activeSessionId ? { ...session, messageCount } : session,
+						),
+					);
+				}
+				if (!isCurrent()) return;
 				if (!result.success) {
 					toast.error(result.error ?? t("chat.rewindFailed"));
 					setRewindFor(null);
@@ -747,6 +1029,12 @@ export function ChatStripPanel() {
 				// No `expectedRevision`: a rewind REPLACES whatever is live, which is what the
 				// confirmation dialog now says out loud -- including any manual edit made since.
 				if (doc) await applyAgentDocumentIfCurrent(doc);
+				if (!isCurrent()) return;
+				transcriptVersionRef.current += 1;
+				abandonRun();
+				setBusy(false);
+				setStopping(false);
+				setLiveUsage(undefined);
 				setMessages(
 					result.messages.map((m) => ({
 						id: m.id,
@@ -754,7 +1042,11 @@ export function ChatStripPanel() {
 						content: m.content,
 						time: m.createdAt,
 						toolCalls: m.toolCalls,
+						usage: m.usage,
+						durationMs: m.durationMs,
+						executionSteps: m.executionSteps,
 						checkpointId: m.checkpointId ?? null,
+						stopped: m.stopped,
 					})),
 				);
 				setInput(result.prompt);
@@ -764,10 +1056,12 @@ export function ChatStripPanel() {
 					description: err instanceof Error ? err.message : String(err),
 				});
 			} finally {
+				rewindInFlight.current = false;
+				setRewinding(false);
 				setRewindFor(null);
 			}
 		},
-		[projectId, activeSessionId, t],
+		[projectId, activeSessionId, t, abandonRun],
 	);
 
 	useEffect(() => {
@@ -828,18 +1122,6 @@ export function ChatStripPanel() {
 		[llmConfig, t],
 	);
 
-	const toggleReasoningOpen = useCallback(() => {
-		setReasoningOpen((wasOpen) => {
-			if (!wasOpen) {
-				const rect = reasoningButtonRef.current?.getBoundingClientRect();
-				if (rect) {
-					setReasoningMenuRect({ left: rect.left, bottom: window.innerHeight - rect.top + 4 });
-				}
-			}
-			return !wasOpen;
-		});
-	}, []);
-
 	const toggleModelPopoverOpen = useCallback(() => {
 		// Mirrors axcut's providerButtonRef handler: with no provider configured
 		// yet there's nothing to quick-pick a model from, so go straight to the
@@ -868,6 +1150,24 @@ export function ChatStripPanel() {
 		});
 	}, [llmConfig, openProviderSettings]);
 
+	// Escape closes the model quick-pick and hands focus back to its pill (#1039). On the document,
+	// as the dialogs do (Modals.tsx), so it is heard from the search field too, and it goes no
+	// further, so nothing else bound to it acts on the same press.
+	useEffect(() => {
+		if (!modelPopoverOpen) return;
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key !== "Escape") return;
+			event.preventDefault();
+			event.stopPropagation();
+			// The rewind confirmation, open above it, takes this press: one Escape, one layer.
+			if (rewindFor) return;
+			setModelPopoverOpen(false);
+			modelButtonRef.current?.focus();
+		};
+		document.addEventListener("keydown", onKeyDown);
+		return () => document.removeEventListener("keydown", onKeyDown);
+	}, [modelPopoverOpen, rewindFor]);
+
 	// Prefer the main process's estimate of the windowed history it actually sends, so
 	// manual compaction can shrink this meter while the complete transcript remains
 	// visible. The renderer estimate is only shown until the first answer arrives --
@@ -879,8 +1179,15 @@ export function ChatStripPanel() {
 	const compactNow = useCallback(async () => {
 		if (!projectId || !activeSessionId || compactNowPending) return;
 		setCompactNowPending(true);
+		const viewVersion = viewVersionRef.current;
 		try {
 			const result = await nativeBridgeClient.aiEdition.chatCompact(projectId, activeSessionId);
+			if (
+				viewRef.current.projectId !== projectId ||
+				activeSessionIdRef.current !== activeSessionId ||
+				viewVersionRef.current !== viewVersion
+			)
+				return;
 			if (!result) {
 				toast.info(t("chat.notEnoughHistory"));
 				return;
@@ -892,6 +1199,10 @@ export function ChatStripPanel() {
 					content: m.content,
 					time: m.createdAt,
 					toolCalls: m.toolCalls,
+					executionSteps: m.executionSteps,
+					stopped: m.stopped,
+					usage: m.usage,
+					durationMs: m.durationMs,
 					checkpointId: m.checkpointId ?? null,
 				})),
 			);
@@ -908,7 +1219,17 @@ export function ChatStripPanel() {
 	const newChat = useCallback(async () => {
 		if (!projectId) return;
 		try {
+			const viewVersion = viewVersionRef.current;
+			const transcriptVersion = transcriptVersionRef.current;
 			const created = await nativeBridgeClient.aiEdition.chatCreateSession(projectId);
+			if (
+				viewRef.current.projectId !== projectId ||
+				viewVersionRef.current !== viewVersion ||
+				transcriptVersionRef.current !== transcriptVersion
+			)
+				return;
+			viewVersionRef.current += 1;
+			activeSessionIdRef.current = created.id;
 			setSessions((prev) => [...prev, created]);
 			setActiveSessionId(created.id);
 			setMessages([]);
@@ -920,6 +1241,11 @@ export function ChatStripPanel() {
 	}, [projectId, t]);
 
 	const selectSession = useCallback((id: string) => {
+		if (activeSessionIdRef.current === id) return;
+		viewVersionRef.current += 1;
+		activeSessionIdRef.current = id;
+		setThinkingText("");
+		setMessages([]);
 		setActiveSessionId(id);
 	}, []);
 
@@ -1261,11 +1587,12 @@ export function ChatStripPanel() {
 												color: "var(--muted)",
 											}}
 										>
-											{m.time}
+											{formatMessageTime(m.time)}
 										</span>
 									) : null}
 								</div>
-								{m.thinking && m.role !== "user" ? (
+								<ChatExecutionSteps steps={m.executionSteps} />
+								{!m.executionSteps?.length && m.thinking && m.role !== "user" ? (
 									<ThinkingBlock
 										text={m.thinking}
 										expanded={m.id !== undefined && thinkingExpandedIds.has(m.id)}
@@ -1291,7 +1618,7 @@ export function ChatStripPanel() {
 											: styles.msgBubble
 									}
 								>
-									{m.content}
+									<ChatMarkdown text={m.content} />
 								</div>
 								<div
 									style={{
@@ -1375,7 +1702,13 @@ export function ChatStripPanel() {
 										</button>
 									</Tooltip>
 								</div>
-								{m.toolCalls?.length ? (
+								<ChatUsageSummary usage={m.usage} durationMs={m.durationMs} />
+								{m.stopped ? (
+									<div role="status" className={styles.msgText}>
+										{t("chat.stopped")}
+									</div>
+								) : null}
+								{!m.executionSteps?.length && m.toolCalls?.length ? (
 									<div style={{ marginTop: 4, display: "flex", flexDirection: "column", gap: 2 }}>
 										{m.toolCalls.map((call, j) => (
 											<div
@@ -1392,56 +1725,75 @@ export function ChatStripPanel() {
 								) : null}
 							</div>
 						))}
-						{busy ? (
+						{busy &&
+						runRef.current?.projectId === projectId &&
+						runRef.current.sessionId === activeSessionId ? (
 							<div className={styles.msg} aria-live="polite">
 								<div className={styles.msgHead}>
 									<span className={styles.msgAuthor}>{t("chat.authorAssistant")}</span>
 								</div>
-								{thinkingText ? (
-									<div
-										style={{
-											display: "flex",
-											alignItems: "flex-start",
-											gap: 6,
-										}}
-									>
-										<Loader2
-											size={12}
-											className="animate-spin"
-											style={{
-												marginTop: 10,
-												flex: "0 0 auto",
-												color: "var(--muted)",
-											}}
-										/>
-										<div style={{ flex: 1, minWidth: 0 }}>
-											<ThinkingBlock
-												text={thinkingText}
-												expanded={thinkingExpanded}
-												onToggle={() => setThinkingExpanded((v) => !v)}
-												label={t("chat.thinking")}
-											/>
-										</div>
-									</div>
-								) : (
-									<div
-										className={styles.msgBubble}
-										style={{ color: "var(--muted)", fontStyle: "italic" }}
-									>
-										<Loader2
-											size={12}
-											className="animate-spin"
-											style={{ marginRight: 6, verticalAlign: "middle" }}
-										/>
-										{t("chat.thinking")}
-									</div>
-								)}
+								<ChatExecutionSteps steps={liveSteps} />
+								{liveText ? <ChatMarkdown text={liveText} /> : null}
+								{stopping ? <div role="status">{t("chat.stopping")}</div> : null}
+								<div
+									style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--muted)" }}
+								>
+									<Loader2 size={12} className="animate-spin" />
+									{!thinkingText && !liveSteps.length ? (
+										<span style={{ font: "500 12px/1.5 var(--font-body)" }}>
+											{t("chat.thinking")}
+										</span>
+									) : null}
+									<ChatUsageSummary usage={liveUsage} running />
+								</div>
+								{thinkingText && !liveSteps.length ? (
+									<ThinkingBlock
+										text={thinkingText}
+										expanded={thinkingExpanded}
+										onToggle={() => setThinkingExpanded((v) => !v)}
+										label={t("chat.thinking")}
+									/>
+								) : null}
 							</div>
 						) : null}
 					</>
 				)}
 			</div>
 
+			{review && <TurnReview review={review} />}
+			<div className="flex flex-wrap items-center justify-between gap-1 px-3 py-1 text-xs">
+				<label className="flex items-center gap-1.5">
+					<input
+						type="checkbox"
+						disabled={busy || rewinding}
+						checked={previewFirst}
+						onChange={(e) => setPreviewFirst(e.target.checked)}
+					/>
+					{t("phase.previewFirst")}
+				</label>
+				{onUndoTurn &&
+					lastTurn &&
+					lastTurn.session === activeSessionId &&
+					lastTurn.revision === revision &&
+					past.at(-1) === lastTurn.entry && (
+						<button
+							type="button"
+							className="text-emerald-300"
+							disabled={busy || rewinding}
+							onClick={() => {
+								if (
+									lastTurn.revision === useProjectStore.getState().revision &&
+									past.at(-1) === lastTurn.entry
+								) {
+									onUndoTurn();
+									setLastTurn(null);
+								}
+							}}
+						>
+							{t("phase.undo")}
+						</button>
+					)}
+			</div>
 			<div className={styles.chatInput}>
 				<textarea
 					placeholder={
@@ -1487,36 +1839,39 @@ export function ChatStripPanel() {
 						</span>
 					</button>
 					{reasoningLabel ? (
-						<button
-							ref={reasoningButtonRef}
-							type="button"
-							className={styles.reasoningBtn}
-							aria-label={t("chat.reasoningEffortLabel")}
-							aria-haspopup="menu"
-							aria-expanded={reasoningOpen}
-							onClick={toggleReasoningOpen}
-						>
-							<span className={styles.chip}>
-								<span className={styles.d} />
-								{reasoningLabel}
-							</span>
-						</button>
-					) : null}
-					{reasoningOpen && reasoningMenuRect
-						? createPortal(
+						// The shared popover, for its Escape and outside click (#1039); Escape goes no
+						// further, so nothing else bound to it acts on the same press.
+						<Popover open={reasoningOpen} onOpenChange={setReasoningOpen}>
+							<PopoverTrigger asChild>
+								<button
+									type="button"
+									className={styles.reasoningBtn}
+									aria-label={t("chat.reasoningEffortLabel")}
+									aria-haspopup="menu"
+									aria-expanded={reasoningOpen}
+								>
+									<span className={styles.chip}>
+										<span className={styles.d} />
+										{reasoningLabel}
+									</span>
+								</button>
+							</PopoverTrigger>
+							<PopoverContent
+								side="top"
+								align="start"
+								animated={false}
+								className="w-auto border-0 bg-transparent p-0 shadow-none"
+								onEscapeKeyDown={(event) => event.stopPropagation()}
+							>
 								<div
 									role="menu"
 									style={{
-										position: "fixed",
-										left: reasoningMenuRect.left,
-										bottom: reasoningMenuRect.bottom,
 										minWidth: 160,
 										background: "var(--surface)",
 										border: "1px solid var(--border)",
 										borderRadius: "var(--r-md)",
 										boxShadow: "var(--elev-pop)",
 										padding: 4,
-										zIndex: 1000,
 									}}
 								>
 									{getReasoningEffortOptions(llmConfig?.provider ?? "").map((option) => (
@@ -1546,10 +1901,10 @@ export function ChatStripPanel() {
 											{option === currentReasoningEffort ? <Check size={12} /> : null}
 										</button>
 									))}
-								</div>,
-								document.body,
-							)
-						: null}
+								</div>
+							</PopoverContent>
+						</Popover>
+					) : null}
 					{modelPopoverOpen && modelPopoverRect && llmConfig ? (
 						<ModelQuickPopover
 							anchorRect={modelPopoverRect}
@@ -1562,32 +1917,46 @@ export function ChatStripPanel() {
 					) : null}
 					{/* `aria-disabled`, not `disabled`: this is where "Set up a provider" is said, and a
 					    natively disabled button takes no pointer events, so nothing could show it. */}
-					<Tooltip
-						content={canChat ? t("chat.send") : t("chat.composerDisabledNoProvider")}
-						shortcut={canChat ? "Enter" : undefined}
-					>
-						<button
-							type="button"
-							className={styles.sendBtn}
-							aria-label={t("chat.send")}
-							aria-disabled={sendDisabled || undefined}
-							onClick={sendDisabled ? undefined : () => void send()}
-						>
-							<svg
-								width={14}
-								height={14}
-								viewBox="0 0 24 24"
-								fill="none"
-								stroke="currentColor"
-								strokeWidth="2"
-								strokeLinecap="round"
-								strokeLinejoin="round"
+					{busy ? (
+						<Tooltip content={stopping ? t("chat.stopping") : t("chat.stop")} side="top">
+							<button
+								type="button"
+								className={styles.sendBtn}
+								aria-label={t("chat.stop")}
+								aria-disabled={stopping || undefined}
+								onClick={stopping ? undefined : () => void stop()}
 							>
-								<path d="M3.714 3.048a.498.498 0 0 0-.683.627l2.843 7.627a2 2 0 0 1 0 1.396l-2.843 7.627a.498.498 0 0 0 .683.627l18-8.5a.5.5 0 0 0 0-.904Z" />
-								<path d="M6 12h16" />
-							</svg>
-						</button>
-					</Tooltip>
+								<Square size={14} fill="currentColor" />
+							</button>
+						</Tooltip>
+					) : (
+						<Tooltip
+							content={canChat ? t("chat.send") : t("chat.composerDisabledNoProvider")}
+							shortcut={canChat ? "Enter" : undefined}
+						>
+							<button
+								type="button"
+								className={styles.sendBtn}
+								aria-label={t("chat.send")}
+								aria-disabled={sendDisabled || undefined}
+								onClick={sendDisabled ? undefined : () => void send()}
+							>
+								<svg
+									width={14}
+									height={14}
+									viewBox="0 0 24 24"
+									fill="none"
+									stroke="currentColor"
+									strokeWidth="2"
+									strokeLinecap="round"
+									strokeLinejoin="round"
+								>
+									<path d="M3.714 3.048a.498.498 0 0 0-.683.627l2.843 7.627a2 2 0 0 1 0 1.396l-2.843 7.627a.498.498 0 0 0 .683.627l18-8.5a.5.5 0 0 0 0-.904Z" />
+									<path d="M6 12h16" />
+								</svg>
+							</button>
+						</Tooltip>
+					)}
 				</div>
 			</div>
 			<ChatHistoryModal

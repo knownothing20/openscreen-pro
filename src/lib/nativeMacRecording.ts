@@ -89,15 +89,42 @@ export type NativeMacHelperEvent =
 	| NativeMacHelperWarningEvent
 	| NativeMacHelperErrorEvent;
 
+/** Current effect and sticky sidecar damage state for one native take. */
+export type NativeMacPresenterOverlayState = {
+	active: boolean;
+	cameraInterrupted: boolean;
+};
+
+/** Retain the risk to earlier camera frames even after the system effect stops. */
+export function updateMacPresenterOverlayState(
+	previous: NativeMacPresenterOverlayState,
+	active: boolean,
+	hasIndependentCamera: boolean,
+): NativeMacPresenterOverlayState {
+	return {
+		active,
+		cameraInterrupted: previous.cameraInterrupted || (active && hasIndependentCamera),
+	};
+}
+
+export type NativeMacPresenterOverlayEvent = NativeMacPresenterOverlayState & {
+	recordingId: number;
+};
+
 export type NativeMacRecordingStartResult = {
+	presenterOverlay?: NativeMacPresenterOverlayState;
 	success: boolean;
 	recordingId?: number;
 	path?: string;
 	helperPath?: string;
+	/** Wall-clock ms of the take's first appended frame: the file's t=0. */
+	startedAtMs?: number;
 	/** The helper could not resolve the selected device and is using the system default. */
 	microphoneDefaulted?: boolean;
 	/** The microphone was asked for, but this macOS cannot capture it: the take has no voice. */
 	microphoneUnavailable?: boolean;
+	/** The microphone was asked for, but macOS lists no audio input: the take has no voice. */
+	microphoneNotFound?: boolean;
 	error?: string;
 };
 

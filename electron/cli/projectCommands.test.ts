@@ -25,8 +25,8 @@ async function writeProject(relative: string, data: PackedProjectData): Promise<
 
 /**
  * A project file as the editor saves it: the AxcutDocument itself, one zoom on the timeline, an
- * export format a migrated v2 project left in `legacyEditor`, and a speed region where the editor
- * keeps them (`legacyEditor.speedRegions`).
+ * export format a migrated v2 project left in `legacyEditor`, a speed region where the editor
+ * keeps them (`legacyEditor.speedRegions`), and one shader effect.
  */
 async function writeDocument(
 	relative: string,
@@ -57,6 +57,15 @@ async function writeDocument(
 			cameraMotionRegions: spans("cammotion", motion.camera ?? 0),
 			screenMotionRegions: spans("screenmotion", motion.screen ?? 0),
 			legacyEditor: { ...doc.legacyEditor, speedRegions },
+			shaderEffects: [
+				{
+					id: "fx1",
+					name: "Pass-through",
+					contract: 1,
+					code: "fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv); }",
+				},
+			],
+			shaderEffectRanges: [{ id: "fxr1", startMs: 0, endMs: 500, effectId: "fx1" }],
 		}),
 	);
 }
@@ -179,6 +188,7 @@ describe("runInfoCommand", () => {
 			// summary and the document one are the same shape.
 			cameraMotionRegions: 0,
 			screenMotionRegions: 0,
+			shaderEffectRegions: 0,
 			exportFormat: "mp4",
 			screenVideoExists: true,
 		});
@@ -193,13 +203,14 @@ describe("a project the editor saved", () => {
 		const out = recorder();
 		expect(await runInfoCommand(project, true, out.write)).toBe(0);
 		expect(JSON.parse(out.text())).toMatchObject({
-			version: 8,
+			version: 9,
 			screenVideoPath: screen,
 			screenVideoExists: true,
 			exportFormat: "gif",
 			zoomRegions: 1,
 			trimRegions: 0,
 			speedRegions: 1,
+			shaderEffectRegions: 1,
 		});
 	});
 

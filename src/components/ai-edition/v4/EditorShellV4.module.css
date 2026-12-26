@@ -65,6 +65,14 @@
 	-webkit-app-region: no-drag;
 	app-region: no-drag;
 }
+/* While a menu hanging off the bar is open (the wordmark's, the presets'), the bar stops being a
+   titlebar. The OS takes a press on a drag region as a caption click and the page never sees it,
+   so the outside-click that closes the menu missed every click on the empty bar (#1009). That
+   click now closes the menu; the bar drags again from the next one. */
+.topbar:has([aria-expanded="true"]) {
+	-webkit-app-region: no-drag;
+	app-region: no-drag;
+}
 .sep {
 	width: 1px;
 	height: 18px;
@@ -320,6 +328,9 @@
    disk matches the screen, amber when it does not; visibility, not display, with no project,
    so loading one moves nothing in the bar. */
 .saveDot {
+	/* This status span needs pointer events inside the draggable titlebar. */
+	-webkit-app-region: no-drag;
+	app-region: no-drag;
 	width: 7px;
 	height: 7px;
 	border-radius: 50%;
@@ -427,6 +438,26 @@
 	opacity: 0.5;
 	cursor: not-allowed;
 }
+/* Present only while an update waits, so it is quieter than Export: a tint, not a fill. */
+.updateBtn {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	height: var(--topbar-icon);
+	padding: 0 12px;
+	border-radius: 10px;
+	background: var(--update-soft);
+	color: var(--update);
+	border: 1px solid transparent;
+	font-size: 13px;
+	font-weight: 600;
+	cursor: pointer;
+	flex-shrink: 0;
+	transition: border-color var(--motion-fast) var(--ease);
+}
+.updateBtn:hover {
+	border-color: var(--update);
+}
 
 /* ─── Responsive topbar rules ─── */
 @media (max-width: 1240px) {
@@ -496,10 +527,12 @@
 		font-size: 11px;
 		max-width: 70px;
 	}
-	.exportLabel {
+	.exportLabel,
+	.updateLabel {
 		display: none;
 	}
-	.exportBtn {
+	.exportBtn,
+	.updateBtn {
 		padding: 0;
 		width: var(--topbar-icon);
 		justify-content: center;
@@ -1664,6 +1697,42 @@
 .laneScreenMotion {
 	--_c: #06b6d4;
 }
+.laneShaderEffect {
+	--_c: #14b8a6;
+}
+/* A zoom's camera moves (#1028): a trail on each side of the pill, fading away from it, BELOW
+   it (a chained neighbour's pill stays on top). Thinner than the pill so it reads as part of
+   it, not as another region. The part a trim cuts is hatched in the trim lane's red. */
+.zoomTrail {
+	position: absolute;
+	top: 5px;
+	height: 14px;
+	min-width: 1px;
+	overflow: hidden;
+	z-index: 1;
+}
+.zoomTrail[data-zoom-trail="in"] {
+	border-radius: 7px 0 0 7px;
+	background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--_c) 55%, transparent));
+}
+.zoomTrail[data-zoom-trail="out"] {
+	border-radius: 0 7px 7px 0;
+	background: linear-gradient(90deg, color-mix(in oklab, var(--_c) 55%, transparent), transparent);
+}
+/* The pan between chained zooms: the camera moves the whole way, so no fade. */
+.zoomTrail[data-zoom-trail="pan"] {
+	background: color-mix(in oklab, var(--_c) 40%, transparent);
+}
+.zoomTrailCut {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	background: repeating-linear-gradient(
+		-45deg,
+		color-mix(in srgb, var(--danger) 70%, transparent) 0 3px,
+		transparent 3px 6px
+	);
+}
 /* Imported audio tracks (issue #350). A distinct pink so a BGM/voiceover track
    reads apart from the effect pills, and taller than a lane pill so the waveform
    inside it is legible. */
@@ -1868,6 +1937,15 @@
 	left: calc(100% + 42px);
 	top: 50%;
 	transform: translateY(-50%);
+}
+/* Near the visible right edge the pair opens to the left, in the same pencil/delete order. */
+.tlClipSel.tlClipNarrow[data-controls-side="left"] .tlClipLabel {
+	left: auto;
+	right: calc(100% + 42px);
+}
+.tlClipSel.tlClipNarrow[data-controls-side="left"] .tlClipDelete {
+	left: auto;
+	right: calc(100% + 6px);
 }
 .tlClipGenerated {
 	background: linear-gradient(180deg, color-mix(in oklab, var(--warn) 78%, white), var(--warn)) border-box;
@@ -2107,6 +2185,9 @@
    no backdrop, nothing covered but a strip of the timeline, and the preview
    stays lit and playing behind it. */
 .voiceoverBar {
+	width: max-content;
+	max-width: calc(100vw - 48px);
+	flex-wrap: wrap;
 	position: fixed;
 	left: 50%;
 	bottom: 24px;

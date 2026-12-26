@@ -18,11 +18,14 @@ import { ChatAnthropic } from "@langchain/anthropic";
 import type { StructuredToolInterface } from "@langchain/core/tools";
 import { ChatOpenAI } from "@langchain/openai";
 import { describe, expect, it } from "vitest";
+import { AUDIO_FADE_MAX_MS } from "../../../src/lib/ai-edition/document/audioTracks";
 import {
 	type AxcutDocument,
 	createEmptyDocument,
 	documentSchema,
 } from "../../../src/lib/ai-edition/schema";
+import type { StylePreset } from "../../../src/lib/ai-edition/stylePresets";
+import { factoryStylePresetAppearance } from "../../../src/lib/ai-edition/stylePresetsEditor";
 import {
 	ZOOM_DEPTH_LEGEND,
 	ZOOM_DEPTH_SCALES,
@@ -37,7 +40,10 @@ import {
 	anthropicCachingMiddleware,
 	buildSystemPrompt,
 	buildTools,
+	type CursorTelemetryReader,
+	modelCallText,
 	type OpenScreenAgentSink,
+	runDocumentTool,
 	SYSTEM_PROMPT,
 	TOOL_DESCRIPTIONS,
 } from "./service";
@@ -50,6 +56,12 @@ import {
 const OPENSCREEN_TOOLS: readonly string[] = OPENSCREEN_TOOL_NAMES;
 const PHANTOM_TOOLS: readonly string[] = PHANTOM_TOOL_NAMES;
 
+it("describes the visible transcript marks left by a non-destructive word cut", () => {
+	expect(TOOL_DESCRIPTIONS.removeWords).toMatch(/red.*strikethrough/i);
+	expect(TOOL_DESCRIPTIONS.removeWords).toContain("Restore");
+	expect(TOOL_DESCRIPTIONS.removeWords).not.toContain("The transcript is untouched.");
+});
+
 /** Valid arguments for every tool, chosen so the executor's verdict is split
  * across the table: some succeed, some are refused for an unknown id, and
  * `replaceTimeline` is refused for the user-placed clips. A table where every
@@ -60,14 +72,19 @@ const ARGS: Record<string, unknown> = {
 	getTranscriptWords: {},
 	getCursorTrack: {},
 	setWordText: { wordId: "word_1", text: "Hullo" },
+	removeWords: { wordIds: ["word_1"] },
 	addTrim: { startSec: 1, endSec: 2 },
 	addTrims: { ranges: [{ startSec: 1, endSec: 2 }] },
 	setTrim: { trimRangeId: "trim_1", startSec: 1, endSec: 2 },
 	setClipRange: { clipId: "clip_1", sourceStartSec: 0, sourceEndSec: 10 },
 	moveClip: { clipId: "clip_1", beforeClipId: null },
+	insertClip: { assetId: "asset_1", sourceStartSec: 2, sourceEndSec: 4 },
+	duplicateClip: { clipId: "clip_1" },
 	replaceTimeline: { intervals: [{ startSec: 0, endSec: 10 }] },
 	addZoom: { startSec: 1, endSec: 2 },
 	addZooms: { regions: [{ startSec: 1, endSec: 2 }] },
+	// No cursor reader in these tests: the refusal that says it could not look.
+	addAutoZooms: {},
 	setZoom: { zoomId: "zoom_nope" },
 	addSpeed: { startSec: 1, endSec: 2 },
 	setSpeed: { speedId: "speed_nope" },
@@ -75,13 +92,44 @@ const ARGS: Record<string, unknown> = {
 	setAnnotation: { annotationId: "ann_nope" },
 	addCameraFullscreen: { startSec: 1, endSec: 2 },
 	setCameraFullscreen: { cameraFullscreenId: "cam_nope" },
+	// No checker in these tests: the effect is stored unchecked, and the result says so.
+	addEffect: {
+		startSec: 1,
+		endSec: 2,
+		effect: {
+			name: "Pass-through",
+			description: "Shows the frame unchanged.",
+			code: "fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv); }",
+		},
+	},
+	setEffect: { effectRegionId: "fxr_nope" },
+	setEffectDefinition: { effectId: "fx_nope" },
+	getEffect: { effectId: "fx_nope" },
 	// The fixture has no `kind: "audio"` asset, so these exercise the refusal branch —
 	// the honest one to pin: the agent can place imported audio, never import it.
 	addAudio: { assetId: "audio_nope", startSec: 1, endSec: 2 },
 	setAudio: { audioId: "audio_nope" },
+	addLayoutChange: { timeSec: 1, preset: "no-webcam" },
+	setLayoutPreset: { layoutId: "layout_nope", preset: "no-webcam" },
+	moveLayoutBoundary: { layoutId: "layout_nope", timeSec: 2 },
 	removeTrim: { trimRangeId: "trim_1" },
 	removeModifier: { id: "nope" },
 	removeClip: { clipId: "clip_1" },
+	setAspectRatio: { aspectRatio: "16:9" },
+	setEditorSettings: { padding: 30 },
+	listStylePresets: {},
+	applyStylePreset: { presetId: "openscreen-factory" },
+	getCaptions: {},
+	setCaptionSettings: { enabled: true, style: "bold" },
+	getCaptionTranslationUnits: { language: "fr" },
+	putCaptionTranslation: {
+		language: "fr",
+		assetId: "asset_1",
+		units: [{ id: "u:seg_1", text: "Bonjour" }],
+	},
+	// The fixture has no translation layer, so this one is refused.
+	removeCaptionTranslation: { language: "fr" },
+	setVocabulary: { vocabulary: "OpenScreen, Whisper" },
 };
 
 /** ponytail: the fixture starts from a FIXED instant. `createEmptyDocument` reads
@@ -326,6 +374,38 @@ describe("the sink announces each call exactly once, with the real verdict", () 
 		expect(holder.current).not.toBe(before);
 		expect(holder.current.timeline.trimRanges).toHaveLength(2);
 	});
+
+	// The agent runs every tool call of one model step at once: each is its own
+	// `Send` to the tools node. Two writes that both start from the same snapshot
+	// both report success, and the one that finishes last keeps only its own edit.
+	// A zoom reads the cursor track first, so it finishes after the trims beside it:
+	// that is how a turn reported "added 3 trims" over a document holding none.
+	it("keeps every write of a step whose calls run at the same time", async () => {
+		const runtime = {
+			cursor: {
+				read: async ({ assetId }: { assetId: string }) => {
+					await new Promise((resolve) => setTimeout(resolve, 10));
+					return { status: "ok" as const, assetId, samples: [] };
+				},
+			},
+		};
+		const { sink, events } = recordingSink();
+		const holder = { current: fixtureDocument() };
+		const tools: BuiltTool[] = buildTools(holder, sink, true, runtime);
+		const zoom = tools.find((t) => t.name === "addZoom");
+		const trim = tools.find((t) => t.name === "addTrim");
+		if (!zoom || !trim) throw new Error("addZoom / addTrim are not built");
+
+		await Promise.all([
+			zoom.invoke({ startSec: 4, endSec: 6 }),
+			trim.invoke({ startSec: 1, endSec: 2 }),
+			trim.invoke({ startSec: 20, endSec: 21 }),
+		]);
+
+		expect(events.filter((e) => e.kind === "toolEnd").map((e) => e.ok)).toEqual([true, true, true]);
+		expect(holder.current.zoomRanges).toHaveLength(1);
+		expect(holder.current.timeline.trimRanges).toHaveLength(3);
+	});
 });
 
 // ─── The surfaces that describe the tools ──────────────────────────────────
@@ -368,6 +448,10 @@ describe("one description of the tools, not two", () => {
 			"getTranscript",
 			"getTranscriptWords",
 			"getCursorTrack",
+			"getEffect",
+			"listStylePresets",
+			"getCaptions",
+			"getCaptionTranslationUnits",
 		]);
 	});
 });
@@ -386,9 +470,28 @@ describe("what the descriptions say about zoom strength", () => {
 		expect(ZOOM_DEPTH_LEGEND).toContain(`3=${ZOOM_DEPTH_SCALES[3].toFixed(2)}×`);
 	});
 
+	it("offers the blur as the way to hide a private detail, and says images are not here (#1180)", () => {
+		expect(TOOL_DESCRIPTIONS.addAnnotation).toMatch(/'blur'.*email/);
+		expect(TOOL_DESCRIPTIONS.addAnnotation).toMatch(/Image annotations are not available/);
+		expect(SYSTEM_PROMPT).toMatch(/privacy blur/);
+		for (const name of ["addZoom", "setZoom"]) {
+			expect(TOOL_DESCRIPTIONS[name]).toMatch(/hideCursor/);
+			expect(TOOL_DESCRIPTIONS[name]).toMatch(/customScale/);
+		}
+		expect(TOOL_DESCRIPTIONS.setAudio).toContain(`${AUDIO_FADE_MAX_MS} ms`);
+	});
+
 	it("tells the model a full-camera region needs a linked webcam", () => {
-		expect(TOOL_DESCRIPTIONS.addCameraFullscreen).toMatch(/hasCameraTrack/);
+		expect(TOOL_DESCRIPTIONS.addLayoutChange).toMatch(/hasCameraTrack/);
 		expect(SYSTEM_PROMPT).toMatch(/hasCameraTrack/);
+	});
+
+	it("tells every zoom and trim write where a zoom's moves are (#1028)", () => {
+		for (const name of ["addZoom", "addZooms", "setZoom", "addTrim", "addTrims", "setTrim"]) {
+			expect(TOOL_DESCRIPTIONS[name]).toContain("zoomOutUntilSec");
+			expect(TOOL_DESCRIPTIONS[name]).toContain("cutTransitions");
+		}
+		expect(SYSTEM_PROMPT).toMatch(/zoomInFromSec.*untrimmed/);
 	});
 });
 
@@ -418,6 +521,22 @@ describe("the prompt when the user has turned project edits off", () => {
 		// The consent block CONSTRAINS the turn; it does not replace the tool
 		// selection rules the model needs to describe the edit it is proposing.
 		expect(buildSystemPrompt({ editsAllowed: false }).startsWith(SYSTEM_PROMPT)).toBe(true);
+	});
+
+	it("names the switch in force: the agent's by default, the caller's when it has its own", () => {
+		expect(buildSystemPrompt({ editsAllowed: false })).toContain("'Agent edits' in AI settings");
+		const mcp = buildSystemPrompt({ editsAllowed: false, editsSetting: "'MCP edits' over there" });
+		expect(mcp).toContain("'MCP edits' over there");
+		expect(mcp).not.toContain("Agent edits");
+	});
+});
+
+describe("the prompt for a caller that can export", () => {
+	it("no longer gives exporting as the example of a missing tool", () => {
+		expect(SYSTEM_PROMPT).toMatch(/deleting an asset\/recording, exporting\)/);
+		const prompt = buildSystemPrompt({ editsAllowed: true, canExport: true });
+		expect(prompt).not.toMatch(/exporting/);
+		expect(prompt).toMatch(/deleting an asset\/recording\)/);
 	});
 });
 
@@ -666,5 +785,205 @@ describe("what the descriptions say about a zoom's focus", () => {
 		// it hands over a track instead of a list of moments.
 		expect(TOOL_DESCRIPTIONS.addZoom).not.toMatch(/focus (?:should|must|has to|needs to)/i);
 		expect(SYSTEM_PROMPT).not.toMatch(/cursorAnchor/);
+	});
+});
+
+describe("addAutoZooms reads the clicks through the runtime's cursor reader", () => {
+	const click = (timeMs: number, interactionType?: string) => ({
+		timeMs,
+		cx: 0.4,
+		cy: 0.6,
+		...(interactionType ? { interactionType } : {}),
+	});
+
+	it("plans on the recorded clicks, as the timeline wand does", async () => {
+		const reads: string[] = [];
+		const cursor: CursorTelemetryReader = {
+			read: async ({ assetId, originalPath }) => {
+				reads.push(`${assetId}:${originalPath}`);
+				return {
+					status: "ok",
+					assetId,
+					samples: [click(3700), click(4000, "click"), click(4300, "mouseup"), click(20000)],
+				};
+			},
+		};
+		const result = await runDocumentTool(fixtureDocument(), "addAutoZooms", {}, true, { cursor });
+		expect(reads).toEqual(["asset_1:/tmp/rec.mp4"]);
+		expect(result.ok).toBe(true);
+		const payload = JSON.parse(result.resultJson);
+		expect(payload).toMatchObject({ added: 1, telemetry: { asset_1: "ok" } });
+		expect(result.document?.zoomRanges).toMatchObject([{ focusMode: "auto" }]);
+	});
+
+	it("reports a reader that throws as a read it could not make", async () => {
+		const cursor: CursorTelemetryReader = {
+			read: async () => {
+				throw new Error("disk gone");
+			},
+		};
+		const result = await runDocumentTool(fixtureDocument(), "addAutoZooms", {}, true, { cursor });
+		expect(result.ok).toBe(false);
+		expect(result.resultJson).toContain("could not be read");
+	});
+});
+
+describe("the style preset tools read the saved presets before the executor runs", () => {
+	const preset = (padding: number): StylePreset => ({
+		id: "Roomy",
+		name: "Roomy",
+		updatedAt: "2026-11-01T00:00:00.000Z",
+		appearance: { ...factoryStylePresetAppearance(), padding },
+	});
+
+	it("hands the executor the list the runtime reads, and only to those two tools", async () => {
+		let reads = 0;
+		const runtime = {
+			stylePresets: async () => {
+				reads += 1;
+				return [preset(40)];
+			},
+		};
+		const listed = await runDocumentTool(fixtureDocument(), "listStylePresets", {}, true, runtime);
+		expect(JSON.parse(listed.resultJson).presets.map((p: { id: string }) => p.id)).toEqual([
+			"openscreen-factory",
+			"Roomy",
+		]);
+		const applied = await runDocumentTool(
+			fixtureDocument(),
+			"applyStylePreset",
+			{ presetId: "Roomy" },
+			true,
+			runtime,
+		);
+		expect(applied.ok).toBe(true);
+		expect(JSON.parse(applied.resultJson).settings.padding).toBe(40);
+		await runDocumentTool(fixtureDocument(), "getCurrentDocument", {}, true, runtime);
+		expect(reads).toBe(2);
+	});
+
+	it("reports a folder that cannot be read rather than failing the call", async () => {
+		const result = await runDocumentTool(fixtureDocument(), "listStylePresets", {}, true, {
+			stylePresets: async () => {
+				throw new Error("EACCES");
+			},
+		});
+		expect(result.ok).toBe(true);
+		expect(JSON.parse(result.resultJson).warning).toContain("could not be read");
+	});
+});
+
+describe("an effect's code is checked off the main thread, before the executor reads it", () => {
+	const LEVEL = { type: "number", name: "level", label: "Level", default: 1, min: 0, max: 2 };
+	const effect = (code: string) => ({
+		name: "Dim",
+		description: "Dims the picture.",
+		code,
+		params: [LEVEL],
+	});
+	// The compositor's check takes a while (a Metal compile is 120 ms and more): a promise that
+	// settles later, refusing `nope` and pricing the rest at 20 reads.
+	const slowChecker = (asked: Array<{ code: string; params: unknown }>) => ({
+		checkShaderEffect: async (
+			code: string,
+			params: ReadonlyArray<{ name: string; type: string }>,
+		) => {
+			asked.push({ code, params });
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			return code.includes("nope")
+				? { error: "error: no definition in scope for identifier: `nope`" }
+				: { tier: "medium" as const, frameReads: 20, iterations: 20 };
+		},
+	});
+
+	it("waits for the compositor's answer, accepting or refusing on it", async () => {
+		const asked: Array<{ code: string; params: unknown }> = [];
+		const runtime = slowChecker(asked);
+		const accepted = await runDocumentTool(
+			fixtureDocument(),
+			"addEffect",
+			{
+				startSec: 1,
+				endSec: 2,
+				effect: effect("fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv); }"),
+			},
+			true,
+			runtime,
+		);
+		expect(accepted.ok).toBe(true);
+		const result = JSON.parse(accepted.resultJson);
+		expect(result.validated).toBe(true);
+		expect(result.cost).toMatchObject({ tier: "medium", frameReads: 20 });
+		expect(asked[0].params).toEqual([{ name: "level", type: "number" }]);
+
+		const refused = await runDocumentTool(
+			fixtureDocument(),
+			"addEffect",
+			{ startSec: 1, endSec: 2, effect: effect("fn effect(uv: vec2<f32>) -> vec4<f32> { nope }") },
+			true,
+			runtime,
+		);
+		expect(refused.ok).toBe(false);
+		expect(refused.resultJson).toContain("does not compile");
+	});
+
+	it("checks a new code against the definition's parameters when only the code changes", async () => {
+		const asked: Array<{ code: string; params: unknown }> = [];
+		const runtime = slowChecker(asked);
+		const added = await runDocumentTool(
+			fixtureDocument(),
+			"addEffect",
+			{
+				startSec: 1,
+				endSec: 2,
+				effect: effect("fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv); }"),
+			},
+			true,
+			runtime,
+		);
+		const { effectId } = JSON.parse(added.resultJson);
+		const document = added.document as AxcutDocument;
+		const code = "fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv) * params.level; }";
+		const changed = await runDocumentTool(
+			document,
+			"setEffectDefinition",
+			{ effectId, code },
+			true,
+			runtime,
+		);
+		expect(changed.ok).toBe(true);
+		expect(asked.at(-1)).toEqual({ code, params: [{ name: "level", type: "number" }] });
+	});
+
+	it("asks nothing when edits are off, or for a tool that compiles nothing", async () => {
+		const asked: Array<{ code: string; params: unknown }> = [];
+		const runtime = slowChecker(asked);
+		await runDocumentTool(
+			fixtureDocument(),
+			"addEffect",
+			{
+				startSec: 1,
+				endSec: 2,
+				effect: effect("fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv); }"),
+			},
+			false,
+			runtime,
+		);
+		await runDocumentTool(fixtureDocument(), "addTrim", { startSec: 1, endSec: 2 }, true, runtime);
+		expect(asked).toEqual([]);
+	});
+});
+
+describe("a turn's model calls", () => {
+	// v2.3.0-rc.1 e2e: "(1.60 s)All four cuts landed", a bullet run into the sentence before it.
+	it("start each later call's text on a new paragraph", () => {
+		expect(modelCallText("", "Reading the transcript first.", true)).toBe(
+			"Reading the transcript first.",
+		);
+		expect(modelCallText("Reading the transcript first.", "Transcript read", true)).toBe(
+			"\n\nTranscript read",
+		);
+		expect(modelCallText("Transcript read", ": four cuts", false)).toBe(": four cuts");
+		expect(modelCallText("Done.\n\n", "- one", true)).toBe("- one");
 	});
 });

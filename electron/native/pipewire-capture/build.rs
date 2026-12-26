@@ -19,12 +19,31 @@ use std::path::{Path, PathBuf};
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     build_pipewire_shim(&root);
-    link_ffmpeg(&root);
+    let ffmpeg = ffmpeg_dir(&root);
+    build_ffmpeg_accessors(&root, &ffmpeg);
+    link_ffmpeg(&ffmpeg);
+}
+
+fn build_ffmpeg_accessors(root: &Path, ffmpeg: &Path) {
+    let include = ffmpeg.join("include");
+    let source = root.join("csrc/ffmpeg_accessors.c");
+    assert!(
+        include.join("libavformat/avformat.h").is_file(),
+        "FFmpeg headers are missing at {}",
+        include.display()
+    );
+
+    cc::Build::new()
+        .file(&source)
+        .include(include)
+        .warnings(true)
+        .compile("openscreen_ffmpeg_accessors");
+    println!("cargo:rerun-if-changed={}", source.display());
 }
 
 fn build_pipewire_shim(root: &Path) {
     let vendor = root.join("vendor/pipewire-1.0.5/include");
-    let sources = ["csrc/pw_shim.c", "csrc/pw_audio.c", "csrc/dmabuf_modifiers.c"];
+    let sources = ["csrc/pw_shim.c", "csrc/pw_audio.c", "csrc/dmabuf_modifiers.c", "csrc/egl_import.c"];
 
     assert!(
         vendor.join("pipewire/pipewire.h").is_file(),
@@ -115,8 +134,8 @@ fn ffmpeg_dir(root: &Path) -> PathBuf {
     root.join("../../../crates/thirdparty/ffmpeg-linux64-lgpl-shared")
 }
 
-fn link_ffmpeg(root: &Path) {
-    let dir = ffmpeg_dir(root);
+/// Configures Cargo link directives and bindgen for the vendored FFmpeg libraries.
+fn link_ffmpeg(dir: &Path) {
     let include = dir.join("include");
     let lib = dir.join("lib");
 
@@ -153,6 +172,7 @@ fn link_ffmpeg(root: &Path) {
     // of the repo. `--disable-new-dtags` is what makes these RUNPATH entries
     // apply to the transitive ffmpeg libs too; with the default DT_RUNPATH they
     // would not.
+    println!("cargo:rustc-link-arg=-Wl,--export-dynamic");
     println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
     println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/helper-ffmpeg");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());

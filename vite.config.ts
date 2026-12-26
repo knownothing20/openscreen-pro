@@ -29,10 +29,21 @@ export default defineConfig({
 					}
 					const env = { ...process.env };
 					delete env.ELECTRON_RUN_AS_NODE;
-					return startup(["."], { env });
+					// Each checkout serves a different module graph on the same dev origin.
+					// A cached HTML fallback at an import URL can otherwise abort the HUD
+					// before React mounts, leaving only the window's dark backing visible.
+					return startup([".", "--disable-http-cache"], { env });
 				},
 				vite: {
 					build: {},
+					// The main process runs code from `src/lib` too (the agent's tools, the MCP
+					// server): it resolves `@/` as the renderer does, or every such import fails
+					// the build.
+					resolve: {
+						alias: {
+							"@": path.resolve(__dirname, "src"),
+						},
+					},
 				},
 			},
 			preload: {

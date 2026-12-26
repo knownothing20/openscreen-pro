@@ -378,7 +378,12 @@
 		"done": "Listo",
 		"ratio": "Proporción",
 		"cropVideo": "Recortar video",
-		"lockAspectRatio": "Bloquear relación de aspecto"
+		"lockAspectRatio": "Bloquear relación de aspecto",
+		"x": "X (px)",
+		"y": "Y (px)",
+		"width": "Ancho (px)",
+		"height": "Alto (px)",
+		"position": "Posición y tamaño del recorte en píxeles"
 	},
 	"zoom": {
 		"position": {
@@ -415,6 +420,7 @@
 	},
 	"audio": {
 		"outputGain": "Ajuste de salida",
+		"muteRecording": "Silenciar la grabación",
 		"help": "Las voces se nivelan automáticamente a una sonoridad estándar. Ajusta el nivel de salida a partir de ahí; se aplica igual en la vista previa y en la exportación.",
 		"reset": "Restablecer audio",
 		"title": "Audio"
@@ -459,6 +465,9 @@
 		"model3dTip": "Dibuja el cursor predeterminado como un objeto 3D con sombra",
 		"clickImpact": "Impacto del clic",
 		"clickImpactTip": "La pantalla se mueve un poco con cada clic",
+		"clickSound": "Clics del ratón",
+		"clickSoundTip": "Se oye cada clic en el vídeo",
+		"clickSoundVolume": "Volumen de clic",
 		"help": "Representación del cursor a partir de la telemetría grabada: tema, tamaño, suavizado, desenfoque de movimiento y rebote al hacer clic.",
 		"size": "Tamaño",
 		"title": "Cursor",

@@ -1,63 +1,15 @@
 {
-	"cameraMotion": {
-		"title": "Movimiento de cámara",
-		"positionX": "Posición horizontal",
-		"positionY": "Posición vertical",
-		"size": "Tamaño",
-		"roundness": "Redondeo de esquinas",
-		"opacity": "Opacidad",
-		"toPip": "Volver a imagen en imagen",
-		"toFullscreen": "Pantalla completa",
-		"easing": "Suavizado"
-	},
-	"screenMotion": {
-		"title": "Movimiento de pantalla",
-		"positionX": "Posición horizontal",
-		"positionY": "Posición vertical",
-		"scale": "Escala",
-		"rotationX": "Inclinación (X)",
-		"rotationY": "Giro (Y)",
-		"rotationZ": "Alabeo (Z)",
-		"easing": "Suavizado",
-		"focus": {
-			"title": "Enfoque",
-			"shape": "Forma",
-			"angle": "Ángulo",
-			"size": "Zona nítida",
-			"softness": "Difuminado",
-			"dimming": "Oscurecimiento",
-			"target": "Centro",
-			"centerX": "Centro horizontal",
-			"centerY": "Centro vertical"
-		},
-		"transform": {
-			"title": "Transformación"
-		}
-	},
-	"easingNames": {
-		"linear": "Lineal",
-		"quadratic": "Cuadrática",
-		"cubic": "Cúbica",
-		"quintic": "Quíntica",
-		"spring": "Resorte"
-	},
-	"marker": {
-		"seek": "Ir a la marca en {{time}}",
-		"edit": "Renombrar marca",
-		"delete": "Eliminar marca",
-		"labelPlaceholder": "Etiqueta de la marca"
-	},
 	"buttons": {
 		"addZoom": "Agregar un zoom en el momento actual",
 		"autoFocusAll": "Enfoque automático de todos los zooms",
 		"autoFocusAllTip": "Todos los zooms siguen el cursor. Desactivado: tú eliges el enfoque de cada zoom.",
 		"clearTimeline": "Quitar todos los zooms, recortes, velocidades, anotaciones y Cámara a pantalla completa. Se conservan clips, audio y subtítulos.",
 		"addTrim": "Agregar un recorte: quita una parte del video en el momento actual",
-		"split": "Split",
 		"addAnnotation": "Agregar texto, una flecha, una imagen o un desenfoque en el momento actual",
 		"addSpeed": "Agregar un cambio de velocidad en el momento actual",
 		"addCameraFullscreen": "Agregar Cámara a pantalla completa: muestra la cámara a pantalla completa en el momento actual",
-		"addScreenMotion": "Agregar Movimiento de pantalla: mueve la pantalla en el momento actual"
+		"addScreenMotion": "Agregar Movimiento de pantalla: mueve la pantalla en el momento actual",
+		"split": "Split"
 	},
 	"hints": {
 		"pressZoom": "Presiona {{key}} para agregar zoom",
@@ -83,6 +35,15 @@
 		"emptyText": "Texto vacío",
 		"cameraFullscreen": "Cámara a pantalla completa",
 		"cameraFullscreenItem": "Cámara a pantalla completa {{index}}"
+	},
+	"trails": {
+		"zoomIn": "Acercamiento: la vista se acerca hasta que empieza el zoom",
+		"zoomOut": "Alejamiento: la vista se aleja de nuevo cuando termina el zoom",
+		"zoomInCut": "Un recorte quita {{seconds}} s del acercamiento. La exportación salta en el corte.",
+		"zoomOutCut": "Un recorte quita {{seconds}} s del alejamiento. La exportación salta en el corte.",
+		"zoomInJunction": "Una unión entre clips quita {{seconds}} s del acercamiento. La exportación salta en la unión.",
+		"zoomOutJunction": "Una unión entre clips quita {{seconds}} s del alejamiento. La exportación salta en la unión.",
+		"pan": "Paneo: la vista pasa directamente al siguiente zoom"
 	},
 	"emptyState": {
 		"noVideo": "No hay video cargado",
@@ -149,18 +110,90 @@
 		"importFileHint": "Importa música o un archivo de audio",
 		"recording": "Grabando",
 		"recordingHint": "Narra junto al vídeo: se reproduce mientras grabas",
+		"pause": "Pausar",
+		"resume": "Reanudar",
+		"paused": "En pausa",
+		"pausedHint": "La grabación y el vídeo están en pausa. Pulsa Reanudar para continuar.",
 		"stop": "Detener",
 		"micDenied": "Se denegó el acceso al micrófono",
 		"recordingUnavailable": "La grabación no está disponible aquí",
+		"emptyRecording": "No se ha grabado audio. Comprueba el micrófono en los ajustes de dispositivos e inténtalo de nuevo.",
 		"saveFailed": "No se pudo guardar la grabación",
 		"importFailed": "No se pudo importar el archivo de audio"
 	},
-	"focusShapes": {
-		"radial": "Foco",
-		"linear": "Franja"
+	"tracks": {
+		"annotation": "Capa de anotación {{index}}",
+		"dragHint": "Arrastra a izquierda o derecha para cambiar el tiempo. Arrastra arriba o abajo para cambiar de capa; las capas superiores aparecen delante."
+	},
+	"layouts": {
+		"title": "Disposiciones",
+		"changeHere": "Cambiar disposición aquí",
+		"wholeVideo": "Todo el vídeo",
+		"sharedSettings": "Ajustes de cámara · todo el vídeo",
+		"fromUntil": "De {{start}} a {{end}}",
+		"noCamera": "Este fragmento no tiene cámara; se muestra solo la pantalla.",
+		"removeChange": "Eliminar este cambio",
+		"moveBoundary": "Mover el cambio de {{time}}",
+		"picture-in-picture": "Imagen en imagen",
+		"dual-frame": "Lado a lado",
+		"vertical-stack": "Arriba / abajo",
+		"camera-only": "Solo cámara",
+		"no-webcam": "Solo pantalla"
+	},
+	"cameraMotion": {
+		"toFullscreen": "Pantalla completa",
+		"toPip": "Volver a imagen en imagen",
+		"size": "Tamaño",
+		"opacity": "Opacidad",
+		"positionX": "Posición horizontal",
+		"roundness": "Redondeo de esquinas",
+		"positionY": "Posición vertical",
+		"title": "Movimiento de cámara",
+		"easing": "Suavizado"
+	},
+	"screenMotion": {
+		"focus": {
+			"target": "Centro",
+			"shape": "Forma",
+			"angle": "Ángulo",
+			"softness": "Difuminado",
+			"centerX": "Centro horizontal",
+			"title": "Enfoque",
+			"centerY": "Centro vertical",
+			"dimming": "Oscurecimiento",
+			"size": "Zona nítida"
+		},
+		"transform": {
+			"title": "Transformación"
+		},
+		"positionY": "Posición vertical",
+		"title": "Movimiento de pantalla",
+		"positionX": "Posición horizontal",
+		"rotationZ": "Alabeo (Z)",
+		"rotationX": "Inclinación (X)",
+		"rotationY": "Giro (Y)",
+		"easing": "Suavizado",
+		"scale": "Escala"
+	},
+	"easingNames": {
+		"cubic": "Cúbica",
+		"linear": "Lineal",
+		"quintic": "Quíntica",
+		"spring": "Resorte",
+		"quadratic": "Cuadrática"
+	},
+	"marker": {
+		"labelPlaceholder": "Etiqueta de la marca",
+		"delete": "Eliminar marca",
+		"seek": "Ir a la marca en {{time}}",
+		"edit": "Renombrar marca"
 	},
 	"focusTargets": {
-		"animation": "Seguir el movimiento",
-		"fixed": "Punto fijo"
+		"fixed": "Punto fijo",
+		"animation": "Seguir el movimiento"
+	},
+	"focusShapes": {
+		"linear": "Franja",
+		"radial": "Foco"
 	}
 }

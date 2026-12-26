@@ -2,12 +2,27 @@ import {
 	Check,
 	ChevronDown,
 	ChevronUp,
+	CircleArrowDown,
+	Eye,
+	EyeOff,
 	Flag,
 	Languages,
 	NotepadText,
+	PictureInPicture2,
+	Scan,
 	Settings,
 } from "lucide-react";
-import { createContext, memo, type ReactElement, useContext, useRef, useState } from "react";
+import {
+	cloneElement,
+	createContext,
+	memo,
+	type ReactElement,
+	useContext,
+	useEffect,
+	useRef,
+	useState,
+} from "react";
+import { moveMenuFocus } from "@/lib/menuKeyboard";
 import { formatTimePadded } from "../../utils/timeUtils";
 import { Button } from "../ui/button";
 import { TOOLTIP_GAP_PX, Tooltip } from "../ui/tooltip";
@@ -46,8 +61,8 @@ const hudLockedClasses =
 // over the controls above the one under the pointer, the ones the user reaches for next, so the
 // tooltips go beside it: the bar is centred in a window about 650px wide or more (hudGeometry.ts),
 // so the 260px maximum fits on either side.
-const HudVerticalContext = createContext(false);
-export const HudLayoutProvider = HudVerticalContext.Provider;
+const HudLayoutContext = createContext({ vertical: false, nativeTooltips: false });
+export const HudLayoutProvider = HudLayoutContext.Provider;
 
 // Keeps a tooltip off the window's own edge, where its shadow would be cut.
 const HUD_TOOLTIP_EDGE_PADDING = 8;
@@ -58,7 +73,34 @@ const HUD_TOOLTIP_EDGE_PADDING = 8;
 // edge is measured when the tooltip opens (hence the controlled `open`: the offset has to be
 // right in the render that shows it, not one effect later) and added to the primitive's gap.
 function HudTooltip({ content, children }: { content: string; children: ReactElement }) {
-	const vertical = useContext(HudVerticalContext);
+	const { nativeTooltips, vertical } = useContext(HudLayoutContext);
+	if (nativeTooltips) {
+		const control = children as ReactElement<{
+			title?: string;
+			"aria-label"?: string;
+			"aria-description"?: string;
+		}>;
+		return cloneElement(control, {
+			title: content,
+			"aria-description": control.props["aria-label"] === content ? undefined : content,
+		});
+	}
+	return (
+		<HudFloatingTooltip content={content} vertical={vertical}>
+			{children}
+		</HudFloatingTooltip>
+	);
+}
+
+function HudFloatingTooltip({
+	content,
+	vertical,
+	children,
+}: {
+	content: string;
+	vertical: boolean;
+	children: ReactElement;
+}) {
 	const side = vertical ? "right" : "top";
 	const triggerRef = useRef<HTMLButtonElement | null>(null);
 	const [open, setOpen] = useState(false);
@@ -107,11 +149,15 @@ const hudFocusClasses =
 // was all but invisible.
 const hudIconBtnClasses = `flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-[10px] border-0 bg-transparent cursor-pointer text-[#828c99] transition-all duration-150 hover:bg-white/[0.08] hover:text-[#f5f7fa] active:scale-95 ${hudDisabledClasses} ${hudFocusClasses} ${styles.electronNoDrag}`;
 
+// The icon button in blue, spelled out: appending a second `text-*` to the class above would
+// leave the winner to the order Tailwind happens to emit the two rules in.
+const hudUpdateBtnClasses = `flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-[10px] border-0 bg-transparent cursor-pointer text-[#60a5fa] transition-all duration-150 hover:bg-white/[0.08] hover:text-[#93c5fd] active:scale-95 ${hudFocusClasses} ${styles.electronNoDrag}`;
+
 const hudAuxIconBtnClasses = `flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] border-0 bg-transparent cursor-pointer text-[#9aa3ae] transition-colors duration-150 hover:bg-white/[0.08] hover:text-[#f5f7fa] ${hudDisabledClasses} ${hudFocusClasses}`;
 
 const windowBtnClasses = `flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] border-0 bg-transparent cursor-pointer text-[#828c99] transition-all duration-150 hover:bg-white/[0.08] hover:text-[#e9edf3] ${hudDisabledClasses} ${hudFocusClasses}`;
 
-const closeBtnClasses = `flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] border-0 bg-transparent cursor-pointer text-[#828c99] transition-all duration-150 hover:bg-[rgba(248,113,113,0.16)] hover:text-[#f87171] ${hudDisabledClasses} ${hudFocusClasses}`;
+const closeBtnClasses = `flex shrink-0 items-center justify-center border-0 bg-transparent cursor-pointer text-[#828c99] transition-all duration-150 hover:bg-[rgba(248,113,113,0.16)] hover:text-[#f87171] ${hudDisabledClasses} ${hudFocusClasses}`;
 
 export const HudDivider = memo(function HudDivider({ vertical }: { vertical: boolean }) {
 	return (
@@ -301,6 +347,38 @@ export const HudMicButton = memo(function HudMicButton({
 	);
 });
 
+export function HudCameraPreviewButton({
+	visible,
+	disabled,
+	label,
+	onClick,
+}: {
+	visible: boolean;
+	disabled: boolean;
+	label: string;
+	onClick: () => void;
+}) {
+	return (
+		<HudTooltip content={label}>
+			<button
+				type="button"
+				data-testid="launch-camera-preview-button"
+				className={`${hudIconBtnClasses} ${hudLockedClasses}`}
+				aria-label={label}
+				aria-pressed={visible}
+				aria-disabled={disabled || undefined}
+				onClick={disabled ? undefined : onClick}
+			>
+				{visible ? (
+					<Eye className="text-[#10b981]" size={ICON_SIZE} />
+				) : (
+					<EyeOff size={ICON_SIZE} />
+				)}
+			</button>
+		</HudTooltip>
+	);
+}
+
 export const HudCameraButton = memo(function HudCameraButton({
 	enabled,
 	locked,
@@ -466,12 +544,57 @@ export const HudRecordButton = memo(function HudRecordButton({
 /**
  * The resting state of the HUD: a small floating capsule instead of the full bar.
  *
- * It carries only what is needed to start or stop a take — the drag grip, the record/stop
- * button (which already grows into the elapsed timer while recording) and a chevron that
- * unfolds the full control bar. The bar itself stays laid out (hidden) behind this capsule,
+ * The drag grip, record/stop, expand and close controls stay available when folded.
+ * The full bar stays laid out (hidden) behind this capsule,
  * so unfolding costs no native window resize and the pill never jumps.
  */
+export function CropButtons({
+	border,
+	preview,
+	onToggle,
+	borderLabel,
+	previewLabel,
+}: {
+	border: boolean;
+	preview: boolean;
+	onToggle: (key: "border" | "preview") => void;
+	borderLabel: string;
+	previewLabel: string;
+}) {
+	return (
+		<>
+			{(["border", "preview"] as const).map((key) => {
+				const enabled = key === "border" ? border : preview;
+				const label = key === "border" ? borderLabel : previewLabel;
+				const Icon = key === "border" ? Scan : PictureInPicture2;
+				return (
+					<HudTooltip key={key} content={label}>
+						<button
+							type="button"
+							aria-pressed={enabled}
+							aria-label={label}
+							data-testid={"crop-" + key}
+							onClick={() => onToggle(key)}
+							className={
+								"flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-0 cursor-pointer hover:bg-white/15 " +
+								(enabled ? "bg-emerald-400/15 text-emerald-300" : "bg-transparent text-zinc-400") +
+								" " +
+								hudFocusClasses +
+								" " +
+								styles.electronNoDrag
+							}
+						>
+							<Icon size={16} />
+						</button>
+					</HudTooltip>
+				);
+			})}
+		</>
+	);
+}
+
 export const HudCompactPill = memo(function HudCompactPill({
+	cropControls,
 	recording,
 	paused,
 	saving,
@@ -479,15 +602,18 @@ export const HudCompactPill = memo(function HudCompactPill({
 	recordLabel,
 	savingLabel,
 	expandLabel,
+	closeLabel,
 	nativeDrag,
 	onRecord,
 	onExpand,
+	onClose,
 	onPointerEnter,
 	onPointerDown,
 	onDragPointerDown,
 	onDragPointerMove,
 	onDragPointerEnd,
 }: {
+	cropControls?: ReactElement | null;
 	recording: boolean;
 	paused: boolean;
 	saving: boolean;
@@ -495,9 +621,11 @@ export const HudCompactPill = memo(function HudCompactPill({
 	recordLabel: string;
 	savingLabel: string;
 	expandLabel: string;
+	closeLabel: string;
 	nativeDrag: boolean;
 	onRecord: () => void;
 	onExpand: () => void;
+	onClose: () => void;
 	onPointerEnter: () => void;
 	onPointerDown: () => void;
 	onDragPointerDown: (event: React.PointerEvent<HTMLDivElement>) => void;
@@ -531,6 +659,7 @@ export const HudCompactPill = memo(function HudCompactPill({
 				onClick={onRecord}
 				testId="hud-pill-record-button"
 			/>
+			{cropControls}
 			<HudTooltip content={expandLabel}>
 				<button
 					data-testid="hud-pill-expand-button"
@@ -540,6 +669,18 @@ export const HudCompactPill = memo(function HudCompactPill({
 					onClick={onExpand}
 				>
 					<ChevronUp size={16} />
+				</button>
+			</HudTooltip>
+			<HudTooltip content={closeLabel}>
+				<button
+					data-testid="hud-pill-close-button"
+					type="button"
+					aria-label={closeLabel}
+					className={`${closeBtnClasses} h-7 w-7 rounded-full active:scale-95 ${styles.electronNoDrag}`}
+					disabled={saving}
+					onClick={onClose}
+				>
+					{getIcon("close")}
 				</button>
 			</HudTooltip>
 		</div>
@@ -594,47 +735,25 @@ export const HudNotesButton = memo(function HudNotesButton({
 	);
 });
 
-/**
- * Drops a bookmark on the take in progress. Rendered only while recording, because a
- * marker is a note about a moment that is still being recorded — there is nothing to
- * bookmark otherwise. Enabled while paused on purpose: the pause is often exactly the
- * moment worth marking.
- */
-export const HudMarkerButton = memo(function HudMarkerButton({
-	disabled,
+// Blue rather than the bar's green: green says "this toggle is on", and an update is not a toggle.
+// Icon only, so it fits the vertical bar as well as the horizontal one.
+export const HudUpdateButton = memo(function HudUpdateButton({
 	label,
-	count,
 	onClick,
 }: {
-	disabled: boolean;
 	label: string;
-	/** How many markers the take in progress holds. Zero draws no badge: until there is
-	 *  something to count, the button should read as "drop one" and nothing else. */
-	count: number;
 	onClick: () => void;
 }) {
 	return (
 		<HudTooltip content={label}>
 			<button
 				type="button"
-				aria-label={count > 0 ? `${label} (${count})` : label}
-				disabled={disabled}
-				className={`${hudIconBtnClasses} relative`}
+				data-testid="launch-update-button"
+				aria-label={label}
+				className={hudUpdateBtnClasses}
 				onClick={onClick}
 			>
-				<Flag size={ICON_SIZE} />
-				{count > 0 ? (
-					<span
-						aria-hidden
-						// The count is in the aria-label above, so the badge itself is decoration
-						// for the eye: it answers "did that press land?" without the user having to
-						// read the toast, which is exactly what they asked for after clicking into
-						// the void a few times.
-						className="-top-1 -right-1 absolute min-w-[15px] rounded-full bg-[var(--accent)] px-[3px] text-center font-semibold text-[9px] text-[var(--accent-on)] leading-[15px]"
-					>
-						{count > 99 ? "99+" : count}
-					</span>
-				) : null}
+				<CircleArrowDown size={ICON_SIZE} />
 			</button>
 		</HudTooltip>
 	);
@@ -797,7 +916,7 @@ export const HudWindowControls = memo(function HudWindowControls({
 			<HudTooltip content={closeLabel}>
 				<button
 					type="button"
-					className={closeBtnClasses}
+					className={`${closeBtnClasses} h-8 w-8 rounded-[10px]`}
 					aria-label={closeLabel}
 					onClick={onClose}
 					disabled={disabled}
@@ -824,12 +943,19 @@ export const HudLanguageMenu = memo(function HudLanguageMenu({
 	panelRef: (el: HTMLDivElement | null) => void;
 	onEnsureInteractive: () => void;
 }) {
+	// Into the list as it opens, on the language in use, so the arrows work straight away.
+	const activeItemRef = useRef<HTMLButtonElement>(null);
+	useEffect(() => {
+		activeItemRef.current?.focus();
+	}, []);
+
 	return (
 		<div
 			ref={panelRef}
 			data-hud-interactive="true"
 			data-testid="hud-language-menu"
 			role="menu"
+			onKeyDown={moveMenuFocus}
 			className={`${styles.hudPopover} ${styles.hudPopoverScroll} ${styles.hudScrollbar} animate-mic-panel-in ${styles.electronNoDrag}`}
 			onPointerDown={(event) => event.stopPropagation()}
 			onPointerEnter={onEnsureInteractive}
@@ -841,6 +967,7 @@ export const HudLanguageMenu = memo(function HudLanguageMenu({
 			{locales.map((loc) => (
 				<button
 					key={loc}
+					ref={loc === activeLocale ? activeItemRef : undefined}
 					type="button"
 					role="menuitemradio"
 					aria-checked={loc === activeLocale}
@@ -862,6 +989,7 @@ export const HudNotice = memo(function HudNotice({
 	confirmLabel,
 	onDismiss,
 	onConfirm,
+	confirmOnEnter = false,
 }: {
 	title: string;
 	description: string;
@@ -869,9 +997,26 @@ export const HudNotice = memo(function HudNotice({
 	confirmLabel: string;
 	onDismiss: () => void;
 	onConfirm: () => void;
+	/** Enter confirms while no control has focus; a focused control keeps its own Enter. */
+	confirmOnEnter?: boolean;
 }) {
+	const noticeRef = useRef<HTMLDivElement>(null);
+	useEffect(() => {
+		const doc = noticeRef.current?.ownerDocument;
+		const view = doc?.defaultView;
+		if (!confirmOnEnter || !view) return;
+		const handleKeyDown = (event: KeyboardEvent) => {
+			if (event.key !== "Enter" || event.repeat || event.target !== doc.body) return;
+			if (event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
+			onConfirm();
+		};
+		view.addEventListener("keydown", handleKeyDown);
+		return () => view.removeEventListener("keydown", handleKeyDown);
+	}, [confirmOnEnter, onConfirm]);
+
 	return (
 		<div
+			ref={noticeRef}
 			data-hud-interactive="true"
 			className={`${styles.hudNotice} w-full p-3 text-white animate-in fade-in-0 zoom-in-95 duration-200 ${styles.electronNoDrag}`}
 		>
@@ -897,5 +1042,51 @@ export const HudNotice = memo(function HudNotice({
 				</Button>
 			</div>
 		</div>
+	);
+});
+
+/**
+ * Drops a bookmark on the take in progress. Rendered only while recording, because a
+ * marker is a note about a moment that is still being recorded — there is nothing to
+ * bookmark otherwise. Enabled while paused on purpose: the pause is often exactly the
+ * moment worth marking.
+ */
+export const HudMarkerButton = memo(function HudMarkerButton({
+	disabled,
+	label,
+	count,
+	onClick,
+}: {
+	disabled: boolean;
+	label: string;
+	/** How many markers the take in progress holds. Zero draws no badge: until there is
+	 *  something to count, the button should read as "drop one" and nothing else. */
+	count: number;
+	onClick: () => void;
+}) {
+	return (
+		<HudTooltip content={label}>
+			<button
+				type="button"
+				aria-label={count > 0 ? `${label} (${count})` : label}
+				disabled={disabled}
+				className={`${hudIconBtnClasses} relative`}
+				onClick={onClick}
+			>
+				<Flag size={ICON_SIZE} />
+				{count > 0 ? (
+					<span
+						aria-hidden
+						// The count is in the aria-label above, so the badge itself is decoration
+						// for the eye: it answers "did that press land?" without the user having to
+						// read the toast, which is exactly what they asked for after clicking into
+						// the void a few times.
+						className="-top-1 -right-1 absolute min-w-[15px] rounded-full bg-[var(--accent)] px-[3px] text-center font-semibold text-[9px] text-[var(--accent-on)] leading-[15px]"
+					>
+						{count > 99 ? "99+" : count}
+					</span>
+				) : null}
+			</button>
+		</HudTooltip>
 	);
 });

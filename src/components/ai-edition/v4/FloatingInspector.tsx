@@ -10,9 +10,12 @@ import {
 	AudioLines,
 	Camera,
 	ChevronRight,
+	Clock,
+	Copy,
 	EyeOff,
 	FileText,
 	ImageIcon,
+	Layout as LayoutIcon,
 	type LucideIcon,
 	Maximize2,
 	MousePointer2,
@@ -20,6 +23,7 @@ import {
 	Pencil,
 	Scissors,
 	SlidersHorizontal,
+	Sparkles,
 	Trash2,
 	Type,
 	Undo2,
@@ -29,6 +33,7 @@ import {
 import type { ComponentProps } from "react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { TOOLTIP_GAP_PX, Tooltip } from "@/components/ui/tooltip";
 import { parseCustomPlaybackSpeedInput } from "@/components/video-editor/customPlaybackSpeed";
@@ -60,25 +65,34 @@ import {
 } from "@/lib/ai-edition/cameraMotion/easing";
 import { CAMERA_MOTION_LIMITS } from "@/lib/ai-edition/cameraMotion/presets";
 import { resolveAspectRatioValue } from "@/lib/ai-edition/document/outputFormat";
-import type { AxcutAnnotationRegion, AxcutClip } from "@/lib/ai-edition/schema";
+import type {
+	AxcutAnnotationRegion,
+	AxcutClip,
+	AxcutShaderEffect,
+	AxcutShaderEffectParam,
+	AxcutShaderEffectRange,
+} from "@/lib/ai-edition/schema";
 import {
 	FOCUS_EFFECT_DEFAULT,
 	FOCUS_EFFECT_LIMITS,
 	SCREEN_MOTION_LIMITS,
 } from "@/lib/ai-edition/screenMotion/presets";
 import type { FocusEffectShape, FocusEffectTarget } from "@/lib/ai-edition/screenMotion/resolve";
+import { resolveShaderEffectValue } from "@/lib/ai-edition/shaderEffects";
 import { useProjectStore } from "@/lib/ai-edition/store/projectStore";
 import { rafCoalesce } from "@/lib/ai-edition/store/rafCoalesce";
 import { useEditorSettings } from "@/lib/ai-edition/store/useEditorSettings";
-import type { useTimeline } from "@/lib/ai-edition/store/useTimeline";
+import type { ShaderEffectPatch, useTimeline } from "@/lib/ai-edition/store/useTimeline";
 import { formatSeconds } from "@/lib/ai-edition/timeline/format";
 import { coalescedTrimGroups } from "@/lib/ai-edition/timeline/trim-mapping";
+import { zoomLevelFor } from "@/lib/ai-edition/timeline/zoom-scale";
 import {
 	hasZoomSpotlight,
 	ZOOM_SPOTLIGHT_LIMITS,
 	zoomSpotlightOf,
 } from "@/lib/ai-edition/timeline/zoomSpotlight";
 import { clampToBound } from "@/lib/projectDefaults";
+import { checkShaderEffectCode } from "@/native/compositorViewClient";
 import { annotationFootageRect, zoomScaleLimit } from "@/native/sceneDescription";
 import { ColorField } from "../ColorField";
 import shell from "../NewEditorShell.module.css";
@@ -93,9 +107,14 @@ import {
 	TranscriptPane,
 	VideoEffectsPane,
 } from "../RightPanes";
-import { useHasRecordedCursor } from "../recordedCursorTypes";
+import {
+	useHasRecordedCursor,
+	useRecordingsHaveCursor,
+	zoomRecordingPaths,
+} from "../recordedCursorTypes";
 import { TextColorField } from "../TextColorField";
 import styles from "./EditorShellV4.module.css";
+import { LayoutPicker } from "./LayoutPicker";
 
 type TimelineApi = ReturnType<typeof useTimeline>;
 
@@ -169,17 +188,6 @@ export function FloatingInspector({
 	};
 	const facet = facets.some(({ id }) => id === chosenFacet) ? chosenFacet : facets[0].id;
 	const [clipPickerOpen, setClipPickerOpen] = useState(false);
-	const clipPickerRef = useRef<HTMLDivElement | null>(null);
-	useEffect(() => {
-		if (!clipPickerOpen) return;
-		const onDocMouseDown = (e: MouseEvent) => {
-			if (clipPickerRef.current && !clipPickerRef.current.contains(e.target as Node)) {
-				setClipPickerOpen(false);
-			}
-		};
-		document.addEventListener("mousedown", onDocMouseDown);
-		return () => document.removeEventListener("mousedown", onDocMouseDown);
-	}, [clipPickerOpen]);
 	const selection = tl.selection;
 	// An imported audio track is selected (issue #350) — like a region selection it
 	// takes over the inspector body with its own pane (see AudioTrackPane).
@@ -222,34 +230,45 @@ export function FloatingInspector({
 						</button>
 					</Tooltip>
 				))}
-				<div ref={clipPickerRef} style={{ position: "relative" }}>
+				{/* A portal, like the timeline's menus: drawn inside the stage, the list was clipped by
+				    the stage's edge, and the rows past it sat under the timeline, out of reach. */}
+				<Popover open={clipPickerOpen && clips.length > 1} onOpenChange={setClipPickerOpen}>
 					<Tooltip content={te("inspector.editClipTip")} {...RAIL_TOOLTIP}>
-						<button
-							type="button"
-							aria-label={te("editClipDialog.title")}
-							aria-haspopup={clips.length > 1 ? "menu" : undefined}
-							aria-expanded={clips.length > 1 ? clipPickerOpen : undefined}
-							onClick={() => {
-								if (selection) tl.clearSelection();
-								if (clips.length === 0) return;
-								if (clips.length === 1) {
-									onEditClip(clips[0]);
-									return;
-								}
-								setClipPickerOpen((v) => !v);
-							}}
-						>
-							<Pencil size={17} />
-						</button>
+						<PopoverTrigger asChild>
+							<button
+								type="button"
+								aria-label={te("editClipDialog.title")}
+								aria-haspopup={clips.length > 1 ? "menu" : undefined}
+								aria-expanded={clips.length > 1 ? clipPickerOpen : undefined}
+								onClick={(event) => {
+									if (selection) tl.clearSelection();
+									if (clips.length > 1) return;
+									// One clip or none: no menu to open (Radix skips a prevented click).
+									event.preventDefault();
+									if (clips.length === 1) onEditClip(clips[0]);
+								}}
+							>
+								<Pencil size={17} />
+							</button>
+						</PopoverTrigger>
 					</Tooltip>
-					{clipPickerOpen && clips.length > 1 ? (
+					<PopoverContent
+						side="left"
+						align="start"
+						sideOffset={RAIL_TOOLTIP.sideOffset}
+						collisionPadding={12}
+						animated={false}
+						className="w-auto border-0 bg-transparent p-0 shadow-none"
+						onCloseAutoFocus={(event) => {
+							// The clip's dialog has the focus by then: handing it back to this button would
+							// leave it behind the dialog.
+							if (document.activeElement !== document.body) event.preventDefault();
+						}}
+					>
 						<div
 							role="menu"
 							aria-label={te("editClipDialog.pickClipTitle")}
 							style={{
-								position: "absolute",
-								top: 0,
-								right: "calc(100% + 8px)",
 								minWidth: 200,
 								maxHeight: 320,
 								overflowY: "auto",
@@ -259,7 +278,6 @@ export function FloatingInspector({
 								boxShadow: "var(--elev-pop)",
 								backdropFilter: "blur(18px)",
 								padding: 6,
-								zIndex: 30,
 							}}
 						>
 							<p
@@ -309,8 +327,8 @@ export function FloatingInspector({
 								</button>
 							))}
 						</div>
-					) : null}
-				</div>
+					</PopoverContent>
+				</Popover>
 			</div>
 		</div>
 	);
@@ -342,19 +360,20 @@ function paneHeader(icon: React.ReactNode, title: string, onClose: () => void, c
 			>
 				{title}
 			</h2>
-			<button
-				type="button"
-				className={styles.iconBtn}
-				title={closeLabel}
-				aria-label={closeLabel}
-				onClick={onClose}
-				style={{
-					width: 30,
-					height: 30,
-				}}
-			>
-				<X size={16} />
-			</button>
+			<Tooltip content={closeLabel}>
+				<button
+					type="button"
+					className={styles.iconBtn}
+					aria-label={closeLabel}
+					onClick={onClose}
+					style={{
+						width: 30,
+						height: 30,
+					}}
+				>
+					<X size={16} />
+				</button>
+			</Tooltip>
 		</header>
 	);
 }
@@ -432,8 +451,6 @@ const BLUR_DEFAULTS = {
 	blockSize: 12,
 } as const;
 
-const ZOOM_DEPTHS: readonly ZoomDepth[] = [1, 2, 3, 4, 5, 6];
-
 // The row: the default and one step either side, plus a strong close-up. The two ends of the
 // table (1.25×, 5×) and every level between are one entry in the free field below, which is
 // why the row stays short. Labels read the table, not a formula: a formula once announced
@@ -506,11 +523,11 @@ export function ZoomLevelControl({
 		setRequested(scale);
 		const gen = ++genRef.current;
 		pendingRef.current.add(gen);
-		const depth = ZOOM_DEPTHS.find((d) => ZOOM_DEPTH_SCALES[d] === scale);
+		const level = zoomLevelFor(scale);
 		const write =
-			depth === undefined
-				? tl.updateZoomCustomScale(region.id, scale)
-				: tl.updateZoomDepth(region.id, depth);
+			"depth" in level
+				? tl.updateZoomDepth(region.id, level.depth)
+				: tl.updateZoomCustomScale(region.id, level.customScale);
 		// A refused write hands the level back to the document, so the same one can be retried.
 		const settle = (ok: boolean) => {
 			pendingRef.current.delete(gen);
@@ -767,6 +784,17 @@ function SelectionPane({ tl, onClose }: { tl: TimelineApi; onClose: () => void }
 		() => (doc && zoomId ? zoomScaleLimit(doc, zoomId) : MAX_ZOOM_SCALE),
 		[doc, zoomId],
 	);
+	// The recordings under the selected zoom, one per clip it covers (a region cut at a clip
+	// junction is one fragment per clip), empty for a non-zoom selection.
+	const zoomPaths = useMemo(
+		() =>
+			tl.selection?.kind === "zoom" ? zoomRecordingPaths(tl.zoomRegions, tl.selection.id, doc) : [],
+		[doc, tl.selection, tl.zoomRegions],
+	);
+	// Every take under the zoom must carry a cursor track: the 3D Orbit follows the cursor of
+	// whichever take plays, so one without a track would hold the camera still for its part of the
+	// pill, and the camera is not offered there under Auto focus.
+	const zoomHasCursor = useRecordingsHaveCursor(zoomPaths) === true;
 	// Mise à jour en direct regroupée à une par frame. `updateAnnotationLive` remplace le document
 	// dans le store, donc chaque appel fait reconstruire et re-sérialiser toute la scène avant de
 	// la pousser au natif : c'est le juste prix une fois par image, mais un `<input type="color">`
@@ -867,11 +895,12 @@ function SelectionPane({ tl, onClose }: { tl: TimelineApi; onClose: () => void }
 								tiles
 								options={[
 									"off" as const,
-									// The orbit follows the cursor under auto focus, and a hidden cursor drives
-									// nothing: not offered then, rather than a camera that silently holds still.
-									// Under manual focus the focus point poses it, cursor or not. Still listed
-									// once picked, so the row can show it.
-									...(settings.cursorShow ||
+									// The orbit follows the cursor under auto focus, so it needs one the compositor
+									// can read: a recording made with the system cursor writes no cursor file, and
+									// a hidden cursor drives nothing. Not offered then, rather than a camera that
+									// silently holds still. Under manual focus the focus point poses it, cursor or
+									// not. Still listed once picked, so the row can show it.
+									...((zoomHasCursor && settings.cursorShow) ||
 									(!autoFocusAll && (region.focusMode ?? "manual") === "manual") ||
 									region.rotationPreset === "orbit"
 										? MOVING_ROTATION_3D_PRESETS
@@ -1033,7 +1062,7 @@ function SelectionPane({ tl, onClose }: { tl: TimelineApi; onClose: () => void }
 		if (!region) return null;
 		return (
 			<div style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
-				{paneHeader(<ZoomIn size={16} />, tt("labels.speed"), onClose, tc("actions.close"))}
+				{paneHeader(<Clock size={16} />, tt("labels.speed"), onClose, tc("actions.close"))}
 				<div style={bodyStyle}>
 					<SpeedControl region={region} tl={tl} />
 					<button type="button" onClick={deleteAndClose} className={PANE_BUTTON}>
@@ -1374,22 +1403,58 @@ function SelectionPane({ tl, onClose }: { tl: TimelineApi; onClose: () => void }
 		);
 	}
 
-	if (selection.kind === "cameraFullscreen") {
-		const region = tl.cameraFullscreenRegions.find((c) => c.id === selection.id);
-		if (!region) return null;
+	if (selection.kind === "shaderEffect") {
+		const region = tl.shaderEffectRanges.find((r) => r.id === selection.id);
+		const effect = region ? tl.shaderEffects.find((e) => e.id === region.effectId) : undefined;
+		if (!region || !effect) return null;
 		return (
-			<div style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
-				{paneHeader(
-					<Maximize2 size={16} />,
-					tt("labels.cameraFullscreen"),
-					onClose,
-					tc("actions.close"),
-				)}
+			<ShaderEffectPane
+				key={region.id}
+				tl={tl}
+				region={region}
+				effect={effect}
+				onClose={onClose}
+				onDelete={deleteAndClose}
+				bodyStyle={bodyStyle}
+			/>
+		);
+	}
+
+	if (selection.kind === "layout") {
+		const index = tl.layoutSegments.findIndex((r) => r.ids.includes(selection.id));
+		const run = tl.layoutSegments[index];
+		if (!run) return null;
+		const hasCamera = tl.clips.some(
+			(clip) =>
+				clip.timelineEndSec > run.start &&
+				clip.timelineStartSec < run.end &&
+				tl.assets.some(
+					(asset) =>
+						asset.id === clip.assetId && asset.cameraTrack?.visible && asset.cameraTrack.sourcePath,
+				),
+		);
+		return (
+			<div>
+				{paneHeader(<LayoutIcon size={15} />, tt("layouts.title"), onClose, tc("actions.close"))}
 				<div style={bodyStyle}>
-					<button type="button" onClick={deleteAndClose} className={PANE_BUTTON}>
-						<Trash2 size={16} style={{ color: "var(--danger)" }} />
-						{te("inspector.deleteRegion")}
-					</button>
+					<div>
+						{tt("layouts.fromUntil", {
+							start: formatSeconds(run.start),
+							end: formatSeconds(run.end),
+						})}
+					</div>
+					<LayoutPicker
+						value={run.member.preset}
+						hasCamera={hasCamera}
+						onSelect={(preset) => void tl.setLayoutPreset(run.ids[0], preset)}
+					/>
+					{!hasCamera && run.member.preset !== "no-webcam" ? <p>{tt("layouts.noCamera")}</p> : null}
+					{index > 0 ? (
+						<button type="button" onClick={deleteAndClose} className={PANE_BUTTON}>
+							<Trash2 size={14} />
+							{tt("layouts.removeChange")}
+						</button>
+					) : null}
 				</div>
 			</div>
 		);
@@ -1782,6 +1847,216 @@ function SelectionPane({ tl, onClose }: { tl: TimelineApi; onClose: () => void }
  *  slab outshouted every setting above it. */
 const PANE_BUTTON = `${shell.btn} ${shell.btnSecondary}`;
 
+/** The word an effect's cost tier shows as (docs/shader-effects.md, C.7). */
+const EFFECT_TIER_KEY = {
+	light: "inspector.effectTierLight",
+	medium: "inspector.effectTierMedium",
+	heavy: "inspector.effectTierHeavy",
+	"very-heavy": "inspector.effectTierVeryHeavy",
+} as const;
+
+const EFFECT_CODE_STYLE: React.CSSProperties = {
+	margin: 0,
+	padding: 10,
+	borderRadius: 8,
+	background: "var(--surface-1)",
+	color: "var(--fg-2)",
+	fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+	fontSize: 11,
+	lineHeight: 1.5,
+	whiteSpace: "pre-wrap",
+	wordBreak: "break-word",
+	maxHeight: 240,
+	overflow: "auto",
+};
+
+/**
+ * An agent-written effect (docs/shader-effects.md, F.2): one control per declared parameter, its
+ * target, its cost tier, its code (read only: an agent edits it), and the compiler's error when
+ * it does not draw on this machine. A component of its own for the check's state.
+ */
+function ShaderEffectPane({
+	tl,
+	region,
+	effect,
+	onClose,
+	onDelete,
+	bodyStyle,
+}: {
+	tl: TimelineApi;
+	region: AxcutShaderEffectRange;
+	effect: AxcutShaderEffect;
+	onClose: () => void;
+	onDelete: () => void;
+	bodyStyle: React.CSSProperties;
+}) {
+	const te = useScopedT("editor");
+	const tc = useScopedT("common");
+	// Asked of this machine's compositor: a region whose code does not compile here draws
+	// nothing, and only the compiler's error says why.
+	const [error, setError] = useState<string | null>(null);
+	const hasImage = effect.image !== undefined;
+	useEffect(() => {
+		let current = true;
+		setError(null);
+		void checkShaderEffectCode(effect.code, effect.params, hasImage).then((check) => {
+			if (current) setError(check?.error ?? null);
+		});
+		return () => {
+			current = false;
+		};
+	}, [effect.code, effect.params, hasImage]);
+	// One live write per frame while a slider or a colour moves, one save on release.
+	const liveRef = useRef(tl.updateShaderEffectLive);
+	liveRef.current = tl.updateShaderEffectLive;
+	const live = useMemo(
+		() => rafCoalesce((id: string, patch: ShaderEffectPatch) => liveRef.current(id, patch)),
+		[],
+	);
+	const commit = () => {
+		live.flush();
+		void tl.commitShaderEffectChange();
+	};
+	const setLive = (name: string, value: unknown) => live(region.id, { values: { [name]: value } });
+	const paramValue = (param: AxcutShaderEffectParam) =>
+		resolveShaderEffectValue(param, region.values[param.name]);
+
+	return (
+		<div style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
+			{paneHeader(<Sparkles size={16} />, effect.name, onClose, tc("actions.close"))}
+			<div style={bodyStyle}>
+				{error ? (
+					<div role="alert" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+						<span style={{ fontSize: 13, fontWeight: 600, color: "var(--danger)" }}>
+							{te("inspector.effectError")}
+						</span>
+						<pre style={EFFECT_CODE_STYLE}>{error}</pre>
+					</div>
+				) : null}
+				{/* An animated parameter follows its keyframes: a control there would move nothing. */}
+				{effect.params
+					.filter((param) => !region.animate?.[param.name])
+					.map((param) => {
+						if (param.type === "number") {
+							return (
+								<SliderCell
+									key={param.name}
+									label={param.label}
+									value={paramValue(param) as number}
+									min={param.min}
+									max={param.max}
+									step={(param.max - param.min) / 100}
+									decimals={2}
+									defaultValue={param.default}
+									onChange={(next) => setLive(param.name, next)}
+									onCommit={commit}
+								/>
+							);
+						}
+						if (param.type === "toggle") {
+							return (
+								<div key={param.name}>
+									{paneRow(
+										param.label,
+										<Toggle
+											checked={paramValue(param) as boolean}
+											ariaLabel={param.label}
+											onChange={(next) =>
+												void tl.updateShaderEffect(region.id, { values: { [param.name]: next } })
+											}
+										/>,
+									)}
+								</div>
+							);
+						}
+						if (param.type === "color") {
+							return (
+								<div key={param.name}>
+									{paneRow(
+										param.label,
+										<ColorField
+											label={param.label}
+											value={paramValue(param) as string}
+											onChange={(next) => setLive(param.name, next)}
+											onCommit={commit}
+										/>,
+									)}
+								</div>
+							);
+						}
+						const point = paramValue(param) as { x: number; y: number };
+						return (
+							<div key={param.name} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+								<SliderCell
+									label={`${param.label} · x`}
+									value={point.x}
+									min={0}
+									max={1}
+									step={0.01}
+									decimals={2}
+									defaultValue={param.default.x}
+									onChange={(x) => setLive(param.name, { ...point, x })}
+									onCommit={commit}
+								/>
+								<SliderCell
+									label={`${param.label} · y`}
+									value={point.y}
+									min={0}
+									max={1}
+									step={0.01}
+									decimals={2}
+									defaultValue={param.default.y}
+									onChange={(y) => setLive(param.name, { ...point, y })}
+									onCommit={commit}
+								/>
+							</div>
+						);
+					})}
+				<ChoiceRow
+					label={te("inspector.effectTarget")}
+					options={[
+						{ value: "image", label: te("inspector.effectTargetImage") },
+						{ value: "text", label: te("inspector.effectTargetText") },
+						{ value: "both", label: te("inspector.effectTargetBoth") },
+					]}
+					value={region.target}
+					onChange={(target) => void tl.updateShaderEffect(region.id, { target })}
+				/>
+				{effect.cost
+					? paneRow(
+							te("inspector.effectCost"),
+							<span style={{ fontSize: 13, color: "var(--fg-2)" }}>
+								{te(EFFECT_TIER_KEY[effect.cost.tier])}
+							</span>,
+						)
+					: null}
+				<details>
+					<summary
+						style={{ fontSize: 13, fontWeight: 500, color: "var(--fg-2)", cursor: "pointer" }}
+					>
+						{te("inspector.effectCode")}
+					</summary>
+					<div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
+						<pre style={EFFECT_CODE_STYLE}>{effect.code}</pre>
+						<button
+							type="button"
+							className={PANE_BUTTON}
+							onClick={() => void navigator.clipboard?.writeText(effect.code)}
+						>
+							<Copy size={16} />
+							{te("inspector.copyEffectCode")}
+						</button>
+					</div>
+				</details>
+				<button type="button" onClick={onDelete} className={PANE_BUTTON}>
+					<Trash2 size={16} style={{ color: "var(--danger)" }} />
+					{te("inspector.deleteRegion")}
+				</button>
+			</div>
+		</div>
+	);
+}
+
 function FacetBody({
 	facet,
 	onCollapse,
@@ -1794,29 +2069,30 @@ function FacetBody({
 	const te = useScopedT("editor");
 	// A small collapse affordance floated over the reused pane header.
 	const collapse = (
-		<button
-			type="button"
-			title={te("inspector.collapseInspector")}
-			aria-label={te("inspector.collapseInspector")}
-			onClick={onCollapse}
-			style={{
-				position: "absolute",
-				top: 12,
-				right: 12,
-				width: 30,
-				height: 30,
-				display: "grid",
-				placeItems: "center",
-				borderRadius: 10,
-				color: "var(--muted)",
-				background: "var(--surface-1)",
-				border: 0,
-				cursor: "pointer",
-				zIndex: 5,
-			}}
-		>
-			<ChevronRight size={16} />
-		</button>
+		<Tooltip content={te("inspector.collapseInspector")}>
+			<button
+				type="button"
+				aria-label={te("inspector.collapseInspector")}
+				onClick={onCollapse}
+				style={{
+					position: "absolute",
+					top: 12,
+					right: 12,
+					width: 30,
+					height: 30,
+					display: "grid",
+					placeItems: "center",
+					borderRadius: 10,
+					color: "var(--muted)",
+					background: "var(--surface-1)",
+					border: 0,
+					cursor: "pointer",
+					zIndex: 5,
+				}}
+			>
+				<ChevronRight size={16} />
+			</button>
+		</Tooltip>
 	);
 
 	if (facet === "layout") return wrap(collapse, <LayoutPane />);

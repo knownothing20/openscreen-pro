@@ -50,6 +50,12 @@ export interface UserPreferences {
 	instantRecord: boolean;
 	/** Stored schema version, used to migrate old default values once. */
 	prefsVersion: number;
+	/**
+	 * Transcribe media in the background as soon as it lands in a project. The first run
+	 * downloads the Whisper model from huggingface.co, so turning this off is what keeps
+	 * the app off the network for a user who never asks for a transcript (issue #1419).
+	 */
+	autoTranscribe: boolean;
 }
 
 export const DEFAULT_PREFS: UserPreferences = {
@@ -65,6 +71,7 @@ export const DEFAULT_PREFS: UserPreferences = {
 	minimalMode: true,
 	instantRecord: true,
 	prefsVersion: PREFS_VERSION,
+	autoTranscribe: true,
 };
 
 /** Parses stored preferences without throwing on malformed JSON. */
@@ -159,6 +166,8 @@ export function loadUserPreferences(): UserPreferences {
 				? raw.instantRecord
 				: DEFAULT_PREFS.instantRecord,
 		prefsVersion: PREFS_VERSION,
+		autoTranscribe:
+			typeof raw.autoTranscribe === "boolean" ? raw.autoTranscribe : DEFAULT_PREFS.autoTranscribe,
 	};
 }
 

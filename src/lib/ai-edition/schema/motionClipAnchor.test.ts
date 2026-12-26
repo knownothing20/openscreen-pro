@@ -11,7 +11,7 @@
 // the spread is exactly what hid the loss: it preserves keys the parser never produced.
 import { describe, expect, it } from "vitest";
 import { parseCameraMotionRegion } from "@/lib/ai-edition/cameraMotion/parse";
-import { documentSchema } from "@/lib/ai-edition/schema";
+import { axcutSchemaVersion, documentSchema } from "@/lib/ai-edition/schema";
 import { parseScreenMotionRegion } from "@/lib/ai-edition/screenMotion/parse";
 
 const CAM_TARGET = {
@@ -35,7 +35,7 @@ const TIMING = { leadInSec: 0.5, returnSec: 0.5, easing: "linear" };
 /** A document shaped like a real project file: two clips, so an anchor has somewhere to point. */
 function makeDoc(overrides: Record<string, unknown> = {}) {
 	return {
-		schemaVersion: 8,
+		schemaVersion: axcutSchemaVersion,
 		project: {
 			id: "proj",
 			title: "t",

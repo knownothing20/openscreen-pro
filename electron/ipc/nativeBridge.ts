@@ -11,7 +11,7 @@ import {
 	type ProjectFileResult,
 	type ProjectPathResult,
 } from "../../src/native/contracts";
-import type { ChatEventSink } from "../ai-edition/chat-service";
+import { type ChatEventSink, deleteProjectChat } from "../ai-edition/chat-service";
 import type { DocumentService } from "../ai-edition/document-service";
 import { StylePresetError, type StylePresetService } from "../ai-edition/style-preset-service";
 import {
@@ -26,6 +26,7 @@ import {
 	trackActiveExportTemp,
 } from "../exportTempSweep";
 import { isValidMcpPort } from "../mcp/mcp-settings-store";
+import { rememberExport } from "../media/editorStorage";
 import {
 	type CursorTelemetryLoadResult,
 	TelemetryCursorAdapter,
@@ -36,7 +37,8 @@ import { CursorService } from "../native-bridge/services/cursorService";
 import { ProjectService } from "../native-bridge/services/projectService";
 import { SystemService } from "../native-bridge/services/systemService";
 import { createNativeBridgeState } from "../native-bridge/store";
-import { GifExportJobs, isGifExportId } from "./gifExportJobs";
+import { ChatRuns } from "./chatRuns";
+import { ExportJobs, isExportId } from "./exportJobs";
 
 export interface NativeBridgeContext {
 	getPlatform: () => NodeJS.Platform;
@@ -72,6 +74,8 @@ export interface NativeBridgeContext {
 	 */
 	getNativeWindowHandle?: (sender: import("electron").WebContents) => Buffer | null;
 	getAiEditionDocuments: () => DocumentService;
+	/** OpenScreen's recordings folders, the current one first. Absent: deleting a project keeps its recordings. */
+	getRecordingsDirs?: () => { dirs: string[]; registryDir: string };
 	/** The one shared style preset service — it serialises writes per instance. */
 	getStylePresets: () => StylePresetService;
 	getAiEditionLlmConfig: () => import("../ai-edition/llm-config-store").LlmConfigStore;
@@ -83,6 +87,7 @@ export interface NativeBridgeContext {
 		message: string,
 		document?: unknown,
 		sink?: ChatEventSink,
+		signal?: AbortSignal,
 	) => Promise<import("../../src/native/contracts").AiEditionChatResult>;
 	undoAiEditionToolBatch: (
 		projectId: string,
@@ -190,25 +195,33 @@ function isBridgeRequest(value: unknown): value is NativeBridgeRequest {
 	return typeof candidate.domain === "string" && typeof candidate.action === "string";
 }
 
-// build a ChatEventSink that broadcasts each event to the renderer
-// that requested the chat run. The webContents may be gone by the time a late
-// delta fires (tab closed, window destroyed) — webContents.send throws, so we
-// swallow the error to keep the loop running. The renderer treats a missing
-// "end of stream" as "the run was abandoned" and shows an inline error.
-function buildChatEventSink(sender: Electron.WebContents, sessionId: string): ChatEventSink {
+// Route progress only to the requesting renderer and only while its turn is
+// active. Window teardown aborts the run; a send racing teardown is harmless.
+function buildChatEventSink(
+	sender: Electron.WebContents,
+	projectId: string,
+	sessionId: string,
+	runId: string,
+	signal: AbortSignal,
+): ChatEventSink {
+	const identity = { projectId, runId };
 	const send = (payload: AiEditionChatEvent) => {
 		try {
-			sender.send("ai-edition.chat-event", payload);
+			if (!signal.aborted) sender.send("ai-edition.chat-event", payload);
 		} catch {
 			// webContents gone — keep the loop running silently.
 		}
 	};
 	return {
-		text: (delta) => send({ kind: "text", sessionId, delta }),
-		thinking: (delta) => send({ kind: "thinking", sessionId, delta }),
-		toolStart: (name, args) => send({ kind: "toolStart", sessionId, name, args }),
-		toolEnd: (name, ok, summary) => send({ kind: "toolEnd", sessionId, name, ok, summary }),
-		error: (message) => send({ kind: "error", sessionId, message }),
+		executionStep: (step) => send({ ...identity, kind: "executionStep", sessionId, step }),
+		document: (document) => send({ ...identity, kind: "document", sessionId, document }),
+		text: (delta) => send({ ...identity, kind: "text", sessionId, delta }),
+		thinking: (delta) => send({ ...identity, kind: "thinking", sessionId, delta }),
+		toolStart: (name, args) => send({ ...identity, kind: "toolStart", sessionId, name, args }),
+		toolEnd: (name, ok, summary) =>
+			send({ ...identity, kind: "toolEnd", sessionId, name, ok, summary }),
+		error: (message) => send({ ...identity, kind: "error", sessionId, message }),
+		usage: (usage) => send({ ...identity, kind: "usage", sessionId, usage }),
 	};
 }
 
@@ -217,10 +230,6 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 
 	const platform = normalizePlatform(context.getPlatform());
 	const store = createNativeBridgeState(platform);
-	// One cancel handle per running MP4 export, keyed by the id the renderer chose for it.
-	// Scoped to this registration (not the module) so a re-register — which the tests do —
-	// cannot inherit a handle from a previous app lifetime.
-	const activeExportCancels = new Map<string, () => boolean>();
 	const projectService = new ProjectService({
 		store,
 		getCurrentProjectPath: context.getCurrentProjectPath,
@@ -250,10 +259,18 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 	const compositorViewService = new CompositorViewService();
 	const aiEditionService = new AiEditionService({
 		documents: context.getAiEditionDocuments(),
+		deleteChatHistory: deleteProjectChat,
 		// Passed uncalled on purpose — invoking it here would build the store (and
 		// hit the macOS Keychain) while wiring the bridge at startup.
 		llmConfig: context.getAiEditionLlmConfig,
 		mcp: context.getMcpController?.(),
+		recordings: context.getRecordingsDirs
+			? {
+					dirs: () => context.getRecordingsDirs?.().dirs ?? [],
+					registryDir: () => context.getRecordingsDirs?.().registryDir ?? "",
+					trashItem: (filePath) => shell.trashItem(filePath),
+				}
+			: undefined,
 		runChat: context.runAiEditionChat,
 		undoLastToolBatch: context.undoAiEditionToolBatch,
 		rewindToMessage: context.rewindToMessage,
@@ -266,7 +283,8 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 		deleteSession: context.deleteAiEditionChatSession,
 	});
 
-	const gifExportJobs = new GifExportJobs();
+	const exportJobs = new ExportJobs();
+	const chatRuns = new ChatRuns<Electron.WebContents>();
 	ipcMain.handle(NATIVE_BRIDGE_CHANNEL, async (event, request: unknown) => {
 		if (!isBridgeRequest(request)) {
 			return createErrorResponse(undefined, "INVALID_REQUEST", "Invalid native bridge request.");
@@ -396,6 +414,15 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 							return createSuccessResponse(requestId, {
 								mask: await compositorViewService.segmentFrame(request.payload.rgba),
 							});
+						case "checkShaderEffect":
+							// The inspector shows why an effect does not draw on this machine.
+							return createSuccessResponse(requestId, {
+								check: await compositorViewService.checkShaderEffect(
+									request.payload.code,
+									request.payload.params,
+									request.payload.image ?? false,
+								),
+							});
 						case "setRect":
 							compositorViewService.setRect(request.payload.id, request.payload.rect);
 							return createSuccessResponse(requestId, { ok: true });
@@ -447,6 +474,11 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 							compositorViewService.destroyView(request.payload.id);
 							return createSuccessResponse(requestId, { ok: true });
 						case "exportMulti": {
+							const exportId = request.payload?.exportId;
+							if (exportId !== undefined && !isExportId(exportId)) {
+								return createErrorResponse(requestId, "INVALID_REQUEST", "Invalid export ID.");
+							}
+
 							const sender = event.sender;
 							// Encode beside the target, then rename. `undefined` means "let the
 							// compositor choose", which is a path this handler never sees and so
@@ -467,6 +499,7 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 							// been written yet, and a pass that fails only logs. It sees nothing but
 							// names this app makes, older than a day, owned by no live process.
 							if (writePlan) {
+								void rememberExport(app.getPath("userData"), path.dirname(writePlan.finalPath));
 								await sweepStaleExportTemps(path.dirname(writePlan.finalPath), {
 									activePaths: activeExportTemps(),
 								});
@@ -479,35 +512,33 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 										trackActiveExportTemp(writePlan.finalPath),
 									]
 								: [];
-							// A cancellable export owns one opaque control for its lifetime, keyed by
-							// the id the renderer made up for this run. Without an id (the CLI, an older
-							// renderer) the export simply has no handle, which is the state that existed
-							// before this feature and still works.
-							const exportId =
-								typeof request.payload.exportId === "string" ? request.payload.exportId : null;
-							const control =
-								exportId && compositorViewService.supportsMp4Cancel()
-									? compositorViewService.createMp4ExportControl()
-									: null;
-							if (exportId && control) {
-								activeExportCancels.set(exportId, () =>
-									compositorViewService.cancelMp4Export(control),
-								);
-							}
 							let stats: Awaited<ReturnType<CompositorViewService["exportMulti"]>>;
 							try {
-								stats = await compositorViewService.exportMulti(
-									request.payload.clips,
-									writePlan ? writePlan.tempPath : request.payload.outPath,
-									request.payload.sceneJson,
-									request.payload.params,
-									(frames) => {
-										if (!sender.isDestroyed()) {
-											sender.send("export:native-progress", frames, exportId ?? undefined);
-										}
-									},
-									control ?? undefined,
-								);
+								const onProgress = (frames: number) => {
+									if (!sender.isDestroyed())
+										sender.send("export:native-progress", frames, exportId);
+								};
+								stats = exportId
+									? await exportJobs.run(
+											sender,
+											exportId,
+											(progress) =>
+												compositorViewService.startExportMulti(
+													request.payload.clips,
+													writePlan?.tempPath ?? request.payload.outPath,
+													request.payload.sceneJson,
+													request.payload.params,
+													progress,
+												),
+											onProgress,
+										)
+									: await compositorViewService.exportMulti(
+											request.payload.clips,
+											writePlan?.tempPath ?? request.payload.outPath,
+											request.payload.sceneJson,
+											request.payload.params,
+											onProgress,
+										);
 							} catch (error) {
 								// A half-written temp file is litter, not a result — and the user's
 								// previous export at the target path is still intact, which is the
@@ -521,7 +552,6 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 								}
 								throw error;
 							} finally {
-								if (exportId) activeExportCancels.delete(exportId);
 								for (const release of releaseTemps) release();
 							}
 							if (!stats) {
@@ -616,23 +646,11 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 								await discardExportFile(tempPath);
 							}
 						}
-						case "cancelExportMulti": {
-							// The handle lives here for the length of one export and is keyed by the id
-							// the renderer chose. An unknown id means the export already settled (or
-							// never started), which is not an error the UI has to show.
-							const id =
-								typeof request.payload?.exportId === "string" ? request.payload.exportId : "";
-							const cancel = activeExportCancels.get(id);
-							if (!cancel) {
-								return createSuccessResponse(requestId, { accepted: false });
-							}
-							return createSuccessResponse(requestId, { accepted: cancel() });
-						}
 						case "exportGif": {
 							const sender = event.sender;
 							const exportId = request.payload?.exportId;
-							if (exportId !== undefined && !isGifExportId(exportId)) {
-								return createErrorResponse(requestId, "INVALID_REQUEST", "Invalid GIF export ID.");
+							if (exportId !== undefined && !isExportId(exportId)) {
+								return createErrorResponse(requestId, "INVALID_REQUEST", "Invalid export ID.");
 							}
 							const plan =
 								request.payload.outPath === undefined
@@ -646,6 +664,7 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 							// Same sweep as the MP4 path: a killed GIF export leaves its own
 							// `.openscreen-gif-<pid>.partial` in the destination folder.
 							if (writePlan) {
+								void rememberExport(app.getPath("userData"), path.dirname(writePlan.finalPath));
 								await sweepStaleExportTemps(path.dirname(writePlan.finalPath), {
 									activePaths: activeExportTemps(),
 								});
@@ -662,7 +681,7 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 							let stats: Awaited<ReturnType<CompositorViewService["exportGif"]>>;
 							try {
 								stats = exportId
-									? await gifExportJobs.run(
+									? await exportJobs.run(
 											sender,
 											exportId,
 											(progress) =>
@@ -701,13 +720,14 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 							if (writePlan) await commitExportFile(writePlan);
 							return createSuccessResponse(requestId, stats);
 						}
-						case "cancelGifExport": {
+						case "cancelExportMulti":
+						case "cancelExport": {
 							const exportId = request.payload?.exportId;
-							if (!isGifExportId(exportId)) {
-								return createErrorResponse(requestId, "INVALID_REQUEST", "Invalid GIF export ID.");
+							if (!isExportId(exportId)) {
+								return createErrorResponse(requestId, "INVALID_REQUEST", "Invalid export ID.");
 							}
 							return createSuccessResponse(requestId, {
-								accepted: gifExportJobs.cancel(event.sender, exportId),
+								accepted: exportJobs.cancel(event.sender, exportId),
 							});
 						}
 						default:
@@ -739,11 +759,58 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 								requestId,
 								await aiEditionService.save(request.payload.document),
 							);
-						case "document.delete":
+						// Renderer input: anything but "trash" would take the permanent path.
+						case "document.delete": {
+							const disposal: unknown = request.payload.recordings;
+							if (
+								disposal !== undefined &&
+								disposal !== "keep" &&
+								disposal !== "trash" &&
+								disposal !== "permanent"
+							) {
+								return createErrorResponse(
+									requestId,
+									"INVALID_REQUEST",
+									"Invalid recordings disposal.",
+								);
+							}
 							return createSuccessResponse(
 								requestId,
-								await aiEditionService.deleteProject(request.payload.projectId),
+								await aiEditionService.deleteProject(request.payload.projectId, disposal),
 							);
+						}
+						case "document.recordings":
+							return createSuccessResponse(
+								requestId,
+								await aiEditionService.projectRecordings(request.payload.projectId),
+							);
+						case "recordings.list":
+							return createSuccessResponse(
+								requestId,
+								await aiEditionService.listRecordings(request.payload?.openDocument),
+							);
+						case "recordings.delete": {
+							const {
+								ids,
+								disposal,
+								openDocument,
+							}: { ids: unknown; disposal: unknown; openDocument?: unknown } = request.payload;
+							if (
+								!Array.isArray(ids) ||
+								!ids.every((id) => typeof id === "string") ||
+								(disposal !== "trash" && disposal !== "permanent")
+							) {
+								return createErrorResponse(
+									requestId,
+									"INVALID_REQUEST",
+									"Invalid recordings delete request.",
+								);
+							}
+							return createSuccessResponse(
+								requestId,
+								await aiEditionService.deleteRecordings(ids, disposal, openDocument),
+							);
+						}
 						case "document.addAsset":
 							return createSuccessResponse(
 								requestId,
@@ -834,19 +901,67 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 							);
 						case "mcp.regenerateToken":
 							return createSuccessResponse(requestId, await aiEditionService.mcpRegenerateToken());
+						case "chat.cancel":
 						case "chat.run": {
-							const sessionId = request.payload.sessionId;
-							const sink = buildChatEventSink(event.sender, sessionId);
-							return createSuccessResponse(
-								requestId,
-								await aiEditionService.chatRun(
-									request.payload.projectId,
-									sessionId,
-									request.payload.message,
-									request.payload.document,
-									sink,
-								),
-							);
+							const payload = request.payload;
+							const validId = (id: unknown): id is string =>
+								typeof id === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(id);
+							if (
+								!payload ||
+								!validId(payload.projectId) ||
+								!validId(payload.sessionId) ||
+								!validId(payload.runId)
+							) {
+								return createErrorResponse(
+									requestId,
+									"INVALID_REQUEST",
+									"Invalid chat turn identity.",
+								);
+							}
+							const { projectId, sessionId, runId } = payload;
+							if (request.action === "chat.cancel") {
+								return createSuccessResponse(requestId, {
+									accepted: chatRuns.cancel(event.sender, projectId, sessionId, runId),
+								});
+							}
+							if (typeof request.payload.message !== "string" || !request.payload.message.trim()) {
+								return createErrorResponse(requestId, "INVALID_REQUEST", "Invalid chat message.");
+							}
+							const documentProjectId = (
+								request.payload.document as { project?: { id?: unknown } } | null
+							)?.project?.id;
+							if (documentProjectId !== undefined && documentProjectId !== projectId) {
+								return createErrorResponse(
+									requestId,
+									"INVALID_REQUEST",
+									"The document belongs to another project.",
+								);
+							}
+							const turn = chatRuns.start(event.sender, projectId, sessionId, runId);
+							if (!turn)
+								return createErrorResponse(
+									requestId,
+									"UNAVAILABLE",
+									"An agent turn is already running for this project.",
+								);
+							const abandon = () => chatRuns.cancel(event.sender, projectId, sessionId, runId);
+							event.sender.once("destroyed", abandon);
+							try {
+								return createSuccessResponse(
+									requestId,
+									await aiEditionService.chatRun(
+										projectId,
+										sessionId,
+										request.payload.message,
+										request.payload.document,
+										buildChatEventSink(event.sender, projectId, sessionId, runId, turn.signal),
+										turn.signal,
+									),
+								);
+							} finally {
+								event.sender.removeListener("destroyed", abandon);
+								turn.finish();
+							}
 						}
 						case "chat.undoLastBatch":
 							return createSuccessResponse(
@@ -1007,11 +1122,11 @@ export function registerNativeBridgeHandlers(context: NativeBridgeContext) {
 		} catch (error) {
 			if (
 				request.domain === "compositor" &&
-				request.action === "exportGif" &&
 				error instanceof Error &&
-				error.message === "GIF_EXPORT_CANCELLED"
+				((request.action === "exportGif" && error.message === "GIF_EXPORT_CANCELLED") ||
+					(request.action === "exportMulti" && error.message === "MP4_EXPORT_CANCELLED"))
 			) {
-				return createErrorResponse(requestId, "CANCELLED", "GIF export cancelled.");
+				return createErrorResponse(requestId, "CANCELLED", "Export cancelled.");
 			}
 			// Not retryable by default: most failures here are permanent (a missing
 			// file, a bad payload, an unavailable addon), and a blanket `true` tells

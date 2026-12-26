@@ -134,6 +134,7 @@ const CURSOR_BOUNDS = {
 	smoothing: "cursorSmoothing",
 	motionBlur: "cursorMotionBlur",
 	clickBounce: "cursorClickBounce",
+	clickSoundGainDb: "cursorClickSoundGainDb",
 } as const satisfies Record<string, SettingBound>;
 
 type Fields = Record<string, unknown>;
@@ -353,6 +354,14 @@ export function parseStylePresetAppearance(value: unknown): StylePresetAppearanc
 			// defaults (off), which is what a project that never edited them plays today.
 			trail: readCursorTrail(cursor.trail, DEFAULT_PROJECT_APPEARANCE.cursor.trail),
 			aperture: readCursorAperture(cursor.aperture, DEFAULT_PROJECT_APPEARANCE.cursor.aperture),
+			// Same for the sound: a preset written before it existed stays silent.
+			clickSound:
+				cursor.clickSound === undefined ? false : readBoolean(cursor, "clickSound", "cursor."),
+			// And one written before the level existed plays at the level the samples were cut for.
+			clickSoundGainDb:
+				cursor.clickSoundGainDb === undefined
+					? 0
+					: readNumber(cursor, "clickSoundGainDb", CURSOR_BOUNDS.clickSoundGainDb, "cursor."),
 		},
 		cursorShow: readBoolean(value, "cursorShow"),
 		cursorAutoHide: readBoolean(value, "cursorAutoHide"),
@@ -452,6 +461,8 @@ export const LOOK_LEGACY_EDITOR_KEYS = [
 	"cursorClickRipple",
 	"cursorTrail",
 	"cursorAperture",
+	"cursorClickSound",
+	"cursorClickSoundGainDb",
 	"cursorShow",
 	"cursorAutoHide",
 	"cursorTheme",
@@ -472,6 +483,8 @@ export function stylePresetLegacyEditor(appearance: StylePresetAppearance): Fiel
 		cursorClickRipple: cursor.ripple,
 		cursorTrail: cursor.trail,
 		cursorAperture: cursor.aperture,
+		cursorClickSound: cursor.clickSound,
+		cursorClickSoundGainDb: cursor.clickSoundGainDb,
 	};
 }
 

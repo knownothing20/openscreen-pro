@@ -1,4 +1,28 @@
 {
+	"precise": {
+		"changed": "The window layout differs from the preset. Check the sidebar and crop or select again.",
+		"proceed": "Record this area anyway",
+		"border": "Recording border",
+		"preview": "Live crop preview",
+		"live": "Window layout may have changed. Recording continues. Check the sidebar and crop.",
+		"dismiss": "Dismiss",
+		"ratio": "Aspect ratio",
+		"free": "Free",
+		"presets": "Window presets",
+		"name": "Preset name",
+		"save": "Save",
+		"remove": "Remove",
+		"confirmRemove": "Confirm removal",
+		"presetError": "Use a unique name with letters, numbers or spaces. Check the preset file if this persists.",
+		"mismatch": "Window size changed. Select a new area."
+	},
+	"floatingCamera": {
+		"title": "Camera preview",
+		"show": "Show camera preview",
+		"hide": "Hide camera preview",
+		"smaller": "Decrease preview size",
+		"larger": "Increase preview size"
+	},
 	"tooltips": {
 		"hideHUD": "Hide recording bar",
 		"hideHUDTip": "Hide the recording bar. Show it again from the tray icon.",
@@ -61,6 +85,10 @@
 		"systemTip": "System cursor: your real cursor, recorded in the video. No restyling, no auto-zoom."
 	},
 	"sourceSelector": {
+		"noThumbnail": "Preview unavailable",
+		"restorePreview": "Restore and preview",
+		"restoreWindow": "Restore this window and refresh",
+		"noWindows": "Open or restore a window, then refresh.",
 		"loading": "Loading screens and windows...",
 		"screens": "Screens ({{count}})",
 		"windows": "Windows ({{count}})",

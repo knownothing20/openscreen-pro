@@ -82,6 +82,8 @@ function styledSettings(): EditorSettingsSnapshot {
 			trail: { enabled: false, lengthMs: 220, opacity: 0.5, thickness: 0.45 },
 			aperture: { enabled: false, radiusPx: 120, opacity: 0.25, color: "#59b3ff" },
 			clickImpact: true,
+			clickSound: true,
+			clickSoundGainDb: 0,
 		},
 		cursorShow: false,
 		cursorAutoHide: true,

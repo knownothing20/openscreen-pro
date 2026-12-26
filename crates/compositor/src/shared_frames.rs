@@ -16,9 +16,13 @@ use crate::frame_geometry::FootageQuad;
 use crate::live::FramePosition;
 use std::time::{Duration, Instant};
 
-/// Cases de l'anneau : une prête, une en transit vers le renderer (tenue jusqu'à ce que
-/// Chromium la relâche), une en écriture, et une de marge pour la latence de la libération.
-pub const RING_SLOTS: u32 = 4;
+/// Cases de l'anneau : une prête, une en écriture, et celles que Chromium tient encore. Une case
+/// relâchée reste tenue 40 ms de plus côté Electron (`SHARED_SLOT_RELEASE_DELAY_MS`), le temps
+/// que le GPU ait copié la frame dans le canvas : à 60 images/s, trois à quatre cases sont alors
+/// tenues en même temps. Avec quatre, le rendu attendait une case libre et sautait des frames ;
+/// huit laissent de la marge jusqu'à ~150 images/s, pour 8 × (largeur × hauteur × 4) octets de
+/// VRAM (66 Mo en 1080p).
+pub const RING_SLOTS: u32 = 8;
 
 /// Une case tenue plus longtemps que ça a perdu sa libération (renderer rechargé, import
 /// échoué en route) : Chromium relâche les autres dans la milliseconde. Même ordre que le
@@ -56,24 +60,26 @@ pub struct SlotBook {
     ready: Option<SharedFrame>,
     /// Les cases prises par JS, que Chromium n'a pas encore relâchées, plus anciennes d'abord.
     held: Vec<Held>,
+    /// La case après la dernière prise : la recherche d'une case libre part de là.
+    next: u32,
 }
 
 impl SlotBook {
-    /// La case où écrire la prochaine frame. Une case libre d'abord ; à défaut, celle de la
-    /// frame prête que personne n'a prise, retirée puisqu'elle est périmée. `None` quand
-    /// Chromium tient toutes les cases : une case tenue n'est jamais réécrite, même perdue
-    /// (`lost`), puisqu'il peut encore la lire.
+    /// La case où écrire la prochaine frame. Une case libre d'abord, à tour de rôle à partir
+    /// de la dernière prise : la case que Chromium vient de relâcher est la dernière réécrite,
+    /// pas la première, puisque son GPU peut encore la copier dans le canvas (#1301). À défaut,
+    /// celle de la frame prête que personne n'a prise, retirée puisqu'elle est périmée. `None`
+    /// quand Chromium tient toutes les cases : une case tenue n'est jamais réécrite, même
+    /// perdue (`lost`), puisqu'il peut encore la lire.
     pub fn claim(&mut self, slots: u32) -> Option<u32> {
         let ready = self.ready.map(|frame| frame.slot);
         let is_held = |slot: u32| self.held.iter().any(|held| held.slot == slot);
-        if let Some(free) = (0..slots).find(|slot| !is_held(*slot) && Some(*slot) != ready) {
-            return Some(free);
-        }
-        if let Some(stale) = ready {
-            self.ready = None;
-            return Some(stale);
-        }
-        None
+        let slot = (0..slots)
+            .map(|i| (self.next + i) % slots)
+            .find(|slot| !is_held(*slot) && Some(*slot) != ready)
+            .or_else(|| self.ready.take().map(|frame| frame.slot))?;
+        self.next = (slot + 1) % slots;
+        Some(slot)
     }
 
     /// Une case est tenue depuis `LOST_SLOT_AFTER` : sa libération ne viendra plus.
@@ -187,7 +193,7 @@ mod ring {
             if !matches!(entry, Some(texture) if texture.width == width && texture.height == height) {
                 *entry = Some(create_slot(&self.device, width, height)?);
             }
-            let target = entry.as_ref().expect("case créée juste au-dessus");
+            let target = entry.as_ref().expect("slot created just above");
             self.context.CopyResource(&target.tex, src);
             self.context.End(&self.copied);
             self.context.Flush();
@@ -278,6 +284,26 @@ mod tests {
     }
 
     #[test]
+    fn a_released_slot_waits_its_turn_while_others_are_free() {
+        let now = Instant::now();
+        let mut book = SlotBook::default();
+        // Régime établi : chaque frame est prise par JS, et Chromium relâche la précédente.
+        let mut previous = None;
+        for gen in 1..=3 {
+            let slot = book.claim(RING_SLOTS).unwrap();
+            book.publish(frame(gen, slot));
+            book.take(gen - 1, now);
+            if let Some(slot) = previous {
+                book.release(slot, gen - 1);
+            }
+            previous = Some(slot);
+        }
+        // Les cases déjà relâchées peuvent encore être lues par le GPU de Chromium (#1301) :
+        // la suivante va plus loin dans l'anneau au lieu de reprendre la plus petite.
+        assert_eq!(book.claim(RING_SLOTS), Some(3));
+    }
+
+    #[test]
     fn a_taken_slot_is_never_written_until_released() {
         let now = Instant::now();
         let mut book = all_held(now);
@@ -294,8 +320,9 @@ mod tests {
             book.publish(frame(u64::from(slot) + 1, slot));
             book.take(u64::from(slot), now);
         }
-        book.publish(frame(9, 3));
-        assert_eq!(book.claim(RING_SLOTS), Some(3));
+        let last = RING_SLOTS - 1;
+        book.publish(frame(u64::from(RING_SLOTS) + 1, last));
+        assert_eq!(book.claim(RING_SLOTS), Some(last));
         // Retirée : la livrer maintenant, pendant qu'on la réécrit, donnerait une image déchirée.
         assert_eq!(book.take(0, now), None);
     }

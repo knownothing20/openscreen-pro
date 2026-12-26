@@ -20,6 +20,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { CursorCaptureMode } from "../../src/lib/recordingSession";
+import { renameWithRetry } from "../atomic-rename";
 
 // ponytail: `baseDir` is passed in by every caller (RECORDINGS_DIR in
 // electron/ipc/handlers.ts) rather than imported here, so this module has no
@@ -150,7 +151,7 @@ async function writeRegistry(baseDir: string, file: MediaLinksRegistryFile): Pro
 	const target = registryPath(baseDir);
 	const tmpPath = `${target}.tmp-${process.pid}-${Date.now()}`;
 	await fs.writeFile(tmpPath, JSON.stringify(file, null, 2), "utf-8");
-	await fs.rename(tmpPath, target);
+	await renameWithRetry(tmpPath, target);
 }
 
 // Single-process, single-user desktop app — an in-process promise chain per
@@ -253,6 +254,20 @@ export async function registerMediaLinks(
 				: [...file.entries, entry];
 		return { version: 1, entries };
 	});
+}
+
+/** Drops the entries of deleted recordings, matched by the path they were last seen at. */
+export async function forgetMediaLinks(
+	baseDir: string,
+	deletedPaths: readonly string[],
+): Promise<void> {
+	if (deletedPaths.length === 0) return;
+	const deleted = deletedPaths.map((p) => path.resolve(p));
+	const isDeleted = (p: string) => deleted.some((d) => path.relative(d, path.resolve(p)) === "");
+	await updateRegistry(baseDir, (file) => ({
+		version: 1,
+		entries: file.entries.filter((e) => !isDeleted(e.lastKnownPath)),
+	}));
 }
 
 export interface MediaLinksLookup {

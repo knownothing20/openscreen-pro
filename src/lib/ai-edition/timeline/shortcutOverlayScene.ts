@@ -20,7 +20,7 @@ import { looksLikeChord, type RecordedShortcut, shortcutCardSpans } from "./shor
  */
 const shortcutsByPath = new Map<string, Promise<RecordedShortcut[]>>();
 
-function shortcutsOf(videoPath: string): Promise<RecordedShortcut[]> {
+export function shortcutsOf(videoPath: string): Promise<RecordedShortcut[]> {
 	let pending = shortcutsByPath.get(videoPath);
 	if (!pending) {
 		pending = Promise.resolve()

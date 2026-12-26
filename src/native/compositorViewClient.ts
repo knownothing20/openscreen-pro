@@ -7,6 +7,7 @@
  * `readCompositorFrame` and paints them into a `<canvas>`.
  */
 
+import type { ShaderEffectCheck } from "@/lib/ai-edition/shaderEffects";
 import { requireNativeBridgeData } from "./client";
 import type {
 	CompositorBackend,
@@ -60,6 +61,26 @@ export async function probeSegmentationSupport(): Promise<SegmentationSupport> {
 		return result.support;
 	} catch {
 		return "none";
+	}
+}
+
+/** An effect's code checked by this machine's compositor, as the agent tools check it: the
+ *  compiler's error, or the cost tier. `null` when nothing could check it (no bridge, no addon). */
+export async function checkShaderEffectCode(
+	code: string,
+	params: ReadonlyArray<{ name: string; type: string }>,
+	/** The effect carries an image, so its code may call `image()`. */
+	image: boolean,
+): Promise<ShaderEffectCheck | null> {
+	try {
+		const { check } = await requireNativeBridgeData<{ check: ShaderEffectCheck | null }>({
+			domain: "compositor",
+			action: "checkShaderEffect",
+			payload: { code, params: params.map(({ name, type }) => ({ name, type })), image },
+		});
+		return check;
+	} catch {
+		return null;
 	}
 }
 
@@ -255,18 +276,6 @@ export function selfTestEncoderNative(request: {
 	});
 }
 
-/** Stop a running MP4 export. Main owns the handle; this only names it.
- *
- *  `accepted: false` means there was nothing left to cancel — the export had already settled,
- *  which is not a failure: the caller's cancel request simply lost the race to completion. */
-export function cancelExportNative(exportId: string): Promise<{ accepted: boolean }> {
-	return requireNativeBridgeData<{ accepted: boolean }>({
-		domain: "compositor",
-		action: "cancelExportMulti",
-		payload: { exportId },
-	});
-}
-
 /** Same clips and scene as `exportMultiNative` — the render is identical, only
  *  the container differs. */
 export function exportGifNative(
@@ -283,10 +292,15 @@ export function exportGifNative(
 	});
 }
 
-export function cancelGifExportNative(exportId: string): Promise<{ accepted: boolean }> {
+/** Cancels the MP4 or GIF export started with `exportId`. `accepted: false` means it finishes on
+ *  its own: it was already being published, or the addon cannot cancel it. */
+export function cancelExportNative(exportId: string): Promise<{ accepted: boolean }> {
 	return requireNativeBridgeData<{ accepted: boolean }>({
 		domain: "compositor",
-		action: "cancelGifExport",
+		action: "cancelExport",
 		payload: { exportId },
 	});
 }
+
+// Compatibility for clients using the separate GIF action.
+export const cancelGifExportNative = cancelExportNative;

@@ -1,149 +1,58 @@
-// Hidden-window runner for `openscreen captions`: transcribes the project's
-// audio with the on-device Whisper worker and writes the resulting caption
-// annotations back into the project. Mirrors VideoEditor.generateAutoCaptions.
+// Hidden-window runner for `openscreen captions`: transcribes the project's primary media
+// with the editor's own on-device Whisper path (`transcribeAsset`) and turns its captions
+// on (`captionProject.ts`). The main process writes the project back.
 
-import { useEffect, useRef, useState } from "react";
-import {
-	normalizeProjectEditor,
-	resolveProjectMedia,
-	toFileUrl,
-	validateProjectData,
-} from "@/components/video-editor/projectPersistence";
-import type { AnnotationRegion, TrimRegion } from "@/components/video-editor/types";
-import { extractMono16kFromVideoUrl } from "@/lib/captioning/extractMono16k";
-import { type SttRendererStatus, transcribeMono16kToSegments } from "@/lib/captioning/transcribe";
+import { useEffect, useRef } from "react";
+import { type TranscribeStatus, transcribeAsset } from "@/lib/ai-edition/document/transcribe";
+import { classifyTranscriptionError } from "@/lib/ai-edition/transcription/status";
 import type { CliCaptionsRequest, CliDoneResult } from "@/lib/cliContracts";
-import { nativeBridgeClient } from "@/native";
-import { captionSegmentsToAnnotationRegions } from "./captionAnnotations";
-import {
-	shiftTrimRegionsMsForCaptionBuffer,
-	trimLeadingSilenceMono16k,
-} from "./vendor/leadingSilence";
-
-/** Highest trailing number across existing region ids, so new ids never collide. */
-function nextNumericIdFrom(regions: { id: string }[]): number {
-	let max = 0;
-	for (const region of regions) {
-		const match = /(\d+)$/.exec(region.id);
-		if (match) max = Math.max(max, Number(match[1]));
-	}
-	return max + 1;
-}
+import { captionProject } from "./captionProject";
+import { loadCliProject } from "./loadCliProject";
 
 async function runCaptions(request: CliCaptionsRequest): Promise<CliDoneResult> {
-	const loaded = await nativeBridgeClient.project.loadProjectFileFromPath(request.projectPath);
-	if (!loaded.success || loaded.project === undefined) {
-		throw new Error(loaded.error ?? loaded.message ?? "Failed to load project file");
-	}
-	if (!validateProjectData(loaded.project)) {
-		throw new Error("Project file is not a valid .openscreen project");
-	}
-	const project = loaded.project;
-	const media = resolveProjectMedia(project);
-	if (!media) {
-		throw new Error("Project file does not reference any recorded media");
-	}
-	const editor = normalizeProjectEditor(project.editor ?? {});
-	const trimRegions: TrimRegion[] = editor.trimRegions;
+	const { document } = await loadCliProject(request.projectPath);
 
-	window.electronAPI.cliLog("info", "Extracting audio…");
-	const videoUrl = toFileUrl(media.screenVideoPath);
-	const { samples, durationSec } = await extractMono16kFromVideoUrl(videoUrl);
-	if (!Number.isFinite(durationSec) || durationSec <= 0 || samples.length < 800) {
-		throw new Error("The project's video has no usable audio track to transcribe");
-	}
-
-	const { samples: speechSamples, trimSec } = trimLeadingSilenceMono16k(samples);
-	if (speechSamples.length < 800) {
-		throw new Error("No speech detected in the project's audio");
-	}
-
-	const trimMs = Math.round(trimSec * 1000);
-	const trimRegionsForTranscribe = shiftTrimRegionsMsForCaptionBuffer(trimRegions, trimMs);
-
-	// `onStatus` now fires once per transcribed chunk, not once per phase, so log
-	// only on a phase change — otherwise a long transcription spams the CLI with
-	// one identical line per chunk.
-	let loggedPhase: SttRendererStatus["phase"] | null = null;
-	const transcribeOptions = {
-		onStatus: ({ phase }: SttRendererStatus) => {
-			if (phase === loggedPhase) return;
-			loggedPhase = phase;
-			window.electronAPI.cliLog(
-				"info",
-				phase === "model" ? "Loading caption model…" : "Transcribing…",
-			);
-		},
+	// `onStatus` fires once per transcribed chunk, so log only on a phase change: a long
+	// transcription would otherwise print one identical line per chunk.
+	let loggedPhase: TranscribeStatus["phase"] | null = null;
+	const onStatus = ({ phase }: TranscribeStatus) => {
+		if (phase === loggedPhase) return;
+		loggedPhase = phase;
+		window.electronAPI.cliLog(
+			"info",
+			phase === "extracting-audio"
+				? "Extracting audio…"
+				: phase === "loading-model"
+					? "Loading the speech model…"
+					: "Transcribing…",
+		);
 	};
 
-	let { segments: segmentsRaw, granularity } = await transcribeMono16kToSegments(speechSamples, {
-		trimRegions: trimRegionsForTranscribe,
-		...transcribeOptions,
-	});
-	let transcribedFromTrimmedBuffer = true;
-
-	// Leading-silence trimming can return empty even when the full source has
-	// speech. Retry once against the untrimmed buffer before giving up.
-	if (segmentsRaw.length === 0 && trimSec > 0) {
-		({ segments: segmentsRaw, granularity } = await transcribeMono16kToSegments(samples, {
-			trimRegions,
-			...transcribeOptions,
-		}));
-		transcribedFromTrimmedBuffer = false;
-	}
-
-	const segments =
-		transcribedFromTrimmedBuffer && trimSec > 0
-			? segmentsRaw.map((segment) => ({
-					...segment,
-					startSec: segment.startSec + trimSec,
-					endSec: segment.endSec + trimSec,
-				}))
-			: segmentsRaw;
-
-	// Re-running the command replaces earlier auto-captions instead of stacking
-	// duplicates; manually added annotations are preserved.
-	const manualAnnotations: AnnotationRegion[] = editor.annotationRegions.filter(
-		(annotation) => annotation.annotationSource !== "auto-caption",
+	const result = await captionProject(
+		document,
+		{
+			minWordsPerLine: request.minWordsPerCaption,
+			maxWordsPerLine: request.maxWordsPerCaption,
+		},
+		(doc, assetId) =>
+			transcribeAsset(doc, assetId, { onStatus }).catch((error: unknown) => {
+				throw new Error(`Transcription failed: ${classifyTranscriptionError(error).message}`);
+			}),
 	);
-	const startNumericId = nextNumericIdFrom([...editor.annotationRegions, ...editor.zoomRegions]);
-	const startZIndex = manualAnnotations.reduce((max, a) => Math.max(max, a.zIndex + 1), 1);
-
-	let regions = captionSegmentsToAnnotationRegions(segments, startNumericId, startZIndex, {
-		minWordsPerCaption: request.minWordsPerCaption,
-		maxWordsPerCaption: request.maxWordsPerCaption,
-		timestampGranularity: granularity,
-	});
-	if (regions.length === 0 && segments.length > 0) {
-		regions = captionSegmentsToAnnotationRegions(segments, startNumericId, startZIndex, {
-			minWordsPerCaption: 1,
-			maxWordsPerCaption: Number.MAX_SAFE_INTEGER,
-			timestampGranularity: granularity,
-		});
+	if (!result.transcribed) {
+		window.electronAPI.cliLog("info", "Using the transcript the project already has.");
 	}
-	if (regions.length === 0) {
-		throw new Error("Transcription produced no caption segments");
-	}
-
-	const updatedProject = {
-		...project,
-		editor: {
-			...editor,
-			annotationRegions: [...manualAnnotations, ...regions],
-		},
-	};
 
 	return {
 		success: true,
 		projectPath: request.projectPath,
-		projectData: updatedProject,
-		captionCount: regions.length,
+		projectData: result.document,
+		captionCount: result.captionCount,
 	};
 }
 
 export function CliCaptionsRunner() {
 	const startedRef = useRef(false);
-	const [status] = useState("Generating captions…");
 
 	useEffect(() => {
 		if (startedRef.current) return;
@@ -158,7 +67,9 @@ export function CliCaptionsRunner() {
 				const result = await runCaptions(request);
 				await window.electronAPI.cliDone(result);
 			} catch (error) {
-				const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
+				// The message alone: every failure here is one the user acts on (no speech, a
+				// transcription that failed, a project that does not load), not a bug to trace.
+				const message = error instanceof Error ? error.message : String(error);
 				await window.electronAPI.cliDone({ success: false, error: message });
 			}
 		})();
@@ -166,7 +77,7 @@ export function CliCaptionsRunner() {
 
 	return (
 		<div className="flex h-screen items-center justify-center bg-[#09090b] text-white/60 text-sm">
-			{status}
+			Generating captions…
 		</div>
 	);
 }

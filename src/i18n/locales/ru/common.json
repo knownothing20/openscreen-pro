@@ -1,6 +1,7 @@
 {
 	"actions": {
 		"cancel": "Отмена",
+		"tryAgain": "Повторить",
 		"save": "Сохранить",
 		"delete": "Удалить",
 		"close": "Закрыть",
@@ -9,10 +10,9 @@
 		"done": "Готово",
 		"open": "Открыть",
 		"checkForUpdates": "Проверить обновления",
-		"updateSettings": "Настройки обновления",
-		"updateModeNotify": "Уведомлять, когда доступно обновление",
-		"updateModeDownload": "Загружать обновления автоматически",
-		"updateModeDownloadAndInstall": "Загружать и устанавливать обновления автоматически",
+		"update": "Обновить",
+		"updateTo": "Обновить до {{version}}",
+		"usagePing": "Отправлять анонимный счётчик использования",
 		"viewRelease": "Открыть выпуск",
 		"downloadUpdate": "Загрузить обновление",
 		"restartNow": "Перезапустить",
@@ -55,11 +55,13 @@
 		"available": "Доступен OpenScreen {{latestVersion}}. Установлена версия {{currentVersion}}.",
 		"current": "Установлена последняя версия OpenScreen ({{currentVersion}}).",
 		"readyToInstall": "OpenScreen {{latestVersion}} загружен. Перезапустите, чтобы завершить установку.",
-		"downloaded": "OpenScreen {{latestVersion}} загружен.",
 		"blockedRecording": "Завершите запись перед установкой обновления.",
 		"blockedLocation": "Переместите OpenScreen в папку «Программы» перед обновлением.",
 		"failed": "Не удалось проверить наличие обновлений.",
 		"downloadFailed": "Не удалось загрузить обновление."
+	},
+	"usagePing": {
+		"notSaved": "OpenScreen не удалось сохранить этот выбор, поэтому он не изменился."
 	},
 	"units": {
 		"pixelsPerSecond": "{{value}} пикс/с",
@@ -74,5 +76,9 @@
 		"screen": "Экран",
 		"virtual": "Виртуальный экран",
 		"unknown": "Запись экрана"
+	},
+	"presenterOverlay": {
+		"interruptedTitle": "Запись камеры может быть неполной",
+		"interruptedDescription": "Наложение докладчика могло прервать запись камеры. Отключите его и запишите заново."
 	}
 }

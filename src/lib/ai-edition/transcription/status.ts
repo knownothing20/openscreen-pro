@@ -9,6 +9,7 @@
 import { STT_MEDIA_UNREADABLE } from "../../../../electron/stt/transcriptionContract";
 import type { AxcutDocument, AxcutTranscript } from "../schema";
 import { voiceoverPlacements } from "../timeline/aggregated-transcript";
+import { isStillAsset } from "../timeline/clip-parts";
 
 /** Why a transcription run could not produce anything. */
 export type TranscriptionFailureKind = "no-audio" | "unsupported-audio" | "error";
@@ -127,11 +128,31 @@ export function isPermanentFailure(kind: TranscriptionFailureKind): kind is Pers
 export type PersistableFailureKind = Exclude<TranscriptionFailureKind, "error">;
 
 /**
+ * The document with a deterministic failure remembered on its asset, so the next open
+ * shows "no audio" at once instead of re-extracting the audio to find out again. A
+ * transient failure is not remembered: the document comes back unchanged.
+ */
+export function withTranscriptionFailure(
+	document: AxcutDocument,
+	assetId: string,
+	failure: TranscriptionFailure,
+	at = new Date().toISOString(),
+): AxcutDocument {
+	const kind = failure.kind;
+	if (!isPermanentFailure(kind)) return document;
+	return {
+		...document,
+		assets: document.assets.map((a) =>
+			a.id === assetId ? { ...a, transcriptionFailure: { kind, message: failure.message, at } } : a,
+		),
+	};
+}
+
+/**
  * Map an exception out of `transcribeAsset` onto a failure the UI can explain.
- * The deterministic cases come from whichever layer decoded the audio, and there
- * are two of them: `extractMono16kWebDemuxer` in the renderer, and — since
- * native extraction landed — `extractAudio.ts`'s `NoAudioTrackError` in the main
- * process, whose wording ("No decodable audio in …") is its own.
+ * The deterministic cases come from `extractAudio.ts`'s `NoAudioTrackError` in the
+ * main process ("No decodable audio in …"). The other phrasings are the renderer
+ * decode's, gone since the main process decodes every file.
  *
  * Matched on the message rather than on the class because `ipcRenderer.invoke`
  * rebuilds a plain `Error` and drops both the prototype and the `name`. Missing
@@ -401,7 +422,8 @@ export function resolveTranscriptGate(views: AssetTranscriptionView[]): Transcri
  */
 export function assetCanCarrySpeech(document: AxcutDocument, assetId: string): boolean {
 	const asset = document.assets.find((a) => a.id === assetId);
-	if (!asset) return false;
+	// A still image has no sound at all.
+	if (!asset || isStillAsset(asset)) return false;
 	if (asset.kind !== "audio") return true;
 	return document.audioTracks.some(
 		(track) => track.assetId === assetId && track.kind === "voiceover",
@@ -410,6 +432,8 @@ export function assetCanCarrySpeech(document: AxcutDocument, assetId: string): b
 
 export function transcriptRelevantAssetIds(document: AxcutDocument | null): string[] {
 	if (!document) return [];
+	// A still has no sound: it never waits for, nor asks for, a transcript.
+	const stills = new Set(document.assets.filter(isStillAsset).map((a) => a.id));
 	// The UNION of both lanes. "Can this project be transcribed" is not a per-lane
 	// question — a voiceover-only project has speech to transcribe with no clip carrying
 	// it, and narrowing this to the selected lane would report "no transcript" on a
@@ -422,6 +446,9 @@ export function transcriptRelevantAssetIds(document: AxcutDocument | null): stri
 		if (!onTimeline.includes(placement.assetId)) onTimeline.push(placement.assetId);
 	}
 	const known = new Set(document.assets.map((a) => a.id));
-	const filtered = onTimeline.filter((id) => known.has(id));
-	return filtered.length > 0 ? filtered : document.assets.map((a) => a.id);
+	const placed = onTimeline.filter((id) => known.has(id));
+	// Stills on the timeline and nothing else: nothing to transcribe. An unused video in the bin
+	// is not what plays, so it is no fallback here.
+	if (placed.length > 0) return placed.filter((id) => !stills.has(id));
+	return document.assets.filter((a) => !stills.has(a.id)).map((a) => a.id);
 }

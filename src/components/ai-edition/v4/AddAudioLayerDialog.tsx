@@ -10,7 +10,7 @@
 // `onComplete` — placing the track on the timeline (span, anchor, inspector
 // selection) is the caller's job, exactly like the other add* flows.
 
-import { Mic, StopCircle, Upload } from "lucide-react";
+import { Mic, Pause, Play, StopCircle, Upload } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { toFileUrl } from "@/components/video-editor/projectPersistence";
@@ -19,6 +19,7 @@ import type { AxcutAsset } from "@/lib/ai-edition/schema";
 import { useProjectStore } from "@/lib/ai-edition/store/projectStore";
 import { probeAudioDuration } from "@/lib/ai-edition/timeline/duration";
 import styles from "./EditorShellV4.module.css";
+import { VoiceMeter } from "./VoiceMeter";
 
 const RECORDER_MIME_PREFERENCES = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
 
@@ -48,24 +49,67 @@ export function AddAudioLayerDialog({
 	onClose,
 	onComplete,
 	onRecordingStart,
+	onRetake,
 	onRecordingStop,
+	onRecordingPause,
+	onRecordingResume,
 }: {
 	open: boolean;
 	maxDurationSec: number;
 	onClose: () => void;
 	onComplete: (assetId: string, durationSec: number) => void;
-	onRecordingStart: () => void;
+	onRecordingStart: () => void | Promise<void>;
+	onRetake?: () => void;
 	onRecordingStop: () => void;
+	onRecordingPause: () => void;
+	onRecordingResume: () => void | boolean | Promise<void | boolean>;
 }) {
 	const t = useScopedT("timeline");
 	const tc = useScopedT("common");
+	const te = useScopedT("editor");
+	const [listen, setListen] = useState(false);
+	const [delay, setDelay] = useState(0);
+	const [count, setCount] = useState(0);
+	const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+	const [device, setDevice] = useState("");
+	const [review, setReview] = useState<{ blob: Blob; duration: number; url: string } | null>(null);
+	const generation = useRef(0);
+	const starting = useRef(false);
+	const [preparing, setPreparing] = useState(false);
+	useEffect(() => {
+		if (!open) return;
+		let active = true;
+		navigator.mediaDevices
+			?.enumerateDevices?.()
+			.then((rows) => {
+				if (active)
+					setDevices(
+						rows.filter((d) => d.kind === "audioinput" && d.deviceId && d.deviceId !== "default"),
+					);
+			})
+			.catch(() => undefined);
+		return () => {
+			active = false;
+		};
+	}, [open]);
+	useEffect(
+		() => () => {
+			if (review) URL.revokeObjectURL(review.url);
+		},
+		[review],
+	);
+
 	const [busy, setBusy] = useState(false);
+	const [resuming, setResuming] = useState(false);
 	const [recording, setRecording] = useState(false);
+	const [paused, setPaused] = useState(false);
 	const [elapsedSec, setElapsedSec] = useState(0);
 	const recorderRef = useRef<MediaRecorder | null>(null);
 	const streamRef = useRef<MediaStream | null>(null);
-	const chunksRef = useRef<Blob[]>([]);
-	const startedAtRef = useRef(0);
+
+	const startedAtRef = useRef<number | null>(null);
+	const activeDurationMsRef = useRef(0);
+	const resumingRef = useRef(false);
 	const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 	// Set when the user cancels (closes the dialog mid-take) — the stop handler
 	// then discards the blob instead of importing it as a layer.
@@ -73,17 +117,38 @@ export function AddAudioLayerDialog({
 	// Read by the Escape handler, which must not re-subscribe every time the
 	// elapsed-time state ticks.
 	const recordingRef = useRef(false);
+	/** Return accumulated active time plus the current segment, excluding pauses. */
+	const elapsed = useCallback(() => {
+		const liveMs = startedAtRef.current === null ? 0 : performance.now() - startedAtRef.current;
+		return (activeDurationMsRef.current + liveMs) / 1000;
+	}, []);
+	/** Commit the current segment once and freeze the effective recording clock. */
+	const freezeClock = useCallback(() => {
+		if (startedAtRef.current !== null) {
+			activeDurationMsRef.current += performance.now() - startedAtRef.current;
+			startedAtRef.current = null;
+		}
+		return activeDurationMsRef.current / 1000;
+	}, []);
 
 	// Reset whenever the dialog opens again — a cancelled recording must not
 	// leak its stream or timer into the next session.
 	useEffect(() => {
+		setReview(null);
+		setCount(0);
+		setPreparing(false);
+		starting.current = false;
 		if (open) {
 			setBusy(false);
+			setResuming(false);
 			setRecording(false);
+			setPaused(false);
+			resumingRef.current = false;
 			recordingRef.current = false;
 			setElapsedSec(0);
 		}
 		return () => {
+			generation.current++;
 			if (timerRef.current) clearInterval(timerRef.current);
 			timerRef.current = null;
 			// Stop the RECORDER, not just the stream. Tearing the dialog down
@@ -106,7 +171,10 @@ export function AddAudioLayerDialog({
 		};
 	}, [open]);
 
+	/** Stop capture and release its stream; the recorder's stop handler owns saving. */
 	const stopRecording = useCallback(() => {
+		resumingRef.current = false;
+		setResuming(false);
 		if (timerRef.current) {
 			clearInterval(timerRef.current);
 			timerRef.current = null;
@@ -114,11 +182,53 @@ export function AddAudioLayerDialog({
 		const recorder = recorderRef.current;
 		// `recorder.onstop` (registered at start) owns the save path.
 		if (recorder && recorder.state !== "inactive") {
+			freezeClock();
 			recorder.stop();
 		}
 		for (const track of streamRef.current?.getTracks() ?? []) track.stop();
 		streamRef.current = null;
-	}, []);
+	}, [freezeClock]);
+
+	/** Pause the recorder and clock, then ask the shell to freeze the picture. */
+	const pauseRecording = useCallback(() => {
+		const recorder = recorderRef.current;
+		if (!recorder || recorder.state !== "recording" || resumingRef.current) return;
+		recorder.pause();
+		setElapsedSec(freezeClock());
+		setPaused(true);
+		onRecordingPause();
+	}, [freezeClock, onRecordingPause]);
+
+	/** Resume audio after playback is ready, retaining pause on failure or cancellation. */
+	const resumeRecording = useCallback(async () => {
+		const recorder = recorderRef.current;
+		if (!recorder || recorder.state !== "paused" || resumingRef.current) return;
+		resumingRef.current = true;
+		setResuming(true);
+		try {
+			// As on the first start, the picture must be playing before audio resumes.
+			const canResume = await onRecordingResume();
+			// Stop, cancel or teardown may have won while play() was pending.
+			if (recorderRef.current !== recorder || recorder.state !== "paused") return;
+			if (canResume === false) {
+				stopRecording();
+				return;
+			}
+			recorder.resume();
+			startedAtRef.current = performance.now();
+			setPaused(false);
+		} catch {
+			if (recorderRef.current === recorder && recorder.state === "paused") {
+				onRecordingPause();
+				toast.error(t("audio.recordingUnavailable"));
+			}
+		} finally {
+			if (recorderRef.current === recorder) {
+				resumingRef.current = false;
+				setResuming(false);
+			}
+		}
+	}, [onRecordingPause, onRecordingResume, stopRecording, t]);
 
 	const cancelRecording = useCallback(() => {
 		discardRef.current = true;
@@ -154,73 +264,159 @@ export function AddAudioLayerDialog({
 		[onComplete, t],
 	);
 
+	const saveTake = useCallback(
+		async (blob: Blob, duration: number) => {
+			const token = generation.current;
+			setBusy(true);
+			try {
+				const saved = await window.electronAPI.saveRecordedVoiceover(await blob.arrayBuffer());
+				if (token !== generation.current) return;
+				if (!saved.success || !saved.path) {
+					toast.error(t("audio.saveFailed"));
+					return;
+				}
+				await finishWithPath(saved.path, duration);
+			} catch (err) {
+				toast.error(t("audio.saveFailed"), {
+					description: err instanceof Error ? err.message : String(err),
+				});
+			} finally {
+				if (token === generation.current) setBusy(false);
+			}
+		},
+		[finishWithPath, t],
+	);
+
+	/** Acquire the microphone and create one recorder for the entire pauseable take. */
 	const startRecording = useCallback(async () => {
-		if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+		if (starting.current || recordingRef.current) return;
+		const token = generation.current;
+		const saveRecordedVoiceover = window.electronAPI?.saveRecordedVoiceover;
+		if (
+			typeof navigator === "undefined" ||
+			!navigator.mediaDevices?.getUserMedia ||
+			!saveRecordedVoiceover
+		) {
 			toast.error(t("audio.recordingUnavailable"));
 			return;
 		}
 		try {
+			starting.current = true;
+			setPreparing(true);
+			const storage = await window.electronAPI?.checkRecordingStorage?.();
+			if (token !== generation.current) return;
+			if (storage && !storage.success) {
+				toast.error(storage.error);
+				return;
+			}
 			const stream = await navigator.mediaDevices.getUserMedia({
-				audio: { echoCancellation: true, noiseSuppression: true },
+				audio: {
+					echoCancellation: true,
+					noiseSuppression: true,
+					...(device ? { deviceId: { exact: device } } : {}),
+				},
 			});
+			if (token !== generation.current) {
+				for (const track of stream.getTracks()) track.stop();
+				return;
+			}
 			streamRef.current = stream;
 			const mimeType = pickRecorderMimeType();
 			const recorder = mimeType
 				? new MediaRecorder(stream, { mimeType })
 				: new MediaRecorder(stream);
 			recorderRef.current = recorder;
-			chunksRef.current = [];
+			resumingRef.current = false;
+			const chunks: Blob[] = [];
 			recorder.ondataavailable = (event) => {
-				if (event.data.size > 0) chunksRef.current.push(event.data);
+				if (event.data.size > 0) chunks.push(event.data);
 			};
 			recorder.onstop = () => {
-				const blob = new Blob(chunksRef.current, {
+				if (recorderRef.current && recorderRef.current !== recorder) return;
+				if (timerRef.current) clearInterval(timerRef.current);
+				timerRef.current = null;
+				if (streamRef.current === stream) {
+					for (const track of stream.getTracks()) track.stop();
+					streamRef.current = null;
+				}
+				const blob = new Blob(chunks, {
 					type: recorder.mimeType || "audio/webm",
 				});
-				const duration = (performance.now() - startedAtRef.current) / 1000;
-				const discarded = discardRef.current;
+				const duration = freezeClock();
+				const discarded = token !== generation.current || discardRef.current;
 				discardRef.current = false;
 				setRecording(false);
+				setPaused(false);
+				setResuming(false);
+				resumingRef.current = false;
 				recordingRef.current = false;
 				setElapsedSec(0);
 				onRecordingStop();
 				if (discarded) return;
-				void (async () => {
-					try {
-						const data = await blob.arrayBuffer();
-						const saved = window.electronAPI?.saveRecordedVoiceover
-							? await window.electronAPI.saveRecordedVoiceover(data)
-							: { success: false as const };
-						if (saved.success && saved.path) {
-							await finishWithPath(saved.path, duration);
-						} else {
-							// Browser-mode fallback: no main process to persist the
-							// blob, so the layer references the in-memory blob URL —
-							// good for the session, gone on reload.
-							const url = URL.createObjectURL(blob);
-							await finishWithPath(url, duration);
-						}
-					} catch (err) {
-						toast.error(t("audio.saveFailed"), {
-							description: err instanceof Error ? err.message : String(err),
-						});
-					}
-				})();
+				// A device can stay live while delivering no audio packets. Do not
+				// send an empty take to disk or disguise it as an import failure.
+				if (blob.size === 0) {
+					toast.error(t("audio.emptyRecording"));
+					return;
+				}
+				if (listen) {
+					setReview({ blob, duration, url: URL.createObjectURL(blob) });
+					return;
+				}
+				void saveTake(blob, duration);
 			};
+			try {
+				await onRecordingStart();
+				if (token !== generation.current) {
+					for (const track of stream.getTracks()) track.stop();
+					return;
+				}
+			} catch {
+				if (token !== generation.current) return;
+				for (const track of streamRef.current?.getTracks() ?? []) track.stop();
+				streamRef.current = null;
+				recorderRef.current = null;
+				onRecordingStop();
+				toast.error(t("audio.recordingUnavailable"));
+				return;
+			}
 			startedAtRef.current = performance.now();
+			activeDurationMsRef.current = 0;
 			discardRef.current = false;
 			recorder.start(250);
 			setRecording(true);
+			setPaused(false);
 			recordingRef.current = true;
 			setElapsedSec(0);
-			onRecordingStart();
 			timerRef.current = setInterval(() => {
-				setElapsedSec((performance.now() - startedAtRef.current) / 1000);
+				setElapsedSec(elapsed());
 			}, 200);
 		} catch {
-			toast.error(t("audio.micDenied"));
+			if (token !== generation.current) return;
+			for (const track of streamRef.current?.getTracks() ?? []) track.stop();
+			streamRef.current = null;
+			if (recorderRef.current) {
+				recorderRef.current = null;
+				onRecordingStop();
+			}
+			if (token === generation.current) toast.error(t("audio.micDenied"));
+		} finally {
+			if (token === generation.current) {
+				starting.current = false;
+				setPreparing(false);
+			}
 		}
-	}, [finishWithPath, onRecordingStart, onRecordingStop, t]);
+	}, [device, listen, elapsed, freezeClock, saveTake, onRecordingStart, onRecordingStop, t]);
+	const startRef = useRef(startRecording);
+	startRef.current = startRecording;
+	useEffect(() => {
+		if (!open || count <= 0) return;
+		const handle = setTimeout(() => {
+			setCount(count - 1);
+			if (count === 1) void startRef.current();
+		}, 1000);
+		return () => clearTimeout(handle);
+	}, [count, open]);
 
 	// Stop by itself at the end of the timeline so a layer can never outlive
 	// the video it was recorded over.
@@ -277,14 +473,77 @@ export function AddAudioLayerDialog({
 		<div className={styles.voiceoverBar} role="group" aria-label={t("audio.addVoiceover")}>
 			<span className={styles.voiceoverBarTitle}>
 				<strong>{t("audio.addVoiceover")}</strong>
-				<span>{recording ? t("audio.recordingHint") : t("audio.subtitle")}</span>
+				<span>
+					{recording ? t(paused ? "audio.pausedHint" : "audio.recordingHint") : t("audio.subtitle")}
+				</span>
 			</span>
-			{recording ? (
+			{review ? (
 				<>
+					<audio controls src={review.url} className="h-9 w-60">
+						<track kind="captions" />
+					</audio>
+					<button
+						type="button"
+						className={styles.voiceoverBarBtn}
+						disabled={busy}
+						onClick={() => void saveTake(review.blob, review.duration)}
+					>
+						{te("phase.keep")}
+					</button>
+					<button
+						type="button"
+						className={styles.voiceoverBarBtn}
+						disabled={busy}
+						onClick={() => {
+							setReview(null);
+							onRetake?.();
+						}}
+					>
+						{te("phase.retake")}
+					</button>
+					<button
+						type="button"
+						className={styles.voiceoverBarBtn}
+						disabled={busy}
+						onClick={onClose}
+					>
+						{tc("actions.cancel")}
+					</button>
+				</>
+			) : count > 0 || preparing ? (
+				<>
+					<strong role="status" className="text-emerald-300">
+						{count || te("phase.loading")}
+					</strong>
+					<button
+						type="button"
+						className={styles.voiceoverBarBtn}
+						onClick={() => {
+							setCount(0);
+							if (preparing) onClose();
+						}}
+					>
+						{tc("actions.cancel")}
+					</button>
+				</>
+			) : recording ? (
+				<>
+					{!paused && streamRef.current && (
+						<VoiceMeter stream={streamRef.current} label={te("phase.level")} />
+					)}
 					<span className={styles.voiceoverBarLive} aria-live="polite">
-						<span className={`${styles.voiceoverBarDot} animate-pulse`} />
-						{t("audio.recording")} {elapsedSec.toFixed(1)}s
+						<span className={`${styles.voiceoverBarDot} ${paused ? "" : "animate-pulse"}`} />
+						{t(paused ? "audio.paused" : "audio.recording")} {elapsedSec.toFixed(1)}s
 					</span>
+					<button
+						type="button"
+						onClick={paused ? () => void resumeRecording() : pauseRecording}
+						disabled={busy || resuming}
+						className={styles.voiceoverBarBtn}
+					>
+						{paused ? <Play size={16} /> : <Pause size={16} />}
+						{t(paused ? "audio.resume" : "audio.pause")}
+					</button>
 					<button
 						type="button"
 						onClick={stopRecording}
@@ -306,9 +565,39 @@ export function AddAudioLayerDialog({
 				</>
 			) : (
 				<>
+					<select
+						aria-label={te("phase.mic")}
+						className="max-w-36 rounded bg-zinc-800 p-1.5 text-xs"
+						value={device}
+						onChange={(e) => setDevice(e.target.value)}
+					>
+						<option value="">{te("phase.mic")}</option>
+						{devices.map((d, i) => (
+							<option key={d.deviceId} value={d.deviceId}>
+								{d.label || "Mic " + (i + 1)}
+							</option>
+						))}
+					</select>
+					<select
+						className="rounded bg-zinc-800 p-1.5 text-xs"
+						aria-label={te("phase.delay")}
+						value={delay}
+						onChange={(e) => setDelay(Number(e.target.value))}
+					>
+						{[0, 3, 5, 10].map((n) => (
+							<option key={n} value={n}>
+								{n ? te("phase.delay") + " " + n + "s" : te("phase.now")}
+							</option>
+						))}
+					</select>
+					<label className="flex items-center gap-1 whitespace-nowrap text-xs">
+						<input type="checkbox" checked={listen} onChange={(e) => setListen(e.target.checked)} />
+						{te("phase.listen")}
+					</label>
 					<button
 						type="button"
-						onClick={() => void startRecording()}
+						disabled={busy}
+						onClick={() => (delay ? setCount(delay) : void startRecording())}
 						className={styles.voiceoverBarBtn}
 					>
 						<Mic size={16} />

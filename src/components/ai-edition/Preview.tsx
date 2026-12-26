@@ -38,6 +38,7 @@ interface PreviewProps {
 	clips: AxcutClip[];
 	zoomRegions?: AxcutZoomRegion[];
 	speedRegions?: SpeedRegion[];
+	playUneditedTimeline?: boolean;
 	cameraFullscreenRegions?: CameraFullscreenRegion[];
 	/** Camera Motion regions: where the camera picture travels to, and when. */
 	cameraMotionRegions?: CameraMotionRegion[];
@@ -52,11 +53,12 @@ interface PreviewProps {
 	onAnnotationChange?: (id: string, patch: Partial<AxcutAnnotationRegion>) => void;
 	onAnnotationBlurDataChange?: (id: string, blurData: BlurData) => void;
 	onAnnotationCommit?: () => void;
-	seekTarget: { timeSec: number; requestId: number } | null;
+	seekTarget: { timeSec: number; requestId: number; preservePlayback?: boolean } | null;
 	onTimeChange: (sec: number) => void;
 	onSeek: (sec: number) => void;
 	onLoadedMetadata: (sec: number, assetId: string) => void;
 	onVideoElement: (el: HTMLVideoElement | null) => void;
+	cancelPendingPlaybackRef?: React.MutableRefObject<(() => void) | null>;
 	// ponytail: the transport bar (play/pause, prev/next, loop, scrub) moved
 	// into the timeline header (Bottombar), so playback state now lives in
 	// the parent shell — Preview only needs `playing` to report it on the
@@ -75,6 +77,7 @@ export function Preview({
 	clips,
 	zoomRegions,
 	speedRegions,
+	playUneditedTimeline,
 	cameraFullscreenRegions,
 	cameraMotionRegions,
 	trimRanges,
@@ -93,6 +96,7 @@ export function Preview({
 	onSeek,
 	onLoadedMetadata,
 	onVideoElement,
+	cancelPendingPlaybackRef,
 	playing,
 }: PreviewProps) {
 	const te = useScopedT("editor");
@@ -219,6 +223,7 @@ export function Preview({
 						clips={clips}
 						zoomRegions={zoomRegions}
 						speedRegions={speedRegions}
+						playUneditedTimeline={playUneditedTimeline}
 						cameraFullscreenRegions={cameraFullscreenRegions}
 						cameraMotionRegions={cameraMotionRegions}
 						trimRanges={trimRanges}
@@ -237,6 +242,7 @@ export function Preview({
 						onSeek={onSeek}
 						onLoadedMetadata={onLoadedMetadata}
 						onVideoElement={onVideoElement}
+						cancelPendingPlaybackRef={cancelPendingPlaybackRef}
 						currentTimeSec={currentTimeSec}
 						onVideoError={handleVideoError}
 						onVideoRecovered={handleVideoRecovered}

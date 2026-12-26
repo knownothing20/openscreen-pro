@@ -15,8 +15,8 @@ the transcript).
 flowchart LR
     Z["Asset added<br/>(import or recording)"] -- "sync()" --> Y["transcriptionStore queue<br/>(src/lib/ai-edition/store/transcriptionStore.ts)"]
     Y -- "one job at a time" --> A["Recorded audio"]
-    A -- "extract mono 16 kHz" --> B["transcribeAsset<br/>(src/lib/ai-edition/document/transcribe.ts)"]
-    B -- "IPC: Float32Array + language" --> C["SttManager<br/>(electron/stt/index.ts)"]
+    A -- "file path" --> B["transcribeAsset<br/>(src/lib/ai-edition/document/transcribe.ts)"]
+    B -- "IPC: source path + language" --> C["SttManager<br/>(electron/stt/index.ts)<br/>ffmpeg: mono 16 kHz"]
     C -- "POST /inference (WAV)" --> D["whisper-stt-server<br/>(electron/native/whisper-stt/)"]
     D -- "VAD cut + whisper_full() + DTW" --> E["SttTranscribeResponse<br/>(segments + wordSegments)"]
     E --> C
@@ -27,10 +27,11 @@ flowchart LR
     H -- "annotation path<br/>(scene description)" --> I["Native compositor<br/>(preview AND export)"]
 ```
 
-The renderer pieces — `transcribeMono16kToSegments`
+The renderer pieces — `transcribeSourceFileToSegments`
 (`src/lib/captioning/transcribe.ts`) called from `transcribeAsset`
 (`src/lib/ai-edition/document/transcribe.ts`) — are a thin IPC adapter: the
-audio crosses to the main process, the helper does the recognition, and the
+file path crosses to the main process, which decodes it with ffmpeg
+(`electron/stt/extractAudio.ts`), the helper does the recognition, and the
 result is mapped back onto the `AxcutTranscript` shape the rest of the editor
 reads. From the moment that transcript is persisted, captions and the words
 they show cannot drift — captions are a derived view, not a parallel store.
@@ -71,8 +72,7 @@ What the store owns and what it does not:
   the panes' one button: every timeline asset that still lacks a transcript,
   skipping the ones already known to be silent and waiting on (rather than
   duplicating) a run the background pass already has in flight.
-- **One run at a time.** whisper-server is a single process and the audio
-  extraction path holds decoded frames in renderer memory, so the pump is a
+- **One run at a time.** whisper-server is a single process, so the pump is a
   sequential loop, not a fan-out.
 - **The auto pass never loops.** `sync` enqueues an asset only when it has no
   transcript, no job entry (queued / running / failed alike) and no persisted
@@ -132,12 +132,12 @@ Three edges make that promise hold, and each is load-bearing:
   clip's word stream swallow Backspace and hover-bin clicks in silence for the
   whole background pass.
 
-Still synchronous, and still on the main thread: `mixToMono`
-([`src/lib/captioning/extractMono16k.ts`](../../src/lib/captioning/extractMono16k.ts))
-now hoists its channel arrays out of the sample loop (it was making one WebIDL
-call per sample per channel), but a long recording will still block the renderer
-for a moment during "extracting-audio". Moving the mixdown to a worker is the
-next step if it shows up in practice.
+Audio extraction never runs in the renderer. There is no renderer decode to fall
+back on: it read the whole file on the UI thread, froze the editor at open, and
+the CLI's hidden runner was not even allowed to read the file. An install with
+no ffmpeg fails with "ffmpeg is missing", in the editor, the CLI and MCP alike;
+every package ships one, and `before-pack` refuses a macOS or Linux payload
+without it.
 
 ## The STT engine
 
@@ -379,6 +379,23 @@ A +15 ms calibration offset on every boundary gained 4 points of inner
 boundaries within 50 ms but dropped noisy phrase deletes to 82%, so it is not
 applied.
 
+Snapping a cut between two words said without a pause (a gap under 100 ms) to
+the quietest point near their boundary, leaving the word times alone, was
+measured for issue #1023 and left out. The reference is what the transcript
+pane already does: a cut next to kept speech breathes up to the middle of a
+short gap (`src/lib/ai-edition/timeline/cut-breath.ts`), which on the corpus
+with the aligner gives 51% clean one-word deletes and 95% clean phrase deletes
+(49% and 94% with the cut on the word times). Against that:
+
+- moving the cut to the lowest-energy 10 ms within ±10, 20 or 30 ms gives 48%,
+  41% and 33% clean one-word deletes. Inside continuous speech a fricative or
+  a stop closure next to the boundary is quieter than the boundary itself, so
+  the minimum lands inside a word;
+- moving it only onto near-silence (30 dB under the boundary) touches 48 of
+  6,509 boundaries at ±20 ms and changes no figure.
+
+The old RMS snap failed the same way (step 6 above).
+
 The recognition call returns **both** the phrase segments and the per-word
 segments in one pass
 ([`electron/stt/transcriptionContract.ts:17-30`](../../electron/stt/transcriptionContract.ts:17)),
@@ -589,8 +606,17 @@ For anything user-facing, though, read them off the STATUS events rather than
 this response: the response lands only once the whole recording is done,
 which is far too late to explain a wait that is already happening.
 
-The request takes a raw `Float32Array` of mono 16 kHz PCM and an optional
-ISO 639-1 `language` code; `"auto"` or absent leaves detection to Whisper.
+The renderer sends a `sourcePath`, which the main process decodes with ffmpeg
+into mono 16 kHz PCM; `samples`, a raw `Float32Array`, stays as `SttManager`'s
+own seam. The request takes an optional ISO 639-1 `language` code; `"auto"` or
+absent leaves detection to Whisper.
+An optional `prompt` carries the project's names and terms
+(`project.vocabulary`, the media stage's "Names and terms" field, issue #1023).
+`whisperServer.ts` sends it framed as `Glossary: <terms>.`, and the helper sets
+that as whisper's `initial_prompt` with `carry_initial_prompt`, so every 30 s
+window of every chunk is conditioned on it. The framing is not cosmetic: whisper
+reads a bare list as text already spoken, and dropped the opening words that
+contained the terms.
 Status events fan out on a separate channel
 (`SttStatusEvent`, `phase: "model" | "transcribe"`) so the renderer can
 drive a "downloading model" / "transcribing" indicator without holding open
@@ -601,7 +627,7 @@ is what lets the media surfaces render "Transcribing 45% · CPU · 0.9×" while
 the work is still going.
 
 `SttManager` logs the same pair per chunk through `console.*` — the channel
-the main-process ring buffer wraps, so the lines reach "Save Diagnostics",
+the main-process log file records, so the lines reach "Save Diagnostics",
 which the helper's own stderr does not — and warns once per run when the
 backend is `whispercpp-cpu`. That warning exists because the CPU path costs
 roughly half the throughput (median 2.07×, see the POC report) and is only
@@ -859,7 +885,8 @@ sync.
 
 ### Legacy caption annotations
 
-Documents produced by an older "generate captions" flow carry caption text
+Documents produced by an older "generate captions" flow, or by
+`openscreen captions` before it wrote the transcript, carry caption text
 as real `annotations[]` entries with `annotationSource === "auto-caption"`
 ([`src/components/ai-edition/CaptionsPane.tsx:96-99`](../../src/components/ai-edition/CaptionsPane.tsx:96)).
 They would now render *on top of* the derived layer, so the Captions pane
@@ -867,6 +894,23 @@ explicitly offers a "remove legacy caption annotations" action that
 filters them off the document — gated on the user's confirmation, since
 it deletes data
 ([`src/components/ai-edition/CaptionsPane.tsx:154-161`](../../src/components/ai-edition/CaptionsPane.tsx:154)).
+
+### Transcription outside the editor
+
+Two callers run the pipeline with no editor open, and both land the result
+as the editor's queue does (`applyTranscriptionResult`, word corrections
+carried over):
+
+- **`openscreen captions`** (`src/cli/captionProject.ts`) transcribes the
+  primary asset in its runner window through `transcribeAsset` (or keeps the
+  transcript the project has), clears the legacy caption annotations and turns
+  the captions on with `--min-words` / `--max-words` as `minWordsPerLine` /
+  `maxWordsPerLine`. The project is written back in the editor's own format.
+- **The MCP `transcribe` tool** calls `SttManager.transcribe` in the main
+  process and builds the transcript with the same converter the renderer uses
+  (`transcription/fromStt.ts`). On the project an editor holds, it asks that
+  editor's queue instead, so a run already under way is waited for. See
+  [mcp-server.md](mcp-server.md#transcription).
 
 ## Known gaps
 

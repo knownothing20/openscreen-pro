@@ -4,15 +4,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const spawnMock = vi.fn();
 const resolveFfmpegMock = vi.fn<() => string | null>();
+const audioArgsMock = vi.fn(async (..._args: unknown[]) => ["-vn", "-af", "aresample=first_pts=0"]);
 
 vi.mock("node:child_process", () => ({ spawn: (...args: unknown[]) => spawnMock(...args) }));
-vi.mock("../media/audioPeaks", () => ({ resolveFfmpeg: () => resolveFfmpegMock() }));
+vi.mock("../media/audioPeaks", () => ({
+	resolveFfmpeg: () => resolveFfmpegMock(),
+	mediaClockAudioArgs: (...args: unknown[]) => audioArgsMock(...args),
+}));
 
 const { extractMono16kPcm, FfmpegUnavailableError, MediaUnreadableError, NoAudioTrackError } =
 	await import("./extractAudio");
-const { STT_MEDIA_UNREADABLE, STT_NATIVE_EXTRACTION_UNAVAILABLE } = await import(
-	"./transcriptionContract"
-);
+const { STT_MEDIA_UNREADABLE } = await import("./transcriptionContract");
 
 /** A stand-in for the ffmpeg child: two pipes and a close event, nothing more. */
 function fakeChild() {
@@ -25,6 +27,11 @@ function fakeChild() {
 	child.stderr = new PassThrough();
 	child.kill = vi.fn();
 	return child;
+}
+
+/** Extraction counts the audio streams before it spawns the decode: let it get there. */
+async function spawned(): Promise<void> {
+	for (let i = 0; i < 100 && spawnMock.mock.calls.length === 0; i++) await Promise.resolve();
 }
 
 /** The little-endian float32 bytes ffmpeg would emit for `values`. */
@@ -44,6 +51,7 @@ describe("extractMono16kPcm", () => {
 		const child = fakeChild();
 		spawnMock.mockReturnValue(child);
 		const promise = extractMono16kPcm("/tmp/a.mp3");
+		await spawned();
 		child.stdout.end(f32le([0.5]));
 		child.emit("close", 0);
 		await promise;
@@ -61,6 +69,7 @@ describe("extractMono16kPcm", () => {
 		const child = fakeChild();
 		spawnMock.mockReturnValue(child);
 		const promise = extractMono16kPcm("/tmp/a.mp3");
+		await spawned();
 		child.stdout.end(f32le([0, 0.5, -0.25]));
 		child.emit("close", 0);
 
@@ -75,6 +84,7 @@ describe("extractMono16kPcm", () => {
 		const child = fakeChild();
 		spawnMock.mockReturnValue(child);
 		const promise = extractMono16kPcm("/tmp/a.mp3");
+		await spawned();
 		const bytes = f32le([0.25, -0.75, 1]);
 		child.stdout.write(bytes.subarray(0, 6)); // one whole float + half of the next
 		child.stdout.write(bytes.subarray(6));
@@ -89,6 +99,7 @@ describe("extractMono16kPcm", () => {
 		const child = fakeChild();
 		spawnMock.mockReturnValue(child);
 		const promise = extractMono16kPcm("/tmp/silent.mp4");
+		await spawned();
 		child.stderr.end("Stream map '0:a' matches no streams");
 		child.stdout.end();
 		child.emit("close", 1);
@@ -102,6 +113,7 @@ describe("extractMono16kPcm", () => {
 		const child = fakeChild();
 		spawnMock.mockReturnValue(child);
 		const promise = extractMono16kPcm("/Users/me/Downloads/a.mp4");
+		await spawned();
 		child.stderr.end("/Users/me/Downloads/a.mp4: Operation not permitted");
 		child.stdout.end();
 		child.emit("close", 1);
@@ -116,6 +128,7 @@ describe("extractMono16kPcm", () => {
 			const child = fakeChild();
 			spawnMock.mockReturnValue(child);
 			const promise = extractMono16kPcm("/Users/me/Downloads/a.mp4");
+			await spawned();
 			const settled = expect(promise).rejects.toThrow(STT_MEDIA_UNREADABLE);
 			await vi.advanceTimersByTimeAsync(60_000);
 			await settled;
@@ -132,6 +145,7 @@ describe("extractMono16kPcm", () => {
 			const child = fakeChild();
 			spawnMock.mockReturnValue(child);
 			const promise = extractMono16kPcm("/Users/me/Downloads/a.mp4");
+			await spawned();
 			const settled = promise.then(
 				() => {
 					throw new Error("expected a rejection");
@@ -156,19 +170,19 @@ describe("extractMono16kPcm", () => {
 		const child = fakeChild();
 		spawnMock.mockReturnValue(child);
 		const promise = extractMono16kPcm("/tmp/truncated.mp3");
+		await spawned();
 		child.stdout.end(f32le([0.1, 0.2]));
 		child.emit("close", 1);
 
 		expect(Array.from(await promise)).toEqual([expect.closeTo(0.1, 6), expect.closeTo(0.2, 6)]);
 	});
 
-	it("refuses with the marker the renderer falls back on when ffmpeg is missing", async () => {
-		// The string is the contract across the IPC boundary, which drops the class.
+	it("says ffmpeg is missing when none resolves", async () => {
+		// The message is all that crosses the IPC boundary, and nothing falls back on it:
+		// it is what the editor, the CLI and MCP show.
 		resolveFfmpegMock.mockReturnValue(null);
 		await expect(extractMono16kPcm("/tmp/a.mp3")).rejects.toBeInstanceOf(FfmpegUnavailableError);
-		await expect(extractMono16kPcm("/tmp/a.mp3")).rejects.toThrow(
-			STT_NATIVE_EXTRACTION_UNAVAILABLE,
-		);
+		await expect(extractMono16kPcm("/tmp/a.mp3")).rejects.toThrow(/^ffmpeg is missing/);
 		expect(spawnMock).not.toHaveBeenCalled();
 	});
 
@@ -177,12 +191,27 @@ describe("extractMono16kPcm", () => {
 		spawnMock.mockReturnValue(child);
 		const controller = new AbortController();
 		const promise = extractMono16kPcm("/tmp/a.mp3", { signal: controller.signal });
+		await spawned();
 		controller.abort();
 
 		await expect(promise).rejects.toMatchObject({ name: "AbortError" });
 		// Not merely stopping to await: ffmpeg would keep decoding a long file for
 		// minutes, which is the same leak the STT cancel path exists to prevent.
 		expect(child.kill).toHaveBeenCalled();
+	});
+
+	it("hands the abort to the stream probe, and does not decode after it", async () => {
+		// The probe is a process too: a cancel must not wait out a wedged one.
+		const controller = new AbortController();
+		audioArgsMock.mockImplementationOnce(async (..._args: unknown[]) => {
+			controller.abort();
+			return ["-vn"];
+		});
+		await expect(
+			extractMono16kPcm("/tmp/a.mp3", { signal: controller.signal }),
+		).rejects.toMatchObject({ name: "AbortError" });
+		expect(audioArgsMock).toHaveBeenCalledWith("/usr/bin/ffmpeg", "/tmp/a.mp3", controller.signal);
+		expect(spawnMock).not.toHaveBeenCalled();
 	});
 
 	it("does not spawn at all when the signal is already aborted", async () => {

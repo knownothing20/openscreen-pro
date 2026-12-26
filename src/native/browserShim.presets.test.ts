@@ -61,6 +61,8 @@ const APPEARANCE: StylePresetAppearance = {
 		trail: { enabled: false, lengthMs: 220, opacity: 0.5, thickness: 0.45 },
 		aperture: { enabled: false, radiusPx: 120, opacity: 0.25, color: "#59b3ff" },
 		clickImpact: false,
+		clickSound: false,
+		clickSoundGainDb: 0,
 	},
 	cursorShow: true,
 	cursorAutoHide: false,

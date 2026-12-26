@@ -1,63 +1,15 @@
 {
-	"cameraMotion": {
-		"title": "Kamerabewegung",
-		"positionX": "Horizontale Position",
-		"positionY": "Vertikale Position",
-		"size": "Größe",
-		"roundness": "Eckenrundung",
-		"opacity": "Deckkraft",
-		"toPip": "Zurück zum Bild-im-Bild",
-		"toFullscreen": "Vollbild",
-		"easing": "Beschleunigung"
-	},
-	"screenMotion": {
-		"title": "Bildschirmbewegung",
-		"positionX": "Horizontale Position",
-		"positionY": "Vertikale Position",
-		"scale": "Skalierung",
-		"rotationX": "Neigung (X)",
-		"rotationY": "Drehung (Y)",
-		"rotationZ": "Rollen (Z)",
-		"easing": "Beschleunigung",
-		"focus": {
-			"title": "Fokus",
-			"shape": "Form",
-			"angle": "Winkel",
-			"size": "Klarer Bereich",
-			"softness": "Weichzeichnen",
-			"dimming": "Abdunkeln",
-			"target": "Mitte",
-			"centerX": "Waagerechte Mitte",
-			"centerY": "Senkrechte Mitte"
-		},
-		"transform": {
-			"title": "Transformation"
-		}
-	},
-	"easingNames": {
-		"linear": "Linear",
-		"quadratic": "Quadratisch",
-		"cubic": "Kubisch",
-		"quintic": "Quintisch",
-		"spring": "Feder"
-	},
-	"marker": {
-		"seek": "Zur Markierung bei {{time}} springen",
-		"edit": "Markierung umbenennen",
-		"delete": "Markierung löschen",
-		"labelPlaceholder": "Bezeichnung"
-	},
 	"buttons": {
 		"addZoom": "Zoom zum aktuellen Zeitpunkt hinzufügen",
 		"autoFocusAll": "Auto-Fokus für alle Zooms",
 		"autoFocusAllTip": "Alle Zooms folgen dem Cursor. Aus: Du wählst den Fokus jedes Zooms selbst.",
 		"clearTimeline": "Alle Zooms, Trims, Tempowechsel, Anmerkungen und Vollbild-Kameras entfernen. Clips, Audio und Untertitel bleiben.",
 		"addTrim": "Trim hinzufügen: entfernt einen Abschnitt des Videos zum aktuellen Zeitpunkt",
-		"split": "Split",
 		"addAnnotation": "Text, Pfeil, Bild oder Weichzeichner zum aktuellen Zeitpunkt hinzufügen",
 		"addSpeed": "Tempowechsel zum aktuellen Zeitpunkt hinzufügen",
 		"addCameraFullscreen": "Vollbild-Kamera hinzufügen: zeigt die Kamera im Vollbild zum aktuellen Zeitpunkt",
-		"addScreenMotion": "Bildschirmbewegung hinzufügen: bewegt den Bildschirm zum aktuellen Zeitpunkt"
+		"addScreenMotion": "Bildschirmbewegung hinzufügen: bewegt den Bildschirm zum aktuellen Zeitpunkt",
+		"split": "Split"
 	},
 	"hints": {
 		"pressZoom": "Drücke {{key}}, um einen Zoom hinzuzufügen",
@@ -83,6 +35,15 @@
 		"emptyText": "Leerer Text",
 		"cameraFullscreen": "Vollbild-Kamera",
 		"cameraFullscreenItem": "Vollbild-Kamera {{index}}"
+	},
+	"trails": {
+		"zoomIn": "Hineinzoomen: Die Ansicht zoomt bis zum Beginn des Zooms hinein",
+		"zoomOut": "Herauszoomen: Die Ansicht zoomt nach dem Ende des Zooms wieder heraus",
+		"zoomInCut": "Ein Trim entfernt {{seconds}} s des Hineinzoomens. Der Export springt am Schnitt.",
+		"zoomOutCut": "Ein Trim entfernt {{seconds}} s des Herauszoomens. Der Export springt am Schnitt.",
+		"zoomInJunction": "Ein Clip-Übergang entfernt {{seconds}} s des Hineinzoomens. Der Export springt am Übergang.",
+		"zoomOutJunction": "Ein Clip-Übergang entfernt {{seconds}} s des Herauszoomens. Der Export springt am Übergang.",
+		"pan": "Schwenk: Die Ansicht fährt direkt zum nächsten Zoom"
 	},
 	"emptyState": {
 		"noVideo": "Kein Video geladen",
@@ -149,18 +110,90 @@
 		"importFileHint": "Musik oder eine Audiodatei einbinden",
 		"recording": "Aufnahme läuft",
 		"recordingHint": "Sprich zum Video — es läuft, während du aufnimmst",
+		"pause": "Pause",
+		"resume": "Fortsetzen",
+		"paused": "Pausiert",
+		"pausedHint": "Aufnahme und Video sind pausiert. Mit „Fortsetzen“ geht es weiter.",
 		"stop": "Stopp",
 		"micDenied": "Zugriff auf das Mikrofon wurde verweigert",
 		"recordingUnavailable": "Aufnahme ist hier nicht verfügbar",
+		"emptyRecording": "Es wurde kein Ton aufgenommen. Prüfe dein Mikrofon in den Geräteeinstellungen und versuche es erneut.",
 		"saveFailed": "Die Aufnahme konnte nicht gespeichert werden",
 		"importFailed": "Die Audiodatei konnte nicht importiert werden"
 	},
-	"focusShapes": {
-		"radial": "Spotlight",
-		"linear": "Band"
+	"tracks": {
+		"annotation": "Anmerkungsebene {{index}}",
+		"dragHint": "Nach links oder rechts ziehen, um die Zeit zu ändern. Nach oben oder unten ziehen, um die Ebene zu ändern; höhere Ebenen liegen vorne."
+	},
+	"layouts": {
+		"title": "Layouts",
+		"changeHere": "Layout hier ändern",
+		"wholeVideo": "Gesamtes Video",
+		"sharedSettings": "Gemeinsame Kameraeinstellungen",
+		"fromUntil": "Von {{start}} bis {{end}}",
+		"noCamera": "In diesem Abschnitt ist keine Kamera verknüpft.",
+		"removeChange": "Layoutwechsel entfernen",
+		"moveBoundary": "Layoutwechsel verschieben",
+		"picture-in-picture": "Bild im Bild",
+		"dual-frame": "Nebeneinander",
+		"vertical-stack": "Oben / unten",
+		"camera-only": "Nur Kamera",
+		"no-webcam": "Nur Bildschirm"
+	},
+	"cameraMotion": {
+		"toFullscreen": "Vollbild",
+		"toPip": "Zurück zum Bild-im-Bild",
+		"size": "Größe",
+		"opacity": "Deckkraft",
+		"positionX": "Horizontale Position",
+		"roundness": "Eckenrundung",
+		"positionY": "Vertikale Position",
+		"title": "Kamerabewegung",
+		"easing": "Beschleunigung"
+	},
+	"screenMotion": {
+		"focus": {
+			"target": "Mitte",
+			"shape": "Form",
+			"angle": "Winkel",
+			"softness": "Weichzeichnen",
+			"centerX": "Waagerechte Mitte",
+			"title": "Fokus",
+			"centerY": "Senkrechte Mitte",
+			"dimming": "Abdunkeln",
+			"size": "Klarer Bereich"
+		},
+		"transform": {
+			"title": "Transformation"
+		},
+		"positionY": "Vertikale Position",
+		"title": "Bildschirmbewegung",
+		"positionX": "Horizontale Position",
+		"rotationZ": "Rollen (Z)",
+		"rotationX": "Neigung (X)",
+		"rotationY": "Drehung (Y)",
+		"easing": "Beschleunigung",
+		"scale": "Skalierung"
+	},
+	"easingNames": {
+		"cubic": "Kubisch",
+		"linear": "Linear",
+		"quintic": "Quintisch",
+		"spring": "Feder",
+		"quadratic": "Quadratisch"
+	},
+	"marker": {
+		"labelPlaceholder": "Bezeichnung",
+		"delete": "Markierung löschen",
+		"seek": "Zur Markierung bei {{time}} springen",
+		"edit": "Markierung umbenennen"
 	},
 	"focusTargets": {
-		"animation": "Bewegung folgen",
-		"fixed": "Fester Punkt"
+		"fixed": "Fester Punkt",
+		"animation": "Bewegung folgen"
+	},
+	"focusShapes": {
+		"linear": "Band",
+		"radial": "Spotlight"
 	}
 }

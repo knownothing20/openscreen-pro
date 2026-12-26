@@ -2,6 +2,7 @@ import {
 	Camera,
 	CameraOff,
 	ChevronDown,
+	FolderOpen,
 	Keyboard,
 	LayoutGrid,
 	Loader2,
@@ -14,6 +15,7 @@ import {
 	ZoomIn,
 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
+import { toast } from "sonner";
 import { AudioLevelMeter } from "@/components/ui/audio-level-meter";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useScopedT } from "@/contexts/I18nContext";
@@ -23,6 +25,8 @@ import { useCameraPreviewStream } from "@/hooks/useCameraPreviewStream";
 import { useEditableCursorAvailable } from "@/hooks/useEditableCursorAvailable";
 import { useMicrophoneDevices } from "@/hooks/useMicrophoneDevices";
 import { usePortalOwnsSource } from "@/hooks/usePortalOwnsSource";
+import { canTurnCameraOn } from "@/lib/cameraAvailability";
+import { canTurnMicrophoneOn } from "@/lib/microphoneAvailability";
 import { canRecordMicrophone, getPlatform } from "@/utils/platformUtils";
 import styles from "./EditorShellV4.module.css";
 
@@ -53,6 +57,11 @@ const DEFAULT_PREFS: RecordingPrefsState = {
 	autoZoomEnabled: true,
 	keyboardShortcutsEnabled: false,
 };
+
+/** The last segment of a Windows or POSIX path; a drive root keeps its letter. */
+function folderName(folderPath: string): string {
+	return folderPath.split(/[\\/]/).filter(Boolean).pop() ?? folderPath;
+}
 
 function normalizedRecordingPrefs(prefs: Partial<RecordingPrefsState>): RecordingPrefsState {
 	const next = { ...DEFAULT_PREFS, ...prefs };
@@ -134,6 +143,46 @@ export function RecStage({
 				console.warn("[rec-stage] failed to re-read the recording prefs:", readErr);
 			}
 		});
+	};
+
+	// Through the HUD toggle's own check: a camera that cannot be opened is never stored as on.
+	const toggleCamera = () => {
+		if (prefs.camEnabled) {
+			updatePrefs({ camEnabled: false });
+			return;
+		}
+		void canTurnCameraOn(t)
+			.then((ok) => {
+				if (ok) updatePrefs({ camEnabled: true });
+			})
+			.catch((err) => {
+				console.warn("[rec-stage] camera check failed:", err);
+			});
+	};
+
+	// The same check as the HUD toggle: no input listed, never stored as on (#995).
+	// A second click while the check runs takes the first one back: the last click wins.
+	const micTurningOn = useRef(false);
+	const toggleMicrophone = () => {
+		if (prefs.micEnabled) {
+			updatePrefs({ micEnabled: false });
+			return;
+		}
+		if (micTurningOn.current) {
+			micTurningOn.current = false;
+			return;
+		}
+		micTurningOn.current = true;
+		void canTurnMicrophoneOn(t)
+			.then((ok) => {
+				const wanted = micTurningOn.current;
+				micTurningOn.current = false;
+				if (ok && wanted) updatePrefs({ micEnabled: true });
+			})
+			.catch((err) => {
+				micTurningOn.current = false;
+				console.warn("[rec-stage] microphone check failed:", err);
+			});
 	};
 
 	const micDevices = useMicrophoneDevices(
@@ -246,6 +295,45 @@ export function RecStage({
 		setSource(result ?? null);
 		setSourceModalOpen(false);
 	};
+	// ── recordings folder ───────────────────────────────────────────
+	// Unknown without a main process to ask (browser mode): the row is then left out.
+	const [recordingsDir, setRecordingsDir] = useState<{ path: string; isDefault: boolean } | null>(
+		null,
+	);
+	useEffect(() => {
+		let cancelled = false;
+		void window.electronAPI
+			?.getRecordingsDir?.()
+			.then((info) => {
+				if (!cancelled && info) setRecordingsDir(info);
+			})
+			.catch((err) => {
+				console.warn("[rec-stage] failed to read the recordings folder:", err);
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, []);
+	const [changingRecordingsDir, setChangingRecordingsDir] = useState(false);
+	const changeRecordingsDir = async (
+		change: () => Promise<{ success: boolean; canceled?: boolean }>,
+	) => {
+		setChangingRecordingsDir(true);
+		try {
+			const result = await change();
+			if (result.success) {
+				setRecordingsDir(await window.electronAPI.getRecordingsDir());
+			} else if (!result.canceled) {
+				toast.error(t("rec.recordingsFolderFailed"));
+			}
+		} catch (err) {
+			console.warn("[rec-stage] failed to change the recordings folder:", err);
+			toast.error(t("rec.recordingsFolderFailed"));
+		} finally {
+			setChangingRecordingsDir(false);
+		}
+	};
+
 	const screenSources = sources.filter((s) => s.id.startsWith("screen:"));
 	const windowSources = sources.filter((s) => s.id.startsWith("window:"));
 	const visibleSources = sourceTab === "screen" ? screenSources : windowSources;
@@ -425,7 +513,7 @@ export function RecStage({
 									className={`${styles.recToggleBtn}${prefs.micEnabled ? ` ${styles.on}` : ""}`}
 									aria-labelledby={rowLabelId("microphone")}
 									aria-pressed={prefs.micEnabled}
-									onClick={() => updatePrefs({ micEnabled: !prefs.micEnabled })}
+									onClick={toggleMicrophone}
 								>
 									{prefs.micEnabled ? t("rec.on") : t("rec.off")}
 								</button>
@@ -474,7 +562,7 @@ export function RecStage({
 								className={`${styles.recToggleBtn}${prefs.camEnabled ? ` ${styles.on}` : ""}`}
 								aria-labelledby={rowLabelId("camera")}
 								aria-pressed={prefs.camEnabled}
-								onClick={() => updatePrefs({ camEnabled: !prefs.camEnabled })}
+								onClick={toggleCamera}
 							>
 								{prefs.camEnabled ? t("rec.on") : t("rec.off")}
 							</button>
@@ -574,6 +662,43 @@ export function RecStage({
 							</Tooltip>
 						</div>
 					) : null}
+
+					{recordingsDir ? (
+						<div className={styles.recRow}>
+							<div className={styles.recRowLabel}>
+								<FolderOpen size={15} />
+								{t("rec.recordingsFolder")}
+							</div>
+							<div className={styles.recRowControl}>
+								{/* The folder's own name, which is what tells two folders apart; the
+								    full path is one hover away. */}
+								<button
+									type="button"
+									className={styles.recRowSourceBtn}
+									title={recordingsDir.path}
+									disabled={changingRecordingsDir}
+									onClick={() =>
+										void changeRecordingsDir(() => window.electronAPI.chooseRecordingsDir())
+									}
+								>
+									<span>{folderName(recordingsDir.path)}</span>
+									<ChevronDown size={13} style={{ opacity: 0.6 }} />
+								</button>
+								{recordingsDir.isDefault ? null : (
+									<button
+										type="button"
+										className={styles.recToggleBtn}
+										disabled={changingRecordingsDir}
+										onClick={() =>
+											void changeRecordingsDir(() => window.electronAPI.resetRecordingsDir())
+										}
+									>
+										{t("rec.resetRecordingsFolder")}
+									</button>
+								)}
+							</div>
+						</div>
+					) : null}
 				</div>
 			</div>
 
@@ -583,7 +708,15 @@ export function RecStage({
 						{t("rec.cancel")}
 					</button>
 				) : null}
-				<button type="button" className={styles.bigRecBtn} onClick={onStartRecording}>
+				<button
+					type="button"
+					className={styles.bigRecBtn}
+					onClick={() => {
+						// The take is decided now: a microphone check still running must not turn it on.
+						micTurningOn.current = false;
+						onStartRecording();
+					}}
+				>
 					<span className={styles.bigRecDot} aria-hidden />
 					{t("rec.startRecording")}
 				</button>

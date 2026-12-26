@@ -1,12 +1,17 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { RecStage } from "./RecStage";
 
 vi.mock("@/contexts/I18nContext", () => ({
 	useScopedT: () => (key: string) => key,
+}));
+
+vi.mock("sonner", () => ({
+	toast: { error: vi.fn() },
 }));
 
 // Whether the native helper can leave the system cursor out of the pixels. Its own answer (and
@@ -72,6 +77,8 @@ vi.mock("@/hooks/usePortalOwnsSource", () => ({
 
 type RecordingPrefs = Awaited<ReturnType<Window["electronAPI"]["getRecordingPrefs"]>>;
 type SelectedSource = Awaited<ReturnType<Window["electronAPI"]["getSelectedSource"]>>;
+type FolderChoice = Awaited<ReturnType<Window["electronAPI"]["chooseRecordingsDir"]>>;
+type FolderReset = Awaited<ReturnType<Window["electronAPI"]["resetRecordingsDir"]>>;
 let recordingPrefsListeners: Array<(prefs: RecordingPrefs) => void> = [];
 let selectedSourceListeners: Array<(source: SelectedSource) => void> = [];
 
@@ -105,6 +112,25 @@ function stubRecordingPrefs(
 	return { getRecordingPrefs, setRecordingPrefs };
 }
 
+/** Camera access granted, and the OS listing these devices. Call after `stubRecordingPrefs`. */
+function stubCameras(devices: Array<Partial<MediaDeviceInfo>>) {
+	Object.assign(window.electronAPI as object, {
+		requestCameraAccess: vi.fn(async () => ({ success: true, granted: true, status: "granted" })),
+	});
+	Object.defineProperty(navigator, "mediaDevices", {
+		configurable: true,
+		value: { enumerateDevices: vi.fn(async () => devices) },
+	});
+}
+
+/** The OS listing these devices, for the microphone check. */
+function stubMediaDevices(devices: Array<Partial<MediaDeviceInfo>>) {
+	Object.defineProperty(navigator, "mediaDevices", {
+		configurable: true,
+		value: { enumerateDevices: vi.fn(async () => devices) },
+	});
+}
+
 function renderRecStage() {
 	const onStartRecording = vi.fn();
 	const view = render(
@@ -123,6 +149,8 @@ function pill(rowLabelKey: string) {
 /** Opens a pill's tooltip the way the keyboard does (focus opens it at once) and returns what
  *  it says, or null when it opens nothing. */
 async function tooltipOn(control: HTMLElement) {
+	// A keyboard focus: one the mouse gave opens no tooltip.
+	fireEvent.keyDown(window, { key: "Tab" });
 	act(() => control.focus());
 	try {
 		const text = (await screen.findByRole("tooltip", {}, { timeout: 150 })).textContent;
@@ -221,6 +249,106 @@ describe("RecStage controls", () => {
 		});
 		expect(setRecordingPrefs).toHaveBeenCalledWith({ autoZoomEnabled: false });
 		expect(button).toHaveAttribute("aria-pressed", "false");
+	});
+
+	// The HUD toggle refuses a camera the OS does not list (#967). This row stored it as on
+	// anyway, beside its own "No camera found" (#998).
+	it("keeps the camera off, and never stores it on, when the OS lists no camera", async () => {
+		const { getRecordingPrefs, setRecordingPrefs } = stubRecordingPrefs({ camEnabled: false });
+		stubCameras([]);
+		renderRecStage();
+		await waitFor(() => expect(getRecordingPrefs).toHaveBeenCalled());
+
+		fireEvent.click(pill("rec.camera"));
+
+		await waitFor(() => expect(toast.error).toHaveBeenCalledWith("recording.cameraNotFound"));
+		expect(pill("rec.camera")).toHaveAttribute("aria-pressed", "false");
+		expect(setRecordingPrefs).not.toHaveBeenCalledWith({ camEnabled: true });
+	});
+
+	it("turns a listed camera on, and stores it", async () => {
+		const { getRecordingPrefs, setRecordingPrefs } = stubRecordingPrefs({ camEnabled: false });
+		stubCameras([{ kind: "videoinput", deviceId: "cam-1", label: "FaceTime HD Camera" }]);
+		renderRecStage();
+		await waitFor(() => expect(getRecordingPrefs).toHaveBeenCalled());
+
+		fireEvent.click(pill("rec.camera"));
+
+		await waitFor(() => expect(pill("rec.camera")).toHaveAttribute("aria-pressed", "true"));
+		expect(setRecordingPrefs).toHaveBeenCalledWith({ camEnabled: true });
+		expect(toast.error).not.toHaveBeenCalled();
+	});
+
+	// The microphone row stored "on" with no input at all, beside its own "No microphone
+	// found", and the take after a Restart never started (#995).
+	it("keeps the microphone off, and never stores it on, when the OS lists no input", async () => {
+		const { getRecordingPrefs, setRecordingPrefs } = stubRecordingPrefs({ micEnabled: false });
+		stubMediaDevices([{ kind: "videoinput", deviceId: "cam-1" }]);
+		renderRecStage();
+		await waitFor(() => expect(getRecordingPrefs).toHaveBeenCalled());
+
+		fireEvent.click(pill("rec.microphone"));
+		fireEvent.click(pill("rec.microphone"));
+
+		await waitFor(() => expect(toast.error).toHaveBeenCalledWith("rec.noMicrophoneFound"));
+		expect(toast.error).toHaveBeenCalledTimes(1);
+		expect(pill("rec.microphone")).toHaveAttribute("aria-pressed", "false");
+		expect(setRecordingPrefs).not.toHaveBeenCalledWith({ micEnabled: true });
+	});
+
+	it("turns a listed microphone on, and stores it", async () => {
+		const { getRecordingPrefs, setRecordingPrefs } = stubRecordingPrefs({ micEnabled: false });
+		stubMediaDevices([{ kind: "audioinput", deviceId: "mic-1" }]);
+		renderRecStage();
+		await waitFor(() => expect(getRecordingPrefs).toHaveBeenCalled());
+
+		fireEvent.click(pill("rec.microphone"));
+
+		await waitFor(() => expect(pill("rec.microphone")).toHaveAttribute("aria-pressed", "true"));
+		expect(setRecordingPrefs).toHaveBeenCalledWith({ micEnabled: true });
+		expect(toast.error).not.toHaveBeenCalled();
+	});
+
+	it("never turns the microphone on after Start recording, when its check ends late", async () => {
+		const { getRecordingPrefs, setRecordingPrefs } = stubRecordingPrefs({ micEnabled: false });
+		stubMediaDevices([{ kind: "audioinput", deviceId: "mic-1" }]);
+		const { onStartRecording } = renderRecStage();
+		await waitFor(() => expect(getRecordingPrefs).toHaveBeenCalled());
+
+		fireEvent.click(pill("rec.microphone"));
+		fireEvent.click(screen.getByRole("button", { name: /rec\.startRecording/ }));
+
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(onStartRecording).toHaveBeenCalled();
+		expect(setRecordingPrefs).not.toHaveBeenCalledWith({ micEnabled: true });
+	});
+
+	it("lets a second click during the microphone check take the first one back", async () => {
+		const { getRecordingPrefs, setRecordingPrefs } = stubRecordingPrefs({ micEnabled: false });
+		stubMediaDevices([{ kind: "audioinput", deviceId: "mic-1" }]);
+		renderRecStage();
+		await waitFor(() => expect(getRecordingPrefs).toHaveBeenCalled());
+
+		fireEvent.click(pill("rec.microphone"));
+		fireEvent.click(pill("rec.microphone"));
+
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(pill("rec.microphone")).toHaveAttribute("aria-pressed", "false");
+		expect(setRecordingPrefs).not.toHaveBeenCalledWith({ micEnabled: true });
+	});
+
+	it("runs one camera check for a double click", async () => {
+		const { getRecordingPrefs } = stubRecordingPrefs({ camEnabled: false });
+		stubCameras([]);
+		renderRecStage();
+		await waitFor(() => expect(getRecordingPrefs).toHaveBeenCalled());
+
+		fireEvent.click(pill("rec.camera"));
+		fireEvent.click(pill("rec.camera"));
+
+		await waitFor(() => expect(toast.error).toHaveBeenCalledWith("recording.cameraNotFound"));
+		expect(toast.error).toHaveBeenCalledTimes(1);
+		expect(window.electronAPI?.requestCameraAccess).toHaveBeenCalledTimes(1);
 	});
 
 	// A settings file written before the preference existed has no key, and every such
@@ -395,6 +523,7 @@ describe("RecStage controls", () => {
 
 	it("ties microphone discovery to the toggle so off then on requests a retry", async () => {
 		stubRecordingPrefs({ micEnabled: true });
+		stubMediaDevices([{ kind: "audioinput", deviceId: "mic-1" }]);
 		renderRecStage();
 		await screen.findByText("rec.noMicrophoneFound");
 		const toggle = pill("rec.microphone");
@@ -549,6 +678,76 @@ describe("RecStage controls", () => {
 		expect(recordingPrefsListeners).toEqual([]);
 		expect(selectedSourceListeners).toEqual([]);
 	});
+
+	describe("recordings folder", () => {
+		const DEFAULT_DIR = "C:\\Users\\me\\AppData\\Roaming\\openscreen\\recordings";
+		const CUSTOM_DIR = "D:\\Takes";
+
+		function stubRecordingsDir(initial: { path: string; isDefault: boolean }) {
+			stubRecordingPrefs({ micEnabled: false });
+			let current = initial;
+			const api = {
+				getRecordingsDir: vi.fn(async () => current),
+				chooseRecordingsDir: vi.fn(async (): Promise<FolderChoice> => {
+					current = { path: CUSTOM_DIR, isDefault: false };
+					return { success: true, path: CUSTOM_DIR };
+				}),
+				resetRecordingsDir: vi.fn(async (): Promise<FolderReset> => {
+					current = { path: DEFAULT_DIR, isDefault: true };
+					return { success: true, path: DEFAULT_DIR };
+				}),
+			};
+			Object.assign(window.electronAPI as object, api);
+			return api;
+		}
+
+		it("names the folder, with its full path on hover, and offers no reset on the default", async () => {
+			stubRecordingsDir({ path: DEFAULT_DIR, isDefault: true });
+			renderRecStage();
+
+			const button = await screen.findByRole("button", { name: "recordings" });
+			expect(button).toHaveAttribute("title", DEFAULT_DIR);
+			expect(screen.queryByRole("button", { name: "rec.resetRecordingsFolder" })).toBeNull();
+		});
+
+		it("switches to the folder picked in the native picker, then back to the default", async () => {
+			const api = stubRecordingsDir({ path: DEFAULT_DIR, isDefault: true });
+			renderRecStage();
+
+			fireEvent.click(await screen.findByRole("button", { name: "recordings" }));
+			const picked = await screen.findByRole("button", { name: "Takes" });
+			expect(api.chooseRecordingsDir).toHaveBeenCalledOnce();
+			expect(picked).toHaveAttribute("title", CUSTOM_DIR);
+
+			fireEvent.click(screen.getByRole("button", { name: "rec.resetRecordingsFolder" }));
+			await screen.findByRole("button", { name: "recordings" });
+			expect(api.resetRecordingsDir).toHaveBeenCalledOnce();
+			expect(screen.queryByRole("button", { name: "rec.resetRecordingsFolder" })).toBeNull();
+		});
+
+		it("says nothing when the picker is cancelled, and says so when the switch fails", async () => {
+			const api = stubRecordingsDir({ path: CUSTOM_DIR, isDefault: false });
+			api.chooseRecordingsDir.mockResolvedValueOnce({ success: false, canceled: true });
+			api.resetRecordingsDir.mockResolvedValueOnce({ success: false });
+			renderRecStage();
+
+			fireEvent.click(await screen.findByRole("button", { name: "Takes" }));
+			await waitFor(() => expect(api.chooseRecordingsDir).toHaveBeenCalled());
+			expect(toast.error).not.toHaveBeenCalled();
+
+			fireEvent.click(screen.getByRole("button", { name: "rec.resetRecordingsFolder" }));
+			await waitFor(() => expect(toast.error).toHaveBeenCalledWith("rec.recordingsFolderFailed"));
+			expect(screen.getByRole("button", { name: "Takes" })).toBeInTheDocument();
+		});
+
+		it("leaves the row out when there is no main process to ask", async () => {
+			stubRecordingPrefs({ micEnabled: false });
+			renderRecStage();
+
+			await screen.findByText("rec.systemAudio");
+			expect(screen.queryByText("rec.recordingsFolder")).toBeNull();
+		});
+	});
 });
 
 describe("RecStage names and tooltips", () => {
@@ -627,6 +826,8 @@ describe("RecStage names and tooltips", () => {
 		await screen.findByText("rec.hideDesktopIcons");
 		for (const row of ["rec.systemAudio", "rec.editableCursor", "rec.hideDesktopIcons"]) {
 			const control = pill(row);
+			// A keyboard focus: one the mouse gave opens no tooltip.
+			fireEvent.keyDown(window, { key: "Tab" });
 			act(() => control.focus());
 			await screen.findByRole("tooltip");
 			expect(

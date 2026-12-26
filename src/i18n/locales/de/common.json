@@ -1,6 +1,7 @@
 {
 	"actions": {
 		"cancel": "Abbrechen",
+		"tryAgain": "Erneut versuchen",
 		"save": "Speichern",
 		"delete": "Löschen",
 		"close": "Schließen",
@@ -9,10 +10,9 @@
 		"done": "Fertig",
 		"open": "Öffnen",
 		"checkForUpdates": "Nach Updates suchen",
-		"updateSettings": "Update-Einstellungen",
-		"updateModeNotify": "Benachrichtigen, wenn ein Update verfügbar ist",
-		"updateModeDownload": "Updates automatisch herunterladen",
-		"updateModeDownloadAndInstall": "Updates automatisch herunterladen und installieren",
+		"update": "Aktualisieren",
+		"updateTo": "Auf {{version}} aktualisieren",
+		"usagePing": "Anonyme Nutzungszählung senden",
 		"viewRelease": "Release ansehen",
 		"downloadUpdate": "Update herunterladen",
 		"restartNow": "Jetzt neu starten",
@@ -55,11 +55,13 @@
 		"available": "OpenScreen {{latestVersion}} ist verfügbar. Du verwendest {{currentVersion}}.",
 		"current": "OpenScreen ist auf dem neuesten Stand ({{currentVersion}}).",
 		"readyToInstall": "OpenScreen {{latestVersion}} wurde heruntergeladen. Starte neu, um die Installation abzuschließen.",
-		"downloaded": "OpenScreen {{latestVersion}} wurde heruntergeladen.",
 		"blockedRecording": "Beende deine Aufnahme, bevor du das Update installierst.",
 		"blockedLocation": "Verschiebe OpenScreen in deinen Programme-Ordner, bevor du aktualisierst.",
 		"failed": "Nach Updates konnte nicht gesucht werden.",
 		"downloadFailed": "Das Update konnte nicht heruntergeladen werden."
+	},
+	"usagePing": {
+		"notSaved": "OpenScreen konnte diese Auswahl nicht speichern, sie bleibt unverändert."
 	},
 	"units": {
 		"pixelsPerSecond": "{{value}} px/s",
@@ -74,5 +76,9 @@
 		"screen": "Bildschirm",
 		"virtual": "Virtueller Bildschirm",
 		"unknown": "Bildschirmaufnahme"
+	},
+	"presenterOverlay": {
+		"interruptedTitle": "Die Kameraaufnahme ist möglicherweise unvollständig",
+		"interruptedDescription": "Die Moderatorenmaske hat die Kamera möglicherweise unterbrochen. Deaktiviere sie und nimm erneut auf."
 	}
 }

@@ -30,14 +30,29 @@
 //!   the SAME clip walk the MP4 exporter uses, so clip iteration, speed
 //!   segments and output-time decoder advancement have exactly one
 //!   definition. Per output frame the walk composes, then this module does
-//!   `Compositor::readback_direct` → palette → optional fused
-//!   Floyd-Steinberg → `GifWriter::write_frame`. Reports the same `GifStats`
-//!   shape the MP4 `pipeline::Stats` returns.
+//!   `Compositor::readback_direct` → palette on the export thread, hands the
+//!   frame to a `FrameEncoder` worker for the mapping (optional fused
+//!   Floyd-Steinberg) and LZW, and writes the results back in order with
+//!   `GifWriter::write_frame`. Reports the same `GifStats` shape the MP4
+//!   `pipeline::Stats` returns.
 //!
 //!   It previously ran its own loop over the live-preview `Player`, stepping
 //!   one SOURCE frame per OUTPUT frame — which made a 30 s/60 fps recording
 //!   export as 6 s of content stretched over 30 s, and could not decode files
 //!   the MP4 path handled. `tests/export_timing.rs` pins the behaviour.
+//! - Frame differencing. After the first frame, a frame is only the rectangle
+//!   around the pixels that moved past `UNCHANGED_TOLERANCE` since they were
+//!   last drawn (`take_change`), with the others in it set to
+//!   `TRANSPARENT_INDEX`, so what the screen already shows stays. With the
+//!   dither on, a change is redrawn by whole `DITHER_TILE` tiles, so error
+//!   diffusion only runs across pixels drawn together. A frame where
+//!   nothing moved is not written: its delay goes to the image before it. The
+//!   palette is rebuilt on its schedule and as soon as most of the picture moves
+//!   (a cut, a zoom); one that changed redraws the whole frame, so nothing an
+//!   older palette drew stays on screen.
+//!   Without this, every frame was written whole, and the dither turned any
+//!   change, a ticking clock or the pointer, into noise across the rest of the
+//!   frame: 57 MB for a 17 s demo at 720p, 5.3 MB with it.
 //! - `GifWriter` — GIF89a format writer: header, optional Netscape 2.0
 //!   loop extension, per-frame Graphics Control Extension + Image
 //!   Descriptor + LZW image data, trailer. Pure std `Write`.
@@ -51,10 +66,9 @@
 //!   we ship (≤ 480p) and good enough for screen content; the
 //!   requantize-every-30-frames cadence trades a small per-frame
 //!   color drift for keeping the palette adapted to the timeline.
-//! - `map_to_indices` — brute-force nearest-color search. The hot loop
-//!   is 4 reads + 3 muls + 2 adds + 1 compare per pixel, small enough
-//!   for the compiler to autovectorize; a NeuQuant network lookup
-//!   would be slower at 256 colors and isn't worth its complexity.
+//! - `map_to_indices` — exact nearest-color search over the palette
+//!   sorted by red (`SortedPalette`), which prunes most of the 256
+//!   entries per pixel.
 //! - `map_to_indices_dithered` — the same search with Floyd-Steinberg
 //!   error diffusion fused into it (alpha left as the readback emitted
 //!   it), two row-buffers so the working set is O(width) per row. Fused
@@ -74,14 +88,15 @@
 use crate::compositor::Compositor;
 use crate::config::Cfg;
 use crate::d3d::Gpu;
-use crate::gif_export_control::{with_gif_output, GifExportControl};
+use crate::export_control::{with_staged_output, ExportControl};
 use crate::pipeline::{ClipSource, Decoder};
 use crate::timeline_walk::walk_composited_timeline;
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 /// Default output width/height. GIF is 8-bit indexed; smaller frames look
@@ -108,6 +123,119 @@ const PALETTE_REQUANTIZE_EVERY: u64 = 30;
 /// recordings and the cost difference is tiny.
 const PALETTE_COLORS: usize = 256;
 
+/// The palette entry kept for "unchanged since the last frame". It repeats
+/// entry 0, and a tie in the nearest-colour search goes to the lower index, so
+/// no pixel is ever mapped to it: it only appears where a frame lets the
+/// previous one show through.
+const TRANSPARENT_INDEX: u8 = (PALETTE_COLORS - 1) as u8;
+
+/// The part of the frame a GIF image covers, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rect {
+	left: u32,
+	top: u32,
+	width: u32,
+	height: u32,
+}
+
+impl Rect {
+	fn full(width: u32, height: u32) -> Self {
+		Rect { left: 0, top: 0, width, height }
+	}
+}
+
+/// How far a channel may move and still count as unchanged. A still picture
+/// comes out of decoding, scaling and the compositor's anti-aliased edges with
+/// up to ±3 of noise from one frame to the next (measured on an H.264 export and
+/// on the export test fixture). Compared exactly, every frame of a still stretch
+/// "changed" and was redrawn.
+const UNCHANGED_TOLERANCE: u8 = 4;
+
+/// Whether an RGBA pixel moved past `UNCHANGED_TOLERANCE` on any colour channel.
+fn moved(drawn: &[u8], now: &[u8]) -> bool {
+	(0..3).any(|c| drawn[c].abs_diff(now[c]) > UNCHANGED_TOLERANCE)
+}
+
+/// With the dither on, a change is redrawn by whole tiles this many pixels a
+/// side. Error diffusion hands each pixel's error to its neighbours: a pixel
+/// redrawn among ones left as they were would round on its own, against
+/// neighbours the screen does not show, and a dithered area would drift. A
+/// whole tile is dithered together; a tile left as it was neither takes nor
+/// passes on any error.
+const DITHER_TILE: usize = 8;
+
+/// What a frame redraws: the rectangle around the pixels that moved, for each
+/// pixel in it whether to draw it (row by row) or let the GIF screen show what
+/// is already there, and how many pixels moved.
+struct Change {
+	rect: Rect,
+	draw: Vec<bool>,
+	moved: usize,
+}
+
+/// The change from `canvas` to `frame`, both RGBA `width`×`height`, or `None`
+/// when nothing moved. It redraws by `tile`×`tile` blocks: whole blocks around
+/// what moved, or, with 1, the moved pixels alone. `canvas` holds each pixel as
+/// it was last drawn, not the previous frame, so a slow drift is redrawn once it
+/// has moved past the tolerance and the picture never strays further than that.
+/// The pixels drawn take their new value in it.
+fn take_change(
+	canvas: &mut [u8],
+	frame: &[u8],
+	width: u32,
+	height: u32,
+	tile: usize,
+) -> Option<Change> {
+	let (w, h) = (width as usize, height as usize);
+	debug_assert!(canvas.len() == w * h * 4 && frame.len() == canvas.len());
+	let px = |i: usize| i * 4..i * 4 + 4;
+	let tiles_across = w.div_ceil(tile);
+	let tile_of = |x: usize, y: usize| (y / tile) * tiles_across + x / tile;
+	let mut dirty = vec![false; tiles_across * h.div_ceil(tile)];
+	let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+	let mut count = 0;
+	for y in 0..h {
+		for x in 0..w {
+			if moved(&canvas[px(y * w + x)], &frame[px(y * w + x)]) {
+				dirty[tile_of(x, y)] = true;
+				count += 1;
+				(left, right) = (left.min(x / tile * tile), right.max((x / tile + 1) * tile));
+				(top, bottom) = (top.min(y / tile * tile), bottom.max((y / tile + 1) * tile));
+			}
+		}
+	}
+	if count == 0 {
+		return None;
+	}
+	let (right, bottom) = (right.min(w), bottom.min(h));
+	let mut draw = Vec::with_capacity((right - left) * (bottom - top));
+	for y in top..bottom {
+		for x in left..right {
+			let redraw = dirty[tile_of(x, y)];
+			if redraw {
+				canvas[px(y * w + x)].copy_from_slice(&frame[px(y * w + x)]);
+			}
+			draw.push(redraw);
+		}
+	}
+	let rect = Rect {
+		left: left as u32,
+		top: top as u32,
+		width: (right - left) as u32,
+		height: (bottom - top) as u32,
+	};
+	Some(Change { rect, draw, moved: count })
+}
+
+/// The palette for `rgba`: 255 colours by median cut, then `TRANSPARENT_INDEX`.
+fn build_palette(rgba: &[u8]) -> Vec<u8> {
+	let colours = (PALETTE_COLORS - 1) * 3;
+	let mut palette = vec![0u8; PALETTE_COLORS * 3];
+	build_palette_median_cut(rgba, PALETTE_COLORS - 1, &mut palette[..colours]);
+	palette.copy_within(0..3, colours);
+	palette
+}
+
 /// Wall-time / size / fps summary for a GIF export, shaped like
 /// `pipeline::Stats` so the bench and the napi binding can pass it
 /// through without a second struct.
@@ -130,8 +258,8 @@ pub struct GifExportParams {
 	pub width: Option<u32>,
 	pub height: Option<u32>,
 	pub fps: Option<u32>,
-	/// `None` or `0` → infinite loop (the historical GIF default).
-	/// Otherwise finite count.
+	/// How many times the animation plays: `None` or `0` → forever (the
+	/// historical GIF default), `1` → once, `n` → n times.
 	pub loop_count: Option<u16>,
 	/// Floyd-Steinberg dithering at quantization. Default ON: the median
 	/// cut spreads its 256 entries over the whole frame, so a gradient
@@ -154,6 +282,18 @@ impl Default for GifExportParams {
 	}
 }
 
+/// The count to write in the Netscape 2.0 loop block for `loop_count` plays,
+/// or `None` for no block. Viewers read the block's count as repeats after
+/// the first play (Chromium, Firefox, ffmpeg's `-loop`), and 0 as forever, so
+/// a GIF that plays once must carry no block at all: a count of 1 plays twice.
+fn netscape_repeats(loop_count: Option<u16>) -> Option<u16> {
+	match loop_count {
+		None | Some(0) => Some(0),
+		Some(1) => None,
+		Some(plays) => Some(plays - 1),
+	}
+}
+
 /// Drive a multiclip GIF export end-to-end.
 ///
 /// Deliberately the same shape as `pipeline::run_composited_multi`, and
@@ -173,7 +313,7 @@ pub fn export_gif(
 	params: &GifExportParams,
 	progress: &mut dyn FnMut(u64),
 ) -> Result<GifStats> {
-    export_gif_cancellable(clips, out_path, gpu, comp, cfg, params, progress, &GifExportControl::default())
+    export_gif_cancellable(clips, out_path, gpu, comp, cfg, params, progress, &ExportControl::default())
 }
 
 pub fn export_gif_cancellable(
@@ -184,9 +324,9 @@ pub fn export_gif_cancellable(
     cfg: &Cfg,
     params: &GifExportParams,
     progress: &mut dyn FnMut(u64),
-    control: &GifExportControl,
+    control: &ExportControl,
 ) -> Result<GifStats> {
-    with_gif_output(out_path, control, |file, staging_path| {
+    with_staged_output(out_path, control, |file, staging_path| {
         export_gif_inner(clips, staging_path, file, gpu, comp, cfg, params, progress, control)
     })
 }
@@ -200,7 +340,7 @@ fn export_gif_inner(
 	cfg: &Cfg,
 	params: &GifExportParams,
 	progress: &mut dyn FnMut(u64),
-	control: &GifExportControl,
+	control: &ExportControl,
 ) -> Result<GifStats> {
 	control.check()?;
 	if clips.is_empty() {
@@ -227,32 +367,21 @@ fn export_gif_inner(
 	// delays actually written is kept for `video_duration_s`.
 	let mut total_delay_cs: u64 = 0;
 
-	// Pre-allocate the per-frame index buffer. Reused across
-	// frames so we don't hit the allocator in the hot loop.
-	let mut indices: Vec<u8> = vec![0u8; (width as usize) * (height as usize)];
-	// Optional dither error buffer (one signed channel per
-	// pixel per channel, 3 channels per pixel, 2 rows of state
-	// for the FS pass). Allocated once; only touched when
-	// `dither` is true.
-	let mut err_cur: Vec<f32> = vec![0.0f32; (width as usize) * 3];
-	let mut err_next: Vec<f32> = vec![0.0f32; (width as usize) * 3];
-	// Cached palette: rebuilt on a schedule
-	// (`PALETTE_REQUANTIZE_EVERY`).
-	let mut palette_rgb: Vec<u8> = vec![0u8; PALETTE_COLORS * 3];
+	// Cached palette, shared with the workers mapping the frames that use it,
+	// and the frame it was last built on.
+	let mut palette_rgb: Arc<Vec<u8>> = Arc::new(vec![0u8; PALETTE_COLORS * 3]);
+	let mut palette_at: u64 = 0;
+	// Each pixel as it was last drawn, which the next frame is compared with.
+	let mut canvas: Option<Vec<u8>> = None;
 
 	let t0 = Instant::now();
 	let scene = comp.scene_snapshot();
 	let frames = {
 		let mut gw = GifWriter::new(&mut writer, width as u16, height as u16)?;
 		gw.write_header()?;
-		// Netscape 2.0 application extension drives the loop count.
-		// 0 = infinite; some viewers also treat 0 as infinite, so we
-		// keep that as the "default".
-		let loops = match params.loop_count {
-			None | Some(0) => 0u16,
-			Some(n) => n,
-		};
-		gw.write_netscape_loop(loops)?;
+		if let Some(repeats) = netscape_repeats(params.loop_count) {
+			gw.write_netscape_loop(repeats)?;
+		}
 
 		let mut screen_decs: HashMap<String, Decoder> = HashMap::new();
 		let mut webcam_decs: HashMap<String, Decoder> = HashMap::new();
@@ -260,63 +389,151 @@ fn export_gif_inner(
 			Decoder::open_for_export(&clips[0].screen, gpu)?
 		});
 
-		let frames = unsafe {
-			walk_composited_timeline(
-				clips,
-				gpu,
-				comp,
-				cfg,
-				fps as i32,
-				&scene,
-				&mut screen_decs,
-				&mut webcam_decs,
-				&mut |frame_index| {
-					control.check()?;
-					// CPU readback of the staged RT (RGBA8 tightly-packed,
-					// `width * height * 4` bytes). The dominant per-frame cost,
-					// and the reason GIF can't use the MP4 zero-copy sink.
-					let (rw, rh, rgba) = comp
-						.readback_direct()
-						.map_err(|e| anyhow!("export_gif: readback @ frame {frame_index}: {e:#}"))?;
-					debug_assert_eq!(rw, width);
-					debug_assert_eq!(rh, height);
-
-					// Refresh the palette on a schedule. Building the histogram
-					// and running median-cut is O(unique colors) — fast enough at
-					// 480p on our 30-frame cadence.
-					if frame_index % PALETTE_REQUANTIZE_EVERY == 0 {
-						build_palette_median_cut(&rgba, PALETTE_COLORS, &mut palette_rgb);
+		// Mapping and LZW are over 90 % of a frame's time and need nothing but
+		// the frame and its palette, so they run on a pool, one frame per
+		// worker. This thread decodes, composes, reads back, builds the
+		// palette, and writes the encoded frames back in order.
+		let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+		let (job_tx, job_rx) = mpsc::sync_channel::<FrameJob>(workers);
+		let job_rx = Mutex::new(job_rx);
+		let frames = std::thread::scope(|scope| -> Result<u64> {
+			let (done_tx, done_rx) = mpsc::channel::<EncodedFrame>();
+			for _ in 0..workers {
+				let (job_rx, done_tx) = (&job_rx, done_tx.clone());
+				scope.spawn(move || {
+					let mut enc = FrameEncoder::new(width, height, dither);
+					loop {
+						// Bound first: a guard in a `while let` scrutinee would be
+						// held through `encode` and serialise the pool. `recv`
+						// fails once the walk is over and the sender dropped.
+						let Ok(job) = job_rx.lock().unwrap().recv() else { break };
+						if done_tx.send(enc.encode(job)).is_err() {
+							break;
+						}
 					}
+				});
+			}
+			drop(done_tx);
 
-					// Quantize (with optional dithering). The dither pass diffuses
-					// the error against the CHOSEN PALETTE ENTRY, so it has to run
-					// fused with the index mapping — see `map_to_indices_dithered`.
-					if dither {
-						map_to_indices_dithered(
-							&palette_rgb,
-							&rgba,
-							width,
-							height,
-							&mut err_cur,
-							&mut err_next,
-							&mut indices,
-						);
-					} else {
-						map_to_indices(&palette_rgb, &rgba, &mut indices);
-					}
-
-					// Per-frame palette (GIF local palette, written by `write_frame`).
-					control.check()?;
-					let delay_cs = frame_delay_cs(frame_index as u64, fps);
+			// Frames come back out of order; write each once its turn comes.
+			let mut pending: BTreeMap<u64, EncodedFrame> = BTreeMap::new();
+			let in_flight_max = 2 * workers as u64;
+			let mut written: u64 = 0;
+			let mut hold = DelayHold::default();
+			// Takes what is next in line, returns how many frames are taken. An image
+			// is written once the frames after it that changed nothing have added
+			// their delays to its own.
+			let mut write_ready = |pending: &mut BTreeMap<u64, EncodedFrame>| -> Result<u64> {
+				while let Some(f) = pending.remove(&written) {
+					let delay_cs = frame_delay_cs(written, fps);
 					total_delay_cs += delay_cs as u64;
-					gw.write_frame(&indices, &palette_rgb, delay_cs, fps)?;
-					progress(frame_index + 1);
-					Ok(())
-				},
-				// GIF has no audio track, so clip boundaries need no work.
-				&mut |_, _, _, _| control.check(),
-			)?
-		};
+					if let Some((image, delay)) = hold.push(f.image, delay_cs) {
+						gw.write_frame(&image, delay)?;
+					}
+					written += 1;
+					progress(written);
+				}
+				Ok(written)
+			};
+
+			let frames = unsafe {
+				walk_composited_timeline(
+					clips,
+					gpu,
+					comp,
+					cfg,
+					fps as i32,
+					&scene,
+					&mut screen_decs,
+					&mut webcam_decs,
+					&mut |frame_index| {
+						control.check()?;
+						// CPU readback of the staged RT (RGBA8 tightly-packed,
+						// `width * height * 4` bytes), and the reason GIF can't
+						// use the MP4 zero-copy sink.
+						let (rw, rh, rgba) = comp.readback_direct().map_err(|e| {
+							anyhow!("export_gif: readback @ frame {frame_index}: {e:#}")
+						})?;
+						debug_assert_eq!(rw, width);
+						debug_assert_eq!(rh, height);
+
+						// What this frame redraws: what moved since it was last drawn.
+						// Dithered, by whole tiles (`DITHER_TILE`); plain, by the pixel.
+						let tile = if dither { DITHER_TILE } else { 1 };
+						let change = canvas
+							.as_mut()
+							.and_then(|canvas| take_change(canvas, &rgba, width, height, tile));
+						let moved = change.as_ref().map_or(0, |c| c.moved);
+						let mut redraw = change.map(|Change { rect, draw, .. }| (rect, Some(draw)));
+						// The palette is rebuilt on a schedule, and at once when most of
+						// the picture moved (a cut, a zoom): a new picture mapped to the
+						// old one's palette gets the wrong colours. A palette that changed
+						// redraws the whole frame, opaque, or what an older one drew would
+						// stay on screen wherever the picture then stands still. Building
+						// it is O(unique colors), cheap next to the mapping.
+						if canvas.is_none()
+							|| frame_index - palette_at >= PALETTE_REQUANTIZE_EVERY
+							|| moved * 2 >= (width * height) as usize
+						{
+							palette_at = frame_index;
+							let palette = build_palette(&rgba);
+							if canvas.is_none() || palette != *palette_rgb {
+								palette_rgb = Arc::new(palette);
+								match canvas.as_mut() {
+									Some(canvas) => canvas.copy_from_slice(&rgba),
+									None => canvas = Some(rgba.clone()),
+								}
+								redraw = Some((Rect::full(width, height), None));
+							}
+						}
+						// Bound what is submitted but not yet written: behind one slow
+						// frame the rest would pile up in `pending`, each holding its
+						// encoded buffer. The frame that blocks the window is already
+						// submitted, so waiting on `done_rx` always makes progress.
+						while frame_index - write_ready(&mut pending)? >= in_flight_max {
+							let f = done_rx
+								.recv()
+								.map_err(|_| anyhow!("export_gif: encoder worker died"))?;
+							pending.insert(f.index, f);
+						}
+						match redraw {
+							// Nothing moved: no image, only the frame's delay.
+							None => {
+								pending.insert(frame_index, EncodedFrame { index: frame_index, image: None });
+							}
+							Some((rect, draw)) => {
+								let job = FrameJob {
+									index: frame_index,
+									rgba,
+									rect,
+									draw,
+									palette_rgb: palette_rgb.clone(),
+								};
+								job_tx
+									.send(job)
+									.map_err(|_| anyhow!("export_gif: encoder worker died"))?;
+							}
+						}
+						for f in done_rx.try_iter() {
+							pending.insert(f.index, f);
+						}
+						write_ready(&mut pending).map(|_| ())
+					},
+					// GIF has no audio track, so clip boundaries need no work.
+					&mut |_, _, _, _| control.check(),
+				)?
+			};
+			drop(job_tx);
+			while write_ready(&mut pending)? < frames {
+				control.check()?;
+				let f = done_rx.recv().map_err(|_| anyhow!("export_gif: encoder worker died"))?;
+				pending.insert(f.index, f);
+			}
+			if let Some((image, delay)) = hold.finish() {
+				gw.write_frame(&image, delay)?;
+			}
+			Ok(frames)
+		})?;
 
 		control.check()?;
 		gw.finish()?;
@@ -336,6 +553,148 @@ fn export_gif_inner(
 	Ok(GifStats { frames, wall_s, fps: fps_actual, video_duration_s, file_bytes })
 }
 
+/// One frame for an encoder worker: its pixels, the rectangle it redraws, and
+/// the palette to map it to.
+struct FrameJob {
+	index: u64,
+	rgba: Vec<u8>,
+	rect: Rect,
+	/// Which pixels of `rect` to draw, row by row; the rest are left
+	/// transparent. `None` for the first frame, drawn whole and opaque.
+	draw: Option<Vec<bool>>,
+	palette_rgb: Arc<Vec<u8>>,
+}
+
+/// A frame in output order: the image it draws, or `None` when it changed nothing.
+struct EncodedFrame {
+	index: u64,
+	image: Option<EncodedImage>,
+}
+
+/// One GIF image: its indices, LZW-encoded, its palette, and where it sits.
+struct EncodedImage {
+	lzw: Vec<u8>,
+	palette_rgb: Arc<Vec<u8>>,
+	rect: Rect,
+	/// Whether `TRANSPARENT_INDEX` marks pixels the previous frame shows through.
+	transparent: bool,
+}
+
+impl EncodedImage {
+	/// One transparent pixel in the corner: it changes nothing on screen, and
+	/// only carries a delay.
+	fn unchanged(palette_rgb: Arc<Vec<u8>>) -> Self {
+		let mut lzw = Vec::new();
+		lzw_compress(&[TRANSPARENT_INDEX], 8, &mut lzw);
+		EncodedImage { lzw, palette_rgb, rect: Rect::full(1, 1), transparent: true }
+	}
+}
+
+/// Holds the last image until the frames after it that changed nothing have
+/// added their delays to its own: a still stretch is one image, not many.
+#[derive(Default)]
+struct DelayHold(Option<(EncodedImage, u16)>);
+
+impl DelayHold {
+	/// Takes the next frame in output order, with its delay; returns the image
+	/// before it once that one's delay is complete.
+	fn push(&mut self, image: Option<EncodedImage>, delay_cs: u16) -> Option<(EncodedImage, u16)> {
+		let Some(image) = image else {
+			let (held, delay) = self.0.as_mut()?;
+			match delay.checked_add(delay_cs) {
+				Some(sum) => {
+					*delay = sum;
+					return None;
+				}
+				// A GIF delay tops out at 655.35 s: past it, the held image goes
+				// out with what it has, and a pixel that changes nothing carries
+				// the rest of the stretch.
+				None => {
+					let carrier = EncodedImage::unchanged(held.palette_rgb.clone());
+					return self.0.replace((carrier, delay_cs));
+				}
+			}
+		};
+		self.0.replace((image, delay_cs))
+	}
+
+	/// The last image, with every delay it gathered.
+	fn finish(self) -> Option<(EncodedImage, u16)> {
+		self.0
+	}
+}
+
+/// A worker's scratch buffers, reused across the frames it encodes.
+struct FrameEncoder {
+	width: u32,
+	dither: bool,
+	/// The changed rectangle's pixels, contiguous.
+	rect_rgba: Vec<u8>,
+	indices: Vec<u8>,
+	// Two rows of Floyd-Steinberg error, 3 channels per pixel.
+	err_cur: Vec<f32>,
+	err_next: Vec<f32>,
+}
+
+impl FrameEncoder {
+	fn new(width: u32, height: u32, dither: bool) -> Self {
+		let w = width as usize;
+		FrameEncoder {
+			width,
+			dither,
+			rect_rgba: Vec::with_capacity(w * height as usize * 4),
+			indices: vec![0u8; w * height as usize],
+			err_cur: vec![0.0f32; w * 3],
+			err_next: vec![0.0f32; w * 3],
+		}
+	}
+
+	fn encode(&mut self, job: FrameJob) -> EncodedFrame {
+		let Rect { left, top, width, height } = job.rect;
+		let (stride, x0, y0) = (self.width as usize, left as usize, top as usize);
+		let (w, h) = (width as usize, height as usize);
+		self.rect_rgba.clear();
+		for y in y0..y0 + h {
+			let start = (y * stride + x0) * 4;
+			self.rect_rgba.extend_from_slice(&job.rgba[start..start + w * 4]);
+		}
+		let indices = &mut self.indices[..w * h];
+		// The dither pass diffuses the error against the CHOSEN palette
+		// entry, so it runs fused with the mapping — see
+		// `map_to_indices_dithered`. What is not drawn takes no part in it.
+		if self.dither {
+			map_to_indices_dithered(
+				&job.palette_rgb,
+				&self.rect_rgba,
+				width,
+				height,
+				&mut self.err_cur[..w * 3],
+				&mut self.err_next[..w * 3],
+				indices,
+				job.draw.as_deref(),
+			);
+		} else {
+			map_to_indices(&job.palette_rgb, &self.rect_rgba, indices);
+		}
+		// In the rectangle, what did not move shows what the screen already has.
+		if let Some(draw) = &job.draw {
+			for (index, &drawn) in indices.iter_mut().zip(draw) {
+				if !drawn {
+					*index = TRANSPARENT_INDEX;
+				}
+			}
+		}
+		let mut lzw = Vec::new();
+		lzw_compress(indices, 8, &mut lzw);
+		let image = EncodedImage {
+			lzw,
+			palette_rgb: job.palette_rgb,
+			rect: job.rect,
+			transparent: job.draw.is_some(),
+		};
+		EncodedFrame { index: job.index, image: Some(image) }
+	}
+}
 
 // =====================================================================
 // GIF89a format writer (pure std::io::Write).
@@ -404,55 +763,45 @@ impl<W: Write> GifWriter<W> {
 		Ok(())
 	}
 
-	/// Write one animated frame: Graphics Control Extension (delay
-	/// only — no transparency, no disposal), Image Descriptor, local
-	/// color table, LZW-compressed index stream.
-	fn write_frame(
-		&mut self,
-		indices: &[u8],
-		palette_rgb: &[u8],
-		delay_cs: u16,
-		_fps: u32,
-	) -> Result<()> {
-		debug_assert_eq!(indices.len(), (self.width as usize) * (self.height as usize));
-		debug_assert_eq!(palette_rgb.len(), PALETTE_COLORS * 3);
+	/// Write one image: Graphics Control Extension (delay, disposal,
+	/// transparency), Image Descriptor placing it on the logical screen,
+	/// local color table, and its indices as `lzw_compress` encodes them
+	/// with a minimum code size of 8.
+	fn write_frame(&mut self, image: &EncodedImage, delay_cs: u16) -> Result<()> {
+		debug_assert_eq!(image.palette_rgb.len(), PALETTE_COLORS * 3);
+		let Rect { left, top, width, height } = image.rect;
+		debug_assert!(left + width <= self.width as u32 && top + height <= self.height as u32);
 
-		// Graphics Control Extension: delay only. The disposal
-		// method is "leave in place" (0) and the transparent flag
-		// is off, so a frame with overlapping dimensions is
-		// composited on top of the previous frame.
+		// Graphics Control Extension. Disposal is "do not dispose", so the
+		// next image draws over this one: what a later frame leaves
+		// transparent, or outside its rectangle, still shows this frame.
 		self.w.write_all(&[0x21, 0xF9, 0x04])?;
-		// Packed: 3 reserved (0) | 3 disposal (0 = leave in
-		// place) | 1 user input (0) | 1 transparent (0). 0x00
-		// throughout.
-		self.w.write_all(&[0x00])?;
+		// Packed: 3 reserved (0) | 3 disposal (1 = do not dispose) |
+		// 1 user input (0) | 1 transparent flag.
+		self.w.write_all(&[0b000_001_0_0 | image.transparent as u8])?;
 		self.w.write_all(&delay_cs.to_le_bytes())?;
-		// Transparent color index (unused — `0` is the conventional
-		// "no transparency" sentinel).
-		self.w.write_all(&[0x00])?;
+		// Transparent color index, read only when the flag is set.
+		self.w.write_all(&[if image.transparent { TRANSPARENT_INDEX } else { 0 }])?;
 		// Block terminator.
 		self.w.write_all(&[0x00])?;
 
 		// Image Descriptor.
 		self.w.write_all(&[0x2C])?;
-		self.w.write_all(&0u16.to_le_bytes())?; // left
-		self.w.write_all(&0u16.to_le_bytes())?; // top
-		self.w.write_all(&self.width.to_le_bytes())?;
-		self.w.write_all(&self.height.to_le_bytes())?;
+		for value in [left, top, width, height] {
+			self.w.write_all(&(value as u16).to_le_bytes())?;
+		}
 		// Packed: LCT flag (bit 7) = 1, interlace (bit 6) = 0,
 		// sort (bit 5) = 0, reserved (bits 3-4) = 0, LCT size
 		// (bits 0-2) = 7 (i.e. 2^(7+1) = 256 entries).
 		self.w.write_all(&[0b1_0_0_00_111])?;
 		// Local color table.
-		self.w.write_all(palette_rgb)?;
+		self.w.write_all(&image.palette_rgb)?;
 
 		// LZW image data: `LZW minimum code size` byte, then
 		// sub-blocks of compressed bytes, then a 0x00 terminator.
 		// LZW min code size is 8 for a 256-color palette.
 		self.w.write_all(&[8])?;
-		let mut compressed: Vec<u8> = Vec::new();
-		lzw_compress(indices, 8, &mut compressed);
-		write_sub_blocks(&mut self.w, &compressed)?;
+		write_sub_blocks(&mut self.w, &image.lzw)?;
 		self.w.write_all(&[0x00])?; // image data terminator
 		Ok(())
 	}
@@ -669,7 +1018,13 @@ fn build_palette_median_cut(rgba: &[u8], num_colors: usize, out_palette: &mut [u
 	// frames is the only call site, and the cost (one allocation +
 	// one memcpy from the hashmap) is well under a millisecond at
 	// 480p.
-	let entries: Vec<([u8; 3], u32)> = histogram.into_iter().collect();
+	//
+	// Sorted, because a `HashMap` iterates in a per-process random
+	// order and the axis sorts below are stable: equal channel values
+	// kept that order, so the same frame got a different palette on
+	// every run and no two exports were byte-identical.
+	let mut entries: Vec<([u8; 3], u32)> = histogram.into_iter().collect();
+	entries.sort_unstable();
 
 	// 2. Repeatedly split the bucket with the longest channel
 	//    range until we have `num_colors` buckets. The split is
@@ -828,66 +1183,109 @@ fn channel_range(bucket: &[([u8; 3], u32)], channel: usize) -> u32 {
 // Nearest-color index mapping.
 // =====================================================================
 //
-// Brute-force squared-distance search over 256 palette entries per
-// pixel. The inner loop is `4 reads + 3 muls + 2 adds + 1 compare`
-// per (pixel × palette entry) — small enough that the compiler
-// autovectorizes the pixel loop on x86-64 (the `pow(2)` distance
-// rule is fine because we only compare, not sort by it). A
-// NeuQuant-network lookup would walk a per-frame tree (≈ 512-node
-// path per pixel), which is **slower** than 256 brute-force
-// comparisons on modern CPUs with wide SIMD.
-//
-// Cost on the 854×480 fixture (410 k pixels × 256 entries) is
-// ~100 M simple integer ops, well under one frame on a recent
-// CPU. If it ever shows up on the bench, the right fix is
-// `std::simd` or a hand-written AVX2 inner loop — both in this
-// file, no new deps.
+// Exact nearest palette entry by squared distance, through
+// `SortedPalette`.
 
 fn map_to_indices(palette_rgb: &[u8], rgba: &[u8], indices: &mut [u8]) {
 	let npix = indices.len();
 	debug_assert_eq!(rgba.len(), npix * 4);
 	debug_assert_eq!(palette_rgb.len(), PALETTE_COLORS * 3);
 
-	// Pre-transpose the palette into `[r0..r255, g0..g255, b0..b255]`
-	// form so the inner loop's three channel reads are contiguous
-	// and the compiler can pack them into SIMD loads. The cost
-	// is 768 bytes per frame, written once; the alternative
-	// (interleaved reads with a `* 3` step) costs the same in
-	// the hot loop and is harder to vectorize.
-	let mut pr = [0u8; PALETTE_COLORS];
-	let mut pg = [0u8; PALETTE_COLORS];
-	let mut pb = [0u8; PALETTE_COLORS];
-	for (k, chunk) in palette_rgb.chunks_exact(3).enumerate() {
-		pr[k] = chunk[0];
-		pg[k] = chunk[1];
-		pb[k] = chunk[2];
-	}
-
+	let pal = SortedPalette::new(palette_rgb);
+	let mut hint = 0;
 	for i in 0..npix {
 		let base = i * 4;
-		let r = rgba[base] as i32;
-		let g = rgba[base + 1] as i32;
-		let b = rgba[base + 2] as i32;
-		// Branchless nearest. The 256-entry loop body is 3 reads
-		// + 3 subs + 3 muls + 2 adds + 1 compare + 1 conditional
-		// store — well within autovectorization budget. The
-		// (distance, index) packing into a single `i32` was
-		// tried and dropped: the conditional store didn't
-		// improve (the compiler vectorizes the simple form
-		// already).
-		let mut best_idx: usize = 0;
-		let mut best_dist: i32 = i32::MAX;
-		for k in 0..PALETTE_COLORS {
-			let dr = r - pr[k] as i32;
-			let dg = g - pg[k] as i32;
-			let db = b - pb[k] as i32;
-			let dist = dr * dr + dg * dg + db * db;
-			if dist < best_dist {
-				best_dist = dist;
-				best_idx = k;
-			}
+		// Integer channels: every distance is an integer below 2^24, so the
+		// f32 search finds exactly what an i32 one would.
+		let (idx, pos) = pal.nearest(
+			rgba[base] as f32,
+			rgba[base + 1] as f32,
+			rgba[base + 2] as f32,
+			hint,
+		);
+		indices[i] = idx;
+		hint = pos;
+	}
+}
+
+/// The palette sorted by red, for an exact nearest-colour search that skips
+/// most of it.
+///
+/// A brute-force scan of all 256 entries per pixel was 92 % of a dithered
+/// export's wall time (172 ms per 864×480 frame, measured): the arg-min does not
+/// autovectorize. Here the scan starts at the pixel's red value and walks out
+/// both ways, stopping once the red distance alone exceeds the best full
+/// distance, since no entry further along can be closer.
+///
+/// Exact, not approximate: same distance formula, and ties go to the lowest
+/// palette index, as in the scan it replaces — the exported GIF is
+/// byte-identical.
+struct SortedPalette {
+	r: [f32; PALETTE_COLORS],
+	g: [f32; PALETTE_COLORS],
+	b: [f32; PALETTE_COLORS],
+	/// Palette index of each sorted entry.
+	idx: [u8; PALETTE_COLORS],
+}
+
+impl SortedPalette {
+	fn new(palette_rgb: &[u8]) -> Self {
+		let mut order: Vec<usize> = (0..PALETTE_COLORS).collect();
+		order.sort_by_key(|&k| palette_rgb[k * 3]);
+		let mut p = SortedPalette {
+			r: [0.0; PALETTE_COLORS],
+			g: [0.0; PALETTE_COLORS],
+			b: [0.0; PALETTE_COLORS],
+			idx: [0; PALETTE_COLORS],
+		};
+		for (s, &k) in order.iter().enumerate() {
+			p.r[s] = palette_rgb[k * 3] as f32;
+			p.g[s] = palette_rgb[k * 3 + 1] as f32;
+			p.b[s] = palette_rgb[k * 3 + 2] as f32;
+			p.idx[s] = k as u8;
 		}
-		indices[i] = best_idx as u8;
+		p
+	}
+
+	/// Nearest entry to `(cr, cg, cb)`, as `(palette index, sorted position)`.
+	/// `hint` is a sorted position to seed the bound with — the previous
+	/// pixel's answer, usually the right one again.
+	fn nearest(&self, cr: f32, cg: f32, cb: f32, hint: usize) -> (u8, usize) {
+		let dist = |s: usize| {
+			let dr = cr - self.r[s];
+			let dg = cg - self.g[s];
+			let db = cb - self.b[s];
+			dr * dr + dg * dg + db * db
+		};
+		let mut best = hint;
+		let mut best_dist = dist(hint);
+		// Lowest palette index wins a tie, as in a 0..256 scan with `<`.
+		let consider = |s: usize, best: &mut usize, best_dist: &mut f32| {
+			let d = dist(s);
+			if d < *best_dist || (d == *best_dist && self.idx[s] < self.idx[*best]) {
+				*best_dist = d;
+				*best = s;
+			}
+		};
+		// `dist >= dr * dr` holds in f32 too (adding non-negatives never
+		// rounds below an operand), so stopping on `>` loses no entry,
+		// tied ones included.
+		let start = self.r.partition_point(|&r| r < cr);
+		for s in start..PALETTE_COLORS {
+			let dr = self.r[s] - cr;
+			if dr * dr > best_dist {
+				break;
+			}
+			consider(s, &mut best, &mut best_dist);
+		}
+		for s in (0..start).rev() {
+			let dr = cr - self.r[s];
+			if dr * dr > best_dist {
+				break;
+			}
+			consider(s, &mut best, &mut best_dist);
+		}
+		(self.idx[best], best)
 	}
 }
 
@@ -901,6 +1299,10 @@ fn map_to_indices(palette_rgb: &[u8], rgba: &[u8], indices: &mut [u8]) {
 ///
 /// Kernel is the standard 7/16 right, 3/16 below-left, 5/16 below,
 /// 1/16 below-right. Two row buffers keep the working set at O(width).
+///
+/// `drawn`, when given, marks the pixels to map: the others are left as the
+/// screen already shows them, so they neither take the error spread into them
+/// nor pass any on, and their index is left for the caller to set.
 #[allow(clippy::too_many_arguments)]
 fn map_to_indices_dithered(
 	palette_rgb: &[u8],
@@ -910,6 +1312,7 @@ fn map_to_indices_dithered(
 	err_cur: &mut [f32],
 	err_next: &mut [f32],
 	indices: &mut [u8],
+	drawn: Option<&[bool]>,
 ) {
 	let w = width as usize;
 	let h = height as usize;
@@ -918,9 +1321,14 @@ fn map_to_indices_dithered(
 
 	err_cur.fill(0.0);
 	err_next.fill(0.0);
+	let pal = SortedPalette::new(palette_rgb);
+	let mut hint = 0;
 
 	for y in 0..h {
 		for x in 0..w {
+			if drawn.is_some_and(|drawn| !drawn[y * w + x]) {
+				continue;
+			}
 			let base = (y * w + x) * 4;
 			let e = x * 3;
 			// Channel value carrying the error diffused into this pixel.
@@ -928,19 +1336,10 @@ fn map_to_indices_dithered(
 			let cg = (rgba[base + 1] as f32 + err_cur[e + 1]).clamp(0.0, 255.0);
 			let cb = (rgba[base + 2] as f32 + err_cur[e + 2]).clamp(0.0, 255.0);
 
-			let mut best_idx = 0usize;
-			let mut best_dist = f32::MAX;
-			for k in 0..PALETTE_COLORS {
-				let dr = cr - palette_rgb[k * 3] as f32;
-				let dg = cg - palette_rgb[k * 3 + 1] as f32;
-				let db = cb - palette_rgb[k * 3 + 2] as f32;
-				let dist = dr * dr + dg * dg + db * db;
-				if dist < best_dist {
-					best_dist = dist;
-					best_idx = k;
-				}
-			}
-			indices[y * w + x] = best_idx as u8;
+			let (idx, pos) = pal.nearest(cr, cg, cb, hint);
+			hint = pos;
+			let best_idx = idx as usize;
+			indices[y * w + x] = idx;
 
 			// THE error: distance to the colour actually written.
 			let er = cr - palette_rgb[best_idx * 3] as f32;
@@ -992,6 +1391,14 @@ fn frame_delay_cs(index: u64, fps: u32) -> u16 {
 mod tests {
 	use super::*;
 	use std::io::Cursor;
+
+	#[test]
+	fn a_gif_that_plays_once_carries_no_loop_block() {
+		assert_eq!(netscape_repeats(None), Some(0));
+		assert_eq!(netscape_repeats(Some(0)), Some(0));
+		assert_eq!(netscape_repeats(Some(1)), None);
+		assert_eq!(netscape_repeats(Some(3)), Some(2));
+	}
 
 	#[test]
 	fn frame_delays_sum_to_programme_duration() {
@@ -1049,9 +1456,9 @@ mod tests {
 			let mut gw = GifWriter::new(&mut buf, 2, 2).unwrap();
 			gw.write_header().unwrap();
 			gw.write_netscape_loop(0).unwrap();
-			let palette = vec![0u8; PALETTE_COLORS * 3];
-			let indices = vec![0u8; 4];
-			gw.write_frame(&indices, &palette, 10, 12).unwrap();
+			let mut lzw = Vec::new();
+			lzw_compress(&[0u8; 4], 8, &mut lzw);
+			gw.write_frame(&opaque_image(lzw, 2, 2), 10).unwrap();
 			gw.finish().unwrap();
 		}
 		// Magic.
@@ -1264,14 +1671,15 @@ mod tests {
 		// the sub-block chunking is exercised.
 		let (w, h) = (64usize, 64usize);
 		let indices: Vec<u8> = (0..w * h).map(|i| ((i / 7 + i % 13) % 251) as u8).collect();
-		let palette = vec![0u8; PALETTE_COLORS * 3];
 
 		let mut buf = Vec::new();
 		{
 			let mut gw = GifWriter::new(&mut buf, w as u16, h as u16).unwrap();
 			gw.write_header().unwrap();
 			gw.write_netscape_loop(0).unwrap();
-			gw.write_frame(&indices, &palette, 8, 12).unwrap();
+			let mut lzw = Vec::new();
+			lzw_compress(&indices, 8, &mut lzw);
+			gw.write_frame(&opaque_image(lzw, w as u32, h as u32), 8).unwrap();
 			gw.finish().unwrap();
 		}
 
@@ -1306,6 +1714,28 @@ mod tests {
 		let has_blue = palette.chunks_exact(3).any(|c| c[2] > 200 && c[0] < 50 && c[1] < 50);
 		assert!(has_red, "median-cut dropped red");
 		assert!(has_blue, "median-cut dropped blue");
+	}
+
+	/// The same frame must give the same palette, so an export is reproducible.
+	/// Many colours share channel values here, which is where the histogram's
+	/// iteration order used to leak into the splits.
+	#[test]
+	fn median_cut_is_deterministic() {
+		let mut seed = 0x2545_F491u32;
+		let rgba: Vec<u8> = (0..50_000)
+			.flat_map(|_| {
+				seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+				let level = |shift: u32| ((seed >> shift) % 11) as u8 * 25;
+				[level(8), level(14), level(20), 255]
+			})
+			.collect();
+		let mut first = vec![0u8; 256 * 3];
+		build_palette_median_cut(&rgba, 256, &mut first);
+		for _ in 0..8 {
+			let mut again = vec![0u8; 256 * 3];
+			build_palette_median_cut(&rgba, 256, &mut again);
+			assert_eq!(again, first);
+		}
 	}
 
 	/// Median-cut on a uniform image (single color) must not
@@ -1369,6 +1799,7 @@ mod tests {
 			&mut err_cur,
 			&mut err_next,
 			&mut indices,
+			None,
 		);
 		assert!((indices[0] as usize) < PALETTE_COLORS);
 	}
@@ -1400,6 +1831,7 @@ mod tests {
 			&mut err_cur,
 			&mut err_next,
 			&mut dithered,
+			None,
 		);
 
 		// RMS distance between the ramp and a 16-px moving average of what a row maps to: the
@@ -1423,6 +1855,83 @@ mod tests {
 			dithered_err < 1.5,
 			"dithering left the ramp banded: {dithered_err:.2} vs {plain_err:.2} undithered"
 		);
+	}
+
+	/// The pruned search must pick exactly what a full scan picks, ties to the
+	/// lowest index included, on both paths. The palette repeats entries (the
+	/// median cut pads with duplicates) and shares red values, which is where
+	/// ties and the pruning bound meet.
+	#[test]
+	fn sorted_palette_search_matches_a_full_scan() {
+		let mut seed = 0x9E37_79B9u32;
+		let mut next = || {
+			seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+			(seed >> 24) as u8
+		};
+		let palette: Vec<u8> = (0..PALETTE_COLORS)
+			.flat_map(|i| match i % 5 {
+				0 => [i as u8 & 0xF0, 128, 64],
+				_ => [next(), next(), next()],
+			})
+			.collect();
+		let (w, h) = (97usize, 61usize);
+		let rgba: Vec<u8> = (0..w * h).flat_map(|_| [next(), next(), next(), 255]).collect();
+
+		let full_scan = |c: [f32; 3]| -> u8 {
+			let mut best = (f32::MAX, 0usize);
+			for k in 0..PALETTE_COLORS {
+				let d: Vec<f32> = (0..3).map(|j| c[j] - palette[k * 3 + j] as f32).collect();
+				let dist = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+				if dist < best.0 {
+					best = (dist, k);
+				}
+			}
+			best.1 as u8
+		};
+
+		let mut plain = vec![0u8; w * h];
+		map_to_indices(&palette, &rgba, &mut plain);
+		for (i, px) in rgba.chunks_exact(4).enumerate() {
+			let k = full_scan([px[0] as f32, px[1] as f32, px[2] as f32]);
+			assert_eq!(plain[i], k, "pixel {i}");
+		}
+
+		// The dithered path, replayed with a full scan.
+		let mut dithered = vec![0u8; w * h];
+		let (mut err_cur, mut err_next) = (vec![0.0f32; w * 3], vec![0.0f32; w * 3]);
+		map_to_indices_dithered(
+			&palette,
+			&rgba,
+			w as u32,
+			h as u32,
+			&mut err_cur,
+			&mut err_next,
+			&mut dithered,
+			None,
+		);
+		let (mut cur, mut nxt) = (vec![0.0f32; w * 3], vec![0.0f32; w * 3]);
+		for y in 0..h {
+			for x in 0..w {
+				let (base, e) = ((y * w + x) * 4, x * 3);
+				let c: Vec<f32> =
+					(0..3).map(|j| (rgba[base + j] as f32 + cur[e + j]).clamp(0.0, 255.0)).collect();
+				let k = full_scan([c[0], c[1], c[2]]);
+				assert_eq!(dithered[y * w + x], k, "dithered pixel ({x}, {y})");
+				for j in 0..3 {
+					let err = c[j] - palette[k as usize * 3 + j] as f32;
+					if x + 1 < w {
+						cur[e + 3 + j] += err * (7.0 / 16.0);
+						nxt[e + 3 + j] += err * (1.0 / 16.0);
+					}
+					if x > 0 {
+						nxt[e - 3 + j] += err * (3.0 / 16.0);
+					}
+					nxt[e + j] += err * (5.0 / 16.0);
+				}
+			}
+			cur.copy_from_slice(&nxt);
+			nxt.fill(0.0);
+		}
 	}
 
 	/// The export dithers unless told not to: without it every gradient wallpaper bands.
@@ -1457,5 +1966,252 @@ mod tests {
 		// No terminator in `write_sub_blocks` itself — the
 		// last byte is the last data byte of the third block.
 		assert_eq!(*buf.last().unwrap(), 0xAA);
+	}
+
+	/// A whole opaque `width`×`height` image over a black palette.
+	fn opaque_image(lzw: Vec<u8>, width: u32, height: u32) -> EncodedImage {
+		EncodedImage {
+			lzw,
+			palette_rgb: Arc::new(vec![0u8; PALETTE_COLORS * 3]),
+			rect: Rect::full(width, height),
+			transparent: false,
+		}
+	}
+
+	/// An RGBA frame where pixel `i` is `(i * 9, 0, 0)`.
+	fn ramp(width: u32, height: u32) -> Vec<u8> {
+		(0..width * height).flat_map(|i| [(i * 9) as u8, 0, 0, 255]).collect()
+	}
+
+	#[test]
+	fn a_change_is_the_box_around_what_moved_past_the_tolerance() {
+		let (w, h) = (6u32, 4u32);
+		let px = |x: u32, y: u32| ((y * w + x) * 4) as usize;
+		let first = ramp(w, h);
+		let mut canvas = first.clone();
+		assert!(take_change(&mut canvas, &first, w, h, 1).is_none());
+
+		// Codec noise, within the tolerance: nothing to redraw.
+		let mut frame = first.clone();
+		frame[px(2, 2) + 1] = UNCHANGED_TOLERANCE;
+		assert!(take_change(&mut canvas, &frame, w, h, 1).is_none());
+
+		// Two pixels moved for real: the box takes both in, and only they are drawn.
+		frame[px(4, 1) + 2] = 200;
+		frame[px(1, 3)] = 200;
+		let change = take_change(&mut canvas, &frame, w, h, 1).expect("a change");
+		assert_eq!(change.rect, Rect { left: 1, top: 1, width: 4, height: 3 });
+		assert_eq!(change.draw.iter().filter(|&&d| d).count(), 2);
+		assert!(change.draw[3] && change.draw[8]); // (4, 1) and (1, 3) in the box
+		assert_eq!(canvas[px(4, 1)..px(4, 1) + 4], frame[px(4, 1)..px(4, 1) + 4]);
+		assert!(take_change(&mut canvas, &frame, w, h, 1).is_none(), "drawn, so settled");
+	}
+
+	#[test]
+	fn a_slow_drift_is_redrawn_once_it_passes_the_tolerance() {
+		let (w, h) = (2u32, 1u32);
+		let mut canvas = vec![100u8, 100, 100, 255, 0, 0, 0, 255];
+		let step = |v: u8| vec![v, 100, 100, 255, 0, 0, 0, 255];
+		// Each step is within the tolerance of the last frame, not of what was drawn.
+		assert!(take_change(&mut canvas, &step(103), w, h, 1).is_none());
+		let change = take_change(&mut canvas, &step(106), w, h, 1).expect("drifted too far");
+		assert_eq!(change.rect, Rect { left: 0, top: 0, width: 1, height: 1 });
+		assert_eq!(canvas[0], 106);
+	}
+
+	#[test]
+	fn no_pixel_is_mapped_to_the_transparent_entry() {
+		let (w, h) = (16u32, 16u32);
+		let mut rgba = ramp(w, h);
+		let palette = build_palette(&rgba);
+		assert_eq!(palette[TRANSPARENT_INDEX as usize * 3..], palette[..3]);
+		// A pixel exactly the colour of entry 0, which the transparent entry repeats.
+		rgba[..3].copy_from_slice(&palette[..3]);
+		let mut indices = vec![0u8; (w * h) as usize];
+		map_to_indices(&palette, &rgba, &mut indices);
+		assert!(!indices.contains(&TRANSPARENT_INDEX));
+		let (mut cur, mut next) = (vec![0f32; w as usize * 3], vec![0f32; w as usize * 3]);
+		map_to_indices_dithered(&palette, &rgba, w, h, &mut cur, &mut next, &mut indices, None);
+		assert!(!indices.contains(&TRANSPARENT_INDEX));
+	}
+
+	#[test]
+	fn a_later_frame_draws_only_what_changed() {
+		let (w, h) = (5u32, 3u32);
+		let prev = ramp(w, h);
+		let mut cur = prev.clone();
+		// Two pixels of the middle row change; the one between them does not.
+		let px = |x: u32, y: u32| ((y * w + x) * 4) as usize;
+		cur[px(1, 1)] = 250;
+		cur[px(3, 1)] = 250;
+		let Change { rect, draw, .. } = take_change(&mut prev.clone(), &cur, w, h, 1).expect("a change");
+		assert_eq!(rect, Rect { left: 1, top: 1, width: 3, height: 1 });
+		let palette = Arc::new(build_palette(&cur));
+		for dither in [false, true] {
+			let job = FrameJob {
+				index: 1,
+				rgba: cur.clone(),
+				rect,
+				draw: Some(draw.clone()),
+				palette_rgb: palette.clone(),
+			};
+			let image = FrameEncoder::new(w, h, dither).encode(job).image.expect("an image");
+			assert_eq!(image.rect, rect);
+			assert!(image.transparent);
+			let indices = lzw_decompress(&image.lzw, 8);
+			assert_eq!(indices.len(), 3, "dither {dither}");
+			assert_ne!(indices[0], TRANSPARENT_INDEX, "dither {dither}");
+			assert_eq!(indices[1], TRANSPARENT_INDEX, "dither {dither}");
+			assert_ne!(indices[2], TRANSPARENT_INDEX, "dither {dither}");
+		}
+	}
+
+	#[test]
+	fn the_first_frame_is_whole_and_opaque() {
+		let (w, h) = (4u32, 2u32);
+		let rgba = ramp(w, h);
+		let job = FrameJob {
+			index: 0,
+			rgba: rgba.clone(),
+			rect: Rect::full(w, h),
+			draw: None,
+			palette_rgb: Arc::new(build_palette(&rgba)),
+		};
+		let image = FrameEncoder::new(w, h, true).encode(job).image.expect("an image");
+		assert!(!image.transparent);
+		let indices = lzw_decompress(&image.lzw, 8);
+		assert_eq!(indices.len(), 8);
+		assert!(!indices.contains(&TRANSPARENT_INDEX));
+	}
+
+	#[test]
+	fn a_still_stretch_lengthens_the_image_before_it() {
+		let image = |n: u8| Some(opaque_image(vec![n], 1, 1));
+		let mut hold = DelayHold::default();
+		assert!(hold.push(image(1), 7).is_none());
+		assert!(hold.push(None, 7).is_none());
+		assert!(hold.push(None, 6).is_none());
+		let (first, delay) = hold.push(image(2), 7).expect("the first image, complete");
+		assert_eq!((first.lzw, delay), (vec![1], 20));
+		let (last, delay) = hold.finish().expect("the last image");
+		assert_eq!((last.lzw, delay), (vec![2], 7));
+	}
+
+	#[test]
+	fn a_dithered_change_redraws_whole_tiles() {
+		let (w, h) = (40u32, 20u32);
+		let first = ramp(w, h);
+		let mut canvas = first.clone();
+		let mut frame = first.clone();
+		let px = |x: u32, y: u32| ((y * w + x) * 4) as usize;
+		frame[px(20, 5)] = frame[px(20, 5)].wrapping_add(100);
+		frame[px(22, 5) + 1] = UNCHANGED_TOLERANCE - 1; // too small to move on its own
+		let change = take_change(&mut canvas, &frame, w, h, DITHER_TILE).expect("a change");
+		// The pixel's tile, drawn whole.
+		let tile = DITHER_TILE as u32;
+		let tile_of_pixel = Rect { left: 20 / tile * tile, top: 5 / tile * tile, width: tile, height: tile };
+		assert_eq!(change.rect, tile_of_pixel);
+		assert!(change.draw.iter().all(|&d| d));
+		assert_eq!(change.moved, 1);
+		assert_eq!(canvas[px(22, 5) + 1], UNCHANGED_TOLERANCE - 1, "the whole tile takes its new value");
+		// A tile clipped by the frame's edge.
+		frame[px(39, 19)] = frame[px(39, 19)].wrapping_add(100);
+		let change = take_change(&mut canvas, &frame, w, h, DITHER_TILE).expect("a change");
+		let (left, top) = (39 / tile * tile, 19 / tile * tile);
+		assert_eq!(change.rect, Rect { left, top, width: w - left, height: h - top });
+	}
+
+	#[test]
+	fn pixels_not_drawn_pass_no_error_to_those_drawn() {
+		// A grey row against a black and white palette: what is drawn must be
+		// dithered as if what is not drawn were not there.
+		let mut palette = vec![0u8; PALETTE_COLORS * 3];
+		palette[3..6].copy_from_slice(&[255, 255, 255]);
+		let grey: Vec<u8> = (0..8).flat_map(|_| [128u8, 128, 128, 255]).collect();
+		let drawn: Vec<bool> = (0..8).map(|i| i >= 4).collect();
+		let (mut cur, mut next) = (vec![0f32; 8 * 3], vec![0f32; 8 * 3]);
+		let mut indices = vec![7u8; 8];
+		map_to_indices_dithered(&palette, &grey, 8, 1, &mut cur, &mut next, &mut indices, Some(&drawn));
+		let mut alone = vec![0u8; 4];
+		map_to_indices_dithered(&palette, &grey[16..], 4, 1, &mut cur[..12], &mut next[..12], &mut alone, None);
+		assert_eq!(indices[4..], alone[..]);
+		assert_eq!(indices[..4], [7, 7, 7, 7], "the caller sets what is not drawn");
+	}
+
+	#[test]
+	fn a_dithered_patch_keeps_its_balance_when_part_of_it_moves() {
+		// Grey 128 dithers to white, black, white, black. Pixels 1 and 3 then move
+		// to 133. Redrawn alone, they came out white beside the white the screen
+		// still showed at 0 and 2: four whites for a grey. Their tile is redrawn
+		// together instead.
+		let mut palette = vec![0u8; PALETTE_COLORS * 3];
+		palette[3..6].copy_from_slice(&[255, 255, 255]);
+		let palette = Arc::new(palette);
+		let row = |values: [u8; 4]| -> Vec<u8> { values.iter().flat_map(|&v| [v, v, v, 255]).collect() };
+		let first = row([128, 128, 128, 128]);
+		let mut canvas = first.clone();
+		let job = |rgba: Vec<u8>, rect: Rect, draw: Option<Vec<bool>>| FrameJob {
+			index: 0,
+			rgba,
+			rect,
+			draw,
+			palette_rgb: palette.clone(),
+		};
+		let shown = FrameEncoder::new(4, 1, true)
+			.encode(job(first, Rect::full(4, 1), None))
+			.image
+			.expect("an image");
+		assert_eq!(lzw_decompress(&shown.lzw, 8), vec![1, 0, 1, 0]);
+
+		let moved = row([128, 133, 128, 133]);
+		let Change { rect, draw, .. } =
+			take_change(&mut canvas, &moved, 4, 1, DITHER_TILE).expect("a change");
+		let redrawn = FrameEncoder::new(4, 1, true)
+			.encode(job(moved, rect, Some(draw)))
+			.image
+			.expect("an image");
+		assert_eq!(redrawn.rect, Rect::full(4, 1));
+		let whites = lzw_decompress(&redrawn.lzw, 8).iter().filter(|&&i| i == 1).count();
+		assert_eq!(whites, 2);
+	}
+
+	#[test]
+	fn a_still_stretch_past_the_longest_gif_delay_loses_none_of_it() {
+		let mut hold = DelayHold::default();
+		assert!(hold.push(Some(opaque_image(vec![1], 1, 1)), 60_000).is_none());
+		assert!(hold.push(None, 5_000).is_none());
+		let (first, delay) = hold.push(None, 1_000).expect("the image, with what it can hold");
+		assert_eq!((first.lzw, delay), (vec![1], 65_000));
+		let (carrier, rest) = hold.finish().expect("the rest of the stretch");
+		assert!(carrier.transparent);
+		assert_eq!(carrier.rect, Rect::full(1, 1));
+		assert_eq!(lzw_decompress(&carrier.lzw, 8), vec![TRANSPARENT_INDEX]);
+		assert_eq!(delay as u32 + rest as u32, 66_000);
+	}
+
+	#[test]
+	fn a_partial_frame_is_placed_on_the_screen_and_marks_its_transparency() {
+		let mut buf = Vec::new();
+		{
+			let mut gw = GifWriter::new(&mut buf, 8, 8).unwrap();
+			gw.write_header().unwrap();
+			let mut lzw = Vec::new();
+			lzw_compress(&[0, TRANSPARENT_INDEX, 0], 8, &mut lzw);
+			let image = EncodedImage {
+				rect: Rect { left: 1, top: 2, width: 3, height: 1 },
+				transparent: true,
+				..opaque_image(lzw, 3, 1)
+			};
+			gw.write_frame(&image, 9).unwrap();
+			gw.finish().unwrap();
+		}
+		let gce = buf.windows(3).position(|b| *b == [0x21, 0xF9, 0x04]).expect("GCE") + 3;
+		assert_eq!(buf[gce], 0b000_001_0_1, "do not dispose, transparent");
+		assert_eq!(&buf[gce + 1..gce + 3], &9u16.to_le_bytes());
+		assert_eq!(buf[gce + 3], TRANSPARENT_INDEX);
+		let desc = gce + 5;
+		assert_eq!(buf[desc], 0x2C);
+		let field = |i: usize| u16::from_le_bytes([buf[desc + 1 + 2 * i], buf[desc + 2 + 2 * i]]);
+		assert_eq!([field(0), field(1), field(2), field(3)], [1, 2, 3, 1]);
 	}
 }

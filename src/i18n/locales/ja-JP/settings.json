@@ -158,7 +158,7 @@
 		"frameTheme": "テーマ",
 		"frameThemeLight": "ライト",
 		"frameThemeDark": "ダーク",
-		"roundnessFrameHelp": "範囲はフレームによって変わります。100% は見た目が崩れない最大の丸みです。",
+		"roundnessFrameHelp": "範囲はフレームによって異なります。100% は見た目が崩れない最大の丸みです。",
 		"shadowNone": "なし",
 		"shadowLight": "弱",
 		"shadowMedium": "中",
@@ -378,7 +378,12 @@
 		"done": "完了",
 		"ratio": "比率",
 		"cropVideo": "動画をクロップ",
-		"lockAspectRatio": "アスペクト比を固定"
+		"lockAspectRatio": "アスペクト比を固定",
+		"x": "X (px)",
+		"y": "Y (px)",
+		"width": "幅 (px)",
+		"height": "高さ (px)",
+		"position": "クロップの位置とサイズ（ピクセル）"
 	},
 	"zoom": {
 		"position": {
@@ -415,6 +420,7 @@
 	},
 	"audio": {
 		"outputGain": "出力レベル",
+		"muteRecording": "録画の音声をミュート",
 		"help": "音声は標準のラウドネスに自動で揃えられます。そこから出力レベルを調整してください。プレビューと書き出しで同じように適用されます。",
 		"reset": "オーディオをリセット",
 		"title": "オーディオ"
@@ -459,6 +465,9 @@
 		"model3dTip": "標準カーソルを影付きの 3D オブジェクトとして描画します",
 		"clickImpact": "クリックの押し込み",
 		"clickImpactTip": "クリックのたびに画面が少し動きます",
+		"clickSound": "マウスクリック音",
+		"clickSoundTip": "動画で各クリックが聞こえます",
+		"clickSoundVolume": "クリック音量",
 		"help": "記録されたテレメトリからのカーソル描画: テーマ、サイズ、スムージング、モーションブラー、クリック時のバウンス。",
 		"size": "サイズ",
 		"title": "カーソル",
@@ -479,7 +488,7 @@
 		"motionBlur": "モーションブラー",
 		"theme": "カーソルのスタイル",
 		"autoHide": "非アクティブ時に非表示",
-		"autoHideTip": "カーソルは動きが止まると消えます",
+		"autoHideTip": "カーソルは動きが止まるとフェードアウトします",
 		"bounceNone": "なし",
 		"bounceLight": "弱",
 		"bounceStrong": "強",

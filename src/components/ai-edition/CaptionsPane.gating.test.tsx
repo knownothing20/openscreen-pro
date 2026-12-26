@@ -23,7 +23,7 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 function documentWith(asset: AxcutAsset): AxcutDocument {
 	return {
-		schemaVersion: 8,
+		schemaVersion: 9,
 		project: {
 			id: "proj_1",
 			title: "Test",
@@ -152,6 +152,12 @@ describe("captions pane gating", () => {
 		expect(
 			screen.getByText("This media has no audio track — there is nothing to transcribe."),
 		).toBeInTheDocument();
+	});
+
+	it("names the Show captions switch for screen readers", () => {
+		load(documentWith(ASSET));
+		mount();
+		expect(screen.getByRole("button", { name: "Show captions" })).toBeInTheDocument();
 	});
 });
 

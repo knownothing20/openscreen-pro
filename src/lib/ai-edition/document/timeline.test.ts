@@ -6,9 +6,11 @@ import {
 	type AxcutTrimRange,
 	axcutSchemaVersion,
 } from "../schema";
+import { audioLanePills } from "./audioTracks";
 import {
 	buildTimelineFromIntervals,
 	duplicateClip,
+	insertAssetClip,
 	invertIntervals,
 	moveClip,
 	normalizeIntervals,
@@ -24,6 +26,8 @@ import {
 	resequenceClips,
 	resolvePlaybackSegments,
 	restoreFullTimeline,
+	setClipCrop,
+	setClipRotation,
 	setClipSourceRange,
 	subtractInterval,
 	timelineIntervals,
@@ -988,6 +992,140 @@ describe("duplicateClip / moveClip", () => {
 		expect(resolvePlaybackSegments(next.timeline.clips, next.timeline.trimRanges)).toHaveLength(4);
 	});
 
+	// #1007: the copy got the trims and nothing else, so a pasted clip played without the
+	// zoom or the Full Camera the original had.
+	it("duplicateClip copies every modifier anchored to the original onto the copy", () => {
+		type Row = { id: string; clipId?: string; startMs: number; endMs: number };
+		type Legacy = { speedRegions: Row[]; cameraFullscreenRegions: Row[] };
+		// clip_a plays its source 0-10 s at 0-10 s on the ruler.
+		const onA = (sourceStartSec: number, sourceEndSec: number) => ({
+			clipId: "clip_a",
+			sourceStartSec,
+			sourceEndSec,
+			startMs: sourceStartSec * 1000,
+			endMs: sourceEndSec * 1000,
+		});
+		const doc = makeDoc({
+			timeline: {
+				...makeDoc().timeline,
+				clips: [
+					makeClip({ id: "clip_a", sourceEndSec: 10, timelineEndSec: 10 }),
+					makeClip({
+						id: "clip_b",
+						sourceStartSec: 20,
+						sourceEndSec: 30,
+						timelineStartSec: 10,
+						timelineEndSec: 20,
+					}),
+				],
+			},
+			zoomRanges: [
+				{ id: "z1", ...onA(2, 4), depth: 3, focus: { cx: 0.2, cy: 0.8 } },
+				{
+					id: "z2",
+					clipId: "clip_b",
+					sourceStartSec: 22,
+					sourceEndSec: 24,
+					startMs: 12000,
+					endMs: 14000,
+					depth: 2,
+					focus: { cx: 0.5, cy: 0.5 },
+				},
+			],
+			annotations: [
+				{ id: "a1", ...onA(5, 6), type: "text", content: "hi" },
+			] as unknown as AxcutDocument["annotations"],
+			legacyEditor: {
+				speedRegions: [{ id: "s1", ...onA(1, 3), speed: 1.5 }],
+				cameraFullscreenRegions: [{ id: "cf1", ...onA(6, 9) }],
+			},
+		});
+		const before = structuredClone(doc);
+		const next = duplicateClip(doc, "clip_a");
+		const copyId = next.timeline.clips[1].id;
+		const legacy = next.legacyEditor as Legacy;
+		const legacyBefore = before.legacyEditor as Legacy;
+		const onCopy = (rows: Row[]) => rows.filter((row) => row.clipId === copyId);
+		const notOnCopy = (rows: Row[]) => rows.filter((row) => row.clipId !== copyId);
+		const copyOf = (row: Row, startMs: number, endMs: number) => ({
+			...row,
+			id: expect.any(String),
+			clipId: copyId,
+			startMs,
+			endMs,
+		});
+
+		// The copy plays at 10-20 s, so each row copied onto it is its original 10 s later.
+		expect(onCopy(next.zoomRanges)).toEqual([copyOf(before.zoomRanges[0], 12000, 14000)]);
+		expect(onCopy(next.annotations)).toEqual([copyOf(before.annotations[0], 15000, 16000)]);
+		expect(onCopy(legacy.speedRegions)).toEqual([
+			copyOf(legacyBefore.speedRegions[0], 11000, 13000),
+		]);
+		expect(onCopy(legacy.cameraFullscreenRegions)).toEqual([
+			copyOf(legacyBefore.cameraFullscreenRegions[0], 16000, 19000),
+		]);
+		// Under fresh ids: a shared one would make a copy and its original one row.
+		const ids = [
+			...next.zoomRanges,
+			...next.annotations,
+			...legacy.speedRegions,
+			...legacy.cameraFullscreenRegions,
+		].map((row) => row.id);
+		expect(new Set(ids).size).toBe(9);
+
+		// The originals are untouched, and clip_b's zoom is not copied: it only moves along.
+		expect(notOnCopy(next.zoomRanges)).toEqual([
+			before.zoomRanges[0],
+			{ ...before.zoomRanges[1], startMs: 22000, endMs: 24000 },
+		]);
+		expect(notOnCopy(next.annotations)).toEqual(before.annotations);
+		expect(notOnCopy(legacy.speedRegions)).toEqual(legacyBefore.speedRegions);
+		expect(notOnCopy(legacy.cameraFullscreenRegions)).toEqual(legacyBefore.cameraFullscreenRegions);
+		// Pure, so the store's undo snapshot of the input is still the document to go back to.
+		expect(doc).toEqual(before);
+
+		// The report's case: a second paste of the same clip, one zoom and one Full Camera
+		// per clip.
+		const twice = duplicateClip(next, "clip_a");
+		expect(twice.zoomRanges.filter((z) => z.sourceStartSec === 2)).toHaveLength(3);
+		expect((twice.legacyEditor as Legacy).cameraFullscreenRegions).toHaveLength(3);
+	});
+
+	// Left out on purpose, see `duplicateClip`: an imported take is not a modifier of the
+	// clip.
+	it("duplicateClip leaves an imported audio take on the original only", () => {
+		const take: AxcutDocument["audioTracks"][number] = {
+			id: "vo",
+			trackId: "vo",
+			assetId: "asset_vo",
+			kind: "voiceover",
+			clipId: "clip_a",
+			sourceStartSec: 2,
+			sourceEndSec: 6,
+			startMs: 2000,
+			endMs: 6000,
+			durationSec: 4,
+			offsetMs: 0,
+			gainDb: 0,
+			loop: false,
+			fadeInMs: 0,
+			fadeOutMs: 0,
+			muted: false,
+			label: "",
+			origin: "user",
+		};
+		const doc = makeDoc({
+			timeline: {
+				...makeDoc().timeline,
+				clips: [makeClip({ id: "clip_a", sourceEndSec: 10, timelineEndSec: 10 })],
+			},
+			audioTracks: [take],
+		});
+		const next = duplicateClip(doc, "clip_a");
+		expect(next.timeline.clips).toHaveLength(2);
+		expect(next.audioTracks).toEqual([take]);
+	});
+
 	it("removeClip drops the deleted clip's trims but keeps a twin's", () => {
 		const doc = makeDoc({
 			timeline: {
@@ -1134,6 +1272,461 @@ describe("duplicateClip / moveClip", () => {
 		const next = moveClip(doc, "clip_c", 1);
 		expect(next.timeline.clips.map((c) => c.id)).toEqual(["clip_a", "clip_c", "clip_b"]);
 		expect(next.zoomRanges[0]).toMatchObject({ startMs: 3000, endMs: 5000 });
+	});
+});
+
+// #1011. A take is stored as one fragment per clip it covers, and a structural edit carries
+// each fragment with its own clip. Folding every fragment of a `trackId` back into one span
+// afterwards, first to last, swallowed whatever clip had come to sit between them.
+describe("imported audio stays on the clips it was laid over (#1011)", () => {
+	type AudioTrack = AxcutDocument["audioTracks"][number];
+	const fragment = (
+		over: Pick<
+			AudioTrack,
+			"id" | "trackId" | "clipId" | "sourceStartSec" | "sourceEndSec" | "startMs" | "endMs"
+		> &
+			Partial<AudioTrack>,
+	): AudioTrack => ({
+		assetId: "bed",
+		kind: "music",
+		durationSec: 30,
+		offsetMs: 0,
+		gainDb: -18,
+		loop: false,
+		fadeInMs: 0,
+		fadeOutMs: 0,
+		muted: false,
+		label: "",
+		origin: "user",
+		...over,
+	});
+	/** Every fragment in ruler order: which file, on which clip, where, and from where in the file. */
+	const spans = (doc: AxcutDocument) =>
+		[...doc.audioTracks]
+			.sort((a, b) => a.startMs - b.startMs)
+			.map((t) => [t.assetId, t.clipId, t.startMs, t.endMs, t.offsetMs]);
+	/** What each clip carries: the file, the stretch of the clip, the place in the file. */
+	const carried = (doc: AxcutDocument) =>
+		doc.audioTracks
+			.map((t) =>
+				[
+					t.clipId,
+					t.assetId,
+					Math.round((t.sourceStartSec ?? Number.NaN) * 1000),
+					Math.round((t.sourceEndSec ?? Number.NaN) * 1000),
+					t.offsetMs,
+				].join(" "),
+			)
+			.sort();
+	const musicLane = (doc: AxcutDocument) =>
+		audioLanePills(doc.audioTracks, "music").map((p) => [p.startMs, p.endMs]);
+
+	it.each([
+		true,
+		false,
+	])("keeps a continuous-source take off a duplicated clip (loop=%s)", (loop) => {
+		// The desktop report: the copy joins clip_b into a 0–40 s clip. Source time
+		// still meets at 20 s, but the original take must leave the inserted 20 s empty.
+		const doc = makeDoc({
+			timeline: {
+				...makeDoc().timeline,
+				clips: [
+					makeClip({ id: "clip_a", sourceEndSec: 20, timelineEndSec: 20 }),
+					makeClip({
+						id: "clip_b",
+						sourceStartSec: 20,
+						sourceEndSec: 40,
+						timelineStartSec: 20,
+						timelineEndSec: 40,
+					}),
+				],
+			},
+			audioTracks: [
+				fragment({
+					id: "bed",
+					trackId: "bed",
+					clipId: "clip_a",
+					sourceStartSec: 2.957,
+					sourceEndSec: 20,
+					startMs: 2957,
+					endMs: 20_000,
+					offsetMs: 1553,
+					loop,
+					fadeInMs: 1000,
+				}),
+				fragment({
+					id: "bed_2",
+					trackId: "bed",
+					clipId: "clip_b",
+					sourceStartSec: 20,
+					sourceEndSec: 30.043,
+					startMs: 20_000,
+					endMs: 30_043,
+					offsetMs: loop ? 1553 : 18_596,
+					loop,
+					fadeOutMs: 1000,
+				}),
+			],
+		});
+		const before = structuredClone(doc);
+		const next = duplicateClip(doc, "clip_a");
+		const copied = next.timeline.clips[1];
+		expect(next.timeline.clips).toHaveLength(2);
+		expect(copied).toMatchObject({
+			sourceStartSec: 0,
+			sourceEndSec: 40,
+			timelineStartSec: 20,
+			timelineEndSec: 60,
+		});
+		expect(spans(next)).toEqual([
+			["bed", "clip_a", 2957, 20_000, 1553],
+			["bed", copied.id, 40_000, 50_043, loop ? 1553 : 18_596],
+		]);
+		expect(next.audioTracks[1]).toMatchObject({ sourceStartSec: 20, sourceEndSec: 30.043 });
+		expect(musicLane(next)).toEqual([
+			[2957, 20_000],
+			[40_000, 50_043],
+		]);
+		expect(doc).toEqual(before);
+		const inserted = insertAssetClip(doc, 1, {
+			id: "extra",
+			assetId: "extra_recording",
+			sourceStartSec: 0,
+			sourceEndSec: 3,
+			origin: "user",
+			reason: "",
+		});
+		expect(musicLane(inserted)).toEqual([
+			[2957, 20_000],
+			[23_000, 33_043],
+		]);
+
+		// Close the inserted gap: both halves of the original take rejoin, with the
+		// outer fades and the same place in its file.
+		const restored = setClipSourceRange(next, copied.id, 20, 40);
+		expect(musicLane(restored)).toEqual([[2957, 30_043]]);
+		expect(restored.audioTracks).toHaveLength(1);
+		expect(restored.audioTracks[0]).toMatchObject({
+			offsetMs: 1553,
+			fadeInMs: 1000,
+			fadeOutMs: 1000,
+		});
+	});
+
+	describe("the report's project", () => {
+		// Three clips; a 30 s bed across the first junction, a looping 4 s track across the
+		// second, both music.
+		const reported = () =>
+			makeDoc({
+				timeline: {
+					...makeDoc().timeline,
+					clips: [
+						makeClip({
+							id: "b6cdac",
+							assetId: "rec_a",
+							sourceEndSec: 102.1,
+							timelineEndSec: 102.1,
+						}),
+						makeClip({
+							id: "63fedd",
+							assetId: "rec_b",
+							sourceEndSec: 61.87,
+							timelineStartSec: 102.1,
+							timelineEndSec: 163.97,
+						}),
+						makeClip({
+							id: "d51b65",
+							assetId: "rec_a",
+							sourceEndSec: 102.1,
+							timelineStartSec: 163.97,
+							timelineEndSec: 266.07,
+						}),
+					],
+				},
+				audioTracks: [
+					fragment({
+						id: "bed",
+						trackId: "bed",
+						clipId: "b6cdac",
+						sourceStartSec: 89.869,
+						sourceEndSec: 102.1,
+						startMs: 89_869,
+						endMs: 102_100,
+						fadeInMs: 1000,
+					}),
+					fragment({
+						id: "bed_2",
+						trackId: "bed",
+						clipId: "63fedd",
+						sourceStartSec: 0,
+						sourceEndSec: 17.769,
+						startMs: 102_100,
+						endMs: 119_869,
+						offsetMs: 12_231,
+						fadeOutMs: 1000,
+					}),
+					fragment({
+						id: "loop",
+						trackId: "loop",
+						assetId: "loop",
+						durationSec: 4,
+						loop: true,
+						clipId: "63fedd",
+						sourceStartSec: 17.769,
+						sourceEndSec: 61.87,
+						startMs: 119_869,
+						endMs: 163_970,
+						fadeInMs: 1000,
+					}),
+					fragment({
+						id: "loop_2",
+						trackId: "loop",
+						assetId: "loop",
+						durationSec: 4,
+						loop: true,
+						clipId: "d51b65",
+						sourceStartSec: 0,
+						sourceEndSec: 36.007,
+						startMs: 163_970,
+						endMs: 199_977,
+						fadeOutMs: 1000,
+					}),
+				],
+			});
+
+		it("moves each fragment with its own clip when the middle clip goes to the end", () => {
+			const before = reported();
+			const moved = moveClip(before, "63fedd", 2);
+			// Was: the bed stretched over d51b65 at offset 12231, and the loop pushed to 221.969–
+			// 385.939 s, past the 266.07 s end.
+			expect(spans(moved)).toEqual([
+				["bed", "b6cdac", 89_869, 102_100, 0],
+				["loop", "d51b65", 102_100, 138_107, 0],
+				["bed", "63fedd", 204_200, 221_969, 12_231],
+				["loop", "63fedd", 221_969, 266_070, 0],
+			]);
+			expect(carried(moved)).toEqual(carried(before));
+			// Four takes now, side by side on the one music row: nothing for the lane to push.
+			expect(musicLane(moved)).toEqual([
+				[89_869, 102_100],
+				[102_100, 138_107],
+				[204_200, 221_969],
+				[221_969, 266_070],
+			]);
+		});
+
+		it("puts both takes back together when the clip moves back", () => {
+			const before = reported();
+			const back = moveClip(moveClip(before, "63fedd", 2), "63fedd", 1);
+			expect(spans(back)).toEqual(spans(before));
+			expect(carried(back)).toEqual(carried(before));
+			expect(musicLane(back)).toEqual([
+				[89_869, 119_869],
+				[119_869, 199_977],
+			]);
+			expect(back.audioTracks.map((t) => [t.trackId, t.fadeInMs, t.fadeOutMs])).toEqual([
+				["bed", 1000, 0],
+				["bed", 0, 1000],
+				["loop", 1000, 0],
+				["loop", 0, 1000],
+			]);
+		});
+	});
+
+	it("keeps each half's place in the file when the two clips under a take swap", () => {
+		// The halves still meet on the ruler; only the file says they are no longer one take.
+		const doc = makeDoc({
+			timeline: {
+				...makeDoc().timeline,
+				clips: [
+					makeClip({ id: "clip_a", assetId: "rec_a", sourceEndSec: 10, timelineEndSec: 10 }),
+					makeClip({
+						id: "clip_b",
+						assetId: "rec_b",
+						sourceEndSec: 10,
+						timelineStartSec: 10,
+						timelineEndSec: 20,
+					}),
+				],
+			},
+			audioTracks: [
+				fragment({
+					id: "bed",
+					trackId: "bed",
+					clipId: "clip_a",
+					sourceStartSec: 0,
+					sourceEndSec: 10,
+					startMs: 0,
+					endMs: 10_000,
+				}),
+				fragment({
+					id: "bed_2",
+					trackId: "bed",
+					clipId: "clip_b",
+					sourceStartSec: 0,
+					sourceEndSec: 10,
+					startMs: 10_000,
+					endMs: 20_000,
+					offsetMs: 10_000,
+				}),
+			],
+		});
+		expect(spans(moveClip(doc, "clip_a", 1))).toEqual([
+			["bed", "clip_b", 0, 10_000, 10_000],
+			["bed", "clip_a", 10_000, 20_000, 0],
+		]);
+	});
+
+	describe("a bed across three clips", () => {
+		// A: rec_a 0–10 s, B: rec_b 0–10 s, C: rec_a 20–30 s; the bed covers 5–25 s on the ruler.
+		const threeClips = () =>
+			makeDoc({
+				timeline: {
+					...makeDoc().timeline,
+					clips: [
+						makeClip({ id: "clip_a", assetId: "rec_a", sourceEndSec: 10, timelineEndSec: 10 }),
+						makeClip({
+							id: "clip_b",
+							assetId: "rec_b",
+							sourceEndSec: 10,
+							timelineStartSec: 10,
+							timelineEndSec: 20,
+						}),
+						makeClip({
+							id: "clip_c",
+							assetId: "rec_a",
+							sourceStartSec: 20,
+							sourceEndSec: 30,
+							timelineStartSec: 20,
+							timelineEndSec: 30,
+						}),
+					],
+				},
+				audioTracks: [
+					fragment({
+						id: "bed",
+						trackId: "bed",
+						clipId: "clip_a",
+						sourceStartSec: 5,
+						sourceEndSec: 10,
+						startMs: 5000,
+						endMs: 10_000,
+					}),
+					fragment({
+						id: "bed_2",
+						trackId: "bed",
+						clipId: "clip_b",
+						sourceStartSec: 0,
+						sourceEndSec: 10,
+						startMs: 10_000,
+						endMs: 20_000,
+						offsetMs: 5000,
+					}),
+					fragment({
+						id: "bed_3",
+						trackId: "bed",
+						clipId: "clip_c",
+						sourceStartSec: 20,
+						sourceEndSec: 25,
+						startMs: 20_000,
+						endMs: 25_000,
+						offsetMs: 15_000,
+					}),
+				],
+			});
+
+		it("gives a clip inserted inside it none of it", () => {
+			const before = threeClips();
+			const added = makeClip({
+				id: "clip_new",
+				assetId: "rec_c",
+				sourceEndSec: 4,
+				timelineEndSec: 4,
+			});
+			const [a, ...rest] = before.timeline.clips;
+			const next = withClipsChanged(before, [a, added, ...rest]);
+			expect(carried(next)).toEqual(carried(before));
+			expect(spans(next)).toEqual([
+				["bed", "clip_a", 5000, 10_000, 0],
+				["bed", "clip_b", 14_000, 24_000, 5000],
+				["bed", "clip_c", 24_000, 29_000, 15_000],
+			]);
+		});
+
+		it("gives a duplicated clip none of it", () => {
+			const before = threeClips();
+			const next = duplicateClip(before, "clip_a");
+			expect(carried(next)).toEqual(carried(before));
+		});
+
+		it("keeps the rest of it on its own footage when a clip under it is deleted", () => {
+			const next = removeClip(threeClips(), "clip_b");
+			expect(spans(next)).toEqual([
+				["bed", "clip_a", 5000, 10_000, 0],
+				["bed", "clip_c", 10_000, 15_000, 15_000],
+			]);
+		});
+
+		it("cuts the file with the footage when a clip under it is narrowed", () => {
+			// Two seconds off clip_b's head take the two seconds of bed that played over them:
+			// the jump in the file is where the footage was cut, and clip_c keeps its music.
+			const next = setClipSourceRange(threeClips(), "clip_b", 2, 10);
+			expect(spans(next)).toEqual([
+				["bed", "clip_a", 5000, 10_000, 0],
+				["bed", "clip_b", 10_000, 18_000, 7000],
+				["bed", "clip_c", 18_000, 23_000, 15_000],
+			]);
+			expect(musicLane(next)).toEqual([
+				[5000, 10_000],
+				[10_000, 23_000],
+			]);
+		});
+	});
+
+	it("still advances the offset of a fragment a rebuild re-cuts across two clips", () => {
+		// The repair the fold was added for: re-ventilating an orphan copies `offsetMs`
+		// verbatim into every piece, and the second piece must pick up where the first stops.
+		const doc = makeDoc({
+			timeline: {
+				...makeDoc().timeline,
+				clips: [
+					makeClip({ id: "clip_a", sourceEndSec: 10, timelineEndSec: 10 }),
+					makeClip({
+						id: "clip_b",
+						sourceStartSec: 20,
+						sourceEndSec: 30,
+						timelineStartSec: 10,
+						timelineEndSec: 20,
+					}),
+				],
+			},
+			audioTracks: [
+				fragment({
+					id: "bed",
+					trackId: "bed",
+					clipId: "clip_b",
+					sourceStartSec: 22,
+					sourceEndSec: 28,
+					startMs: 12_000,
+					endMs: 18_000,
+					offsetMs: 1000,
+				}),
+			],
+		});
+		const rebuilt = replaceTimeline(
+			doc,
+			[
+				{ startSec: 0, endSec: 10 },
+				{ startSec: 20, endSec: 24 },
+				{ startSec: 26, endSec: 30 },
+			],
+			"split clip_b",
+		);
+		expect(spans(rebuilt).map(([, , start, end, offset]) => [start, end, offset])).toEqual([
+			[12_000, 14_000, 1000],
+			[14_000, 18_000, 3000],
+		]);
+		expect(musicLane(rebuilt)).toEqual([[12_000, 18_000]]);
 	});
 });
 
@@ -1288,6 +1881,39 @@ describe("setClipSourceRange — the one shared clip-trim mutator", () => {
 		expect(next.timeline.clips[1]).toMatchObject({ timelineStartSec: 4, timelineEndSec: 14 });
 	});
 
+	it.each([
+		{ edited: "clip_b", firstEnd: 20, secondStart: 0, start: 20, end: 40 },
+		{ edited: "clip_a", firstEnd: 40, secondStart: 20, start: 0, end: 20 },
+	])("keeps the joined clip's full duration after editing $edited", (range) => {
+		const before = makeDoc({
+			timeline: {
+				...makeDoc().timeline,
+				clips: [
+					makeClip({
+						id: "clip_a",
+						sourceEndSec: range.firstEnd,
+						timelineEndSec: range.firstEnd,
+					}),
+					makeClip({
+						id: "clip_b",
+						sourceStartSec: range.secondStart,
+						sourceEndSec: 40,
+						timelineStartSec: range.firstEnd,
+						timelineEndSec: range.firstEnd + 40 - range.secondStart,
+					}),
+				],
+			},
+		});
+		const next = setClipSourceRange(before, range.edited, range.start, range.end);
+		expect(next.timeline.clips).toHaveLength(1);
+		expect(next.timeline.clips[0]).toMatchObject({
+			sourceStartSec: 0,
+			sourceEndSec: 40,
+			timelineStartSec: 0,
+			timelineEndSec: 40,
+		});
+	});
+
 	it("clamps/drops the trimmed clip's pills and refreshes the reflowed clip's ms cache", () => {
 		const next = setClipSourceRange(doc(), "clip_a", 0, 4);
 		const byId = Object.fromEntries(next.zoomRanges.map((z) => [z.id, z]));
@@ -1422,6 +2048,73 @@ describe("removeRegion — the one shared region-delete mutator", () => {
 	});
 });
 
+describe("withClipsChanged — rotation", () => {
+	it("does not join two media-contiguous clips that differ in rotation", () => {
+		const left = makeClip({ id: "clip_l", sourceStartSec: 0, sourceEndSec: 5 });
+		const right = makeClip({
+			id: "clip_r",
+			sourceStartSec: 5,
+			sourceEndSec: 10,
+			timelineStartSec: 5,
+			timelineEndSec: 10,
+		});
+		const doc = makeDoc();
+		const next = withClipsChanged(doc, [left, { ...right, rotation: 180 }]);
+		expect(next.timeline.clips).toHaveLength(2);
+		// Control: without the rotation they DO join.
+		expect(withClipsChanged(doc, [left, right]).timeline.clips).toHaveLength(1);
+	});
+});
+
+describe("setClipRotation — the one shared clip-rotation mutator", () => {
+	const anchor = {
+		clipId: "clip_a",
+		sourceStartSec: 1,
+		sourceEndSec: 2,
+		startMs: 1000,
+		endMs: 2000,
+	};
+	const doc = makeDoc({
+		timeline: { ...makeDoc().timeline, clips: [makeClip()] },
+		zoomRanges: [{ id: "z1", ...anchor, depth: 3, focus: { cx: 0.2, cy: 0.7 } }],
+		annotations: [
+			{
+				id: "blur",
+				...anchor,
+				type: "blur",
+				position: { x: 10, y: 20 },
+				size: { width: 30, height: 10 },
+			},
+			{
+				id: "text",
+				...anchor,
+				type: "text",
+				space: "frame",
+				position: { x: 10, y: 20 },
+				size: { width: 30, height: 10 },
+			},
+		] as unknown as AxcutDocument["annotations"],
+	});
+
+	it("turns the clip, and its zoom focus and footage blurs with it, not what sits on the frame", () => {
+		const turned = setClipRotation(doc, "clip_a", 180);
+		expect(turned.timeline.clips[0].rotation).toBe(180);
+		expect(turned.zoomRanges[0].focus).toEqual({ cx: 0.8, cy: expect.closeTo(0.3, 9) });
+		expect(turned.annotations[0].position).toEqual({ x: 60, y: 70 });
+		expect(turned.annotations[1].position).toEqual({ x: 10, y: 20 });
+
+		const back = setClipRotation(turned, "clip_a", 0);
+		expect(back.timeline.clips[0]).not.toHaveProperty("rotation");
+		expect(back.zoomRanges[0].focus).toEqual({ cx: expect.closeTo(0.2, 9), cy: 0.7 });
+	});
+
+	it("moves nothing when the clip already has that rotation", () => {
+		const upright = setClipRotation(doc, "clip_a", 0);
+		expect(upright.zoomRanges).toBe(doc.zoomRanges);
+		expect(upright.annotations).toBe(doc.annotations);
+	});
+});
+
 describe("removeClip — delete a clip, close the gap, drop its pills", () => {
 	const doc = () =>
 		makeDoc({
@@ -1466,6 +2159,50 @@ describe("removeClip — delete a clip, close the gap, drop its pills", () => {
 		// z_a's clip is gone → dropped; z_b's derived ms drops by the 10s clip_b moved.
 		expect(next.zoomRanges.map((z) => z.id)).toEqual(["z_b"]);
 		expect(next.zoomRanges[0]).toMatchObject({ startMs: 2000, endMs: 4000 });
+	});
+
+	// A shader effect is a region like a zoom: it moves with its clip and goes with it. Its
+	// definition goes with its last region, so no dead code stays in the document.
+	it("moves a shader effect with its clip, and drops it and its definition with the clip", () => {
+		const effect = {
+			id: "fx",
+			name: "Pass-through",
+			description: "",
+			contract: 1,
+			code: "fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv); }",
+			params: [],
+			origin: "agent" as const,
+		};
+		const range = (id: string, clipId: string, startMs: number) => ({
+			id,
+			clipId,
+			sourceStartSec: 2,
+			sourceEndSec: 4,
+			startMs,
+			endMs: startMs + 2000,
+			effectId: "fx",
+			values: {},
+			target: "image" as const,
+			lane: 0,
+		});
+		const before = { ...doc(), shaderEffects: [effect] };
+		const onB = removeClip(
+			{
+				...before,
+				shaderEffectRanges: [range("fx_a", "clip_a", 2000), range("fx_b", "clip_b", 12000)],
+			},
+			"clip_a",
+		);
+		expect(onB.shaderEffectRanges).toEqual([
+			expect.objectContaining({ id: "fx_b", startMs: 2000 }),
+		]);
+		expect(onB.shaderEffects).toEqual([effect]);
+		const gone = removeClip(
+			{ ...before, shaderEffectRanges: [range("fx_a", "clip_a", 2000)] },
+			"clip_a",
+		);
+		expect(gone.shaderEffectRanges).toEqual([]);
+		expect(gone.shaderEffects).toEqual([]);
 	});
 
 	it("preserves a bare clipId that is not a complete source anchor", () => {
@@ -1994,6 +2731,38 @@ describe("reanchorAcrossCut — rows follow the half they cover", () => {
 		]);
 	});
 });
+describe("insertAssetClip", () => {
+	const doc = () =>
+		makeDoc({
+			timeline: {
+				...makeDoc().timeline,
+				clips: [makeClip({ id: "clip_a", sourceStartSec: 0, sourceEndSec: 5 })],
+			},
+		});
+	const clip = (sourceStartSec: number, sourceEndSec: number) => ({
+		id: "clip_new",
+		assetId: "asset_1",
+		sourceStartSec,
+		sourceEndSec,
+		origin: "user" as const,
+		reason: "",
+	});
+
+	it("places the clip at the index, lays the timeline back to back", () => {
+		const next = insertAssetClip(doc(), 0, clip(20, 23));
+		expect(next.timeline.clips.map((c) => [c.id, c.timelineStartSec, c.timelineEndSec])).toEqual([
+			["clip_new", 0, 3],
+			["clip_a", 3, 8],
+		]);
+	});
+
+	it("clamps the index and folds media that continues its neighbour into it", () => {
+		const next = insertAssetClip(doc(), 99, clip(5, 9));
+		expect(next.timeline.clips).toMatchObject([
+			{ id: "clip_a", sourceStartSec: 0, sourceEndSec: 9 },
+		]);
+	});
+});
 
 // A voiceover laid across the split point. The audio lane's contract is `anchorAudioTrackFragments`
 // / `reanchorAudioTracks`: a take that covers two clips becomes one fragment per clip, with
@@ -2101,5 +2870,38 @@ describe("reanchorAcrossCut — a voiceover crossing the cut", () => {
 		for (let i = 1; i < ordered.length; i++) expect(ordered[i].fadeInMs).toBe(0);
 		for (let i = 0; i < ordered.length - 1; i++) expect(ordered[i].fadeOutMs).toBe(0);
 		expect(ordered.at(-1)?.fadeOutMs).toBe(400);
+	});
+});
+describe("setClipCrop", () => {
+	const crop = { x: 0, y: 0, width: 0.5, height: 0.5 };
+
+	it("sets and clears a clip's crop", () => {
+		const doc = makeDoc({
+			timeline: { ...makeDoc().timeline, clips: [makeClip()] },
+		});
+		const cropped = setClipCrop(doc, "clip_a", crop);
+		expect(cropped.timeline.clips[0].cropRegion).toEqual(crop);
+		expect(setClipCrop(cropped, "clip_a", null).timeline.clips[0].cropRegion).toBeUndefined();
+	});
+
+	it("makes one clip of two meeting neighbours once their crops match", () => {
+		const doc = makeDoc({
+			timeline: {
+				...makeDoc().timeline,
+				clips: [
+					makeClip({ id: "clip_a", cropRegion: crop }),
+					makeClip({
+						id: "clip_b",
+						sourceStartSec: 5,
+						sourceEndSec: 9,
+						timelineStartSec: 5,
+						timelineEndSec: 9,
+					}),
+				],
+			},
+		});
+		expect(setClipCrop(doc, "clip_b", crop).timeline.clips).toMatchObject([
+			{ id: "clip_a", sourceStartSec: 0, sourceEndSec: 9, cropRegion: crop },
+		]);
 	});
 });

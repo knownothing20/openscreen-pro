@@ -1,4 +1,28 @@
 {
+	"precise": {
+		"changed": "The window layout differs from the preset. Check the sidebar and crop or select again.",
+		"proceed": "Record this area anyway",
+		"border": "Recording border",
+		"preview": "Live crop preview",
+		"live": "Window layout may have changed. Recording continues. Check the sidebar and crop.",
+		"dismiss": "Dismiss",
+		"ratio": "Aspect ratio",
+		"free": "Free",
+		"presets": "Window presets",
+		"name": "Preset name",
+		"save": "Save",
+		"remove": "Remove",
+		"confirmRemove": "Confirm removal",
+		"presetError": "Use a unique name with letters, numbers or spaces. Check the preset file if this persists.",
+		"mismatch": "Window size changed. Select a new area."
+	},
+	"floatingCamera": {
+		"title": "Vista previa de cámara",
+		"show": "Mostrar vista previa de cámara",
+		"hide": "Ocultar vista previa de cámara",
+		"smaller": "Reducir vista previa",
+		"larger": "Ampliar vista previa"
+	},
 	"tooltips": {
 		"hideHUD": "Ocultar HUD",
 		"hideHUDTip": "Ocultar la barra. Vuelve a mostrarla desde el icono de la bandeja del sistema.",
@@ -61,6 +85,10 @@
 		"systemTip": "Cursor del sistema: tu cursor real, grabado en el video. Sin cambios de estilo ni zoom automático."
 	},
 	"sourceSelector": {
+		"noThumbnail": "Preview unavailable",
+		"restorePreview": "Restore and preview",
+		"restoreWindow": "Restore this window and refresh",
+		"noWindows": "Open or restore a window, then refresh.",
 		"loading": "Cargando fuentes...",
 		"screens": "Pantallas ({{count}})",
 		"windows": "Ventanas ({{count}})",

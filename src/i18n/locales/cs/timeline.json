@@ -1,63 +1,15 @@
 {
-	"cameraMotion": {
-		"title": "Pohyb kamery",
-		"positionX": "Vodorovná poloha",
-		"positionY": "Svislá poloha",
-		"size": "Velikost",
-		"roundness": "Zaoblení rohů",
-		"opacity": "Průhlednost",
-		"toPip": "Zpět na obraz v obraze",
-		"toFullscreen": "Na celou obrazovku",
-		"easing": "Zplynulení"
-	},
-	"screenMotion": {
-		"title": "Pohyb obrazovky",
-		"positionX": "Vodorovná poloha",
-		"positionY": "Svislá poloha",
-		"scale": "Měřítko",
-		"rotationX": "Náklon (X)",
-		"rotationY": "Otočení (Y)",
-		"rotationZ": "Náklon do strany (Z)",
-		"easing": "Zplynulení",
-		"focus": {
-			"title": "Zaostření",
-			"shape": "Tvar",
-			"angle": "Úhel",
-			"size": "Čistá oblast",
-			"softness": "Prolnutí",
-			"dimming": "Ztmavení",
-			"target": "Střed",
-			"centerX": "Vodorovný střed",
-			"centerY": "Svislý střed"
-		},
-		"transform": {
-			"title": "Transformace"
-		}
-	},
-	"easingNames": {
-		"linear": "Lineární",
-		"quadratic": "Kvadratická",
-		"cubic": "Kubická",
-		"quintic": "Kvintická",
-		"spring": "Pružina"
-	},
-	"marker": {
-		"seek": "Přejít na značku v {{time}}",
-		"edit": "Přejmenovat značku",
-		"delete": "Smazat značku",
-		"labelPlaceholder": "Popisek značky"
-	},
 	"buttons": {
 		"addZoom": "Přidat přiblížení v aktuálním čase",
 		"autoFocusAll": "Automatické zaostření všech přiblížení",
 		"autoFocusAllTip": "Všechna přiblížení sledují kurzor. Vypnuto: zaostření každého přiblížení volíte sami.",
 		"clearTimeline": "Odstranit všechna přiblížení, oříznutí, změny rychlosti, anotace a Celou kameru. Klipy, zvuk a titulky zůstanou.",
 		"addTrim": "Přidat oříznutí: odstraní část videa v aktuálním čase",
-		"split": "Split",
 		"addAnnotation": "Přidat text, šipku, obrázek nebo rozmazání v aktuálním čase",
 		"addSpeed": "Přidat změnu rychlosti v aktuálním čase",
 		"addCameraFullscreen": "Přidat Celou kameru: zobrazí kameru na celou obrazovku v aktuálním čase",
-		"addScreenMotion": "Přidat Pohyb obrazovky: posune obrazovku v aktuálním čase"
+		"addScreenMotion": "Přidat Pohyb obrazovky: posune obrazovku v aktuálním čase",
+		"split": "Split"
 	},
 	"hints": {
 		"pressZoom": "Stiskněte {{key}} pro přidání přiblížení",
@@ -83,6 +35,15 @@
 		"emptyText": "Prázdný text",
 		"cameraFullscreen": "Celá kamera",
 		"cameraFullscreenItem": "Celá kamera {{index}}"
+	},
+	"trails": {
+		"zoomIn": "Najetí: pohled se přibližuje až do začátku přiblížení",
+		"zoomOut": "Oddálení: pohled se po konci přiblížení znovu oddaluje",
+		"zoomInCut": "Oříznutí odstraní {{seconds}} s najetí. Export v místě střihu skočí.",
+		"zoomOutCut": "Oříznutí odstraní {{seconds}} s oddálení. Export v místě střihu skočí.",
+		"zoomInJunction": "Spoj klipů odstraní {{seconds}} s najetí. Export v místě spoje skočí.",
+		"zoomOutJunction": "Spoj klipů odstraní {{seconds}} s oddálení. Export v místě spoje skočí.",
+		"pan": "Posun: pohled přejede rovnou na další přiblížení"
 	},
 	"emptyState": {
 		"noVideo": "Žádné video nenačteno",
@@ -149,18 +110,90 @@
 		"importFileHint": "Přineste hudbu nebo zvukový soubor",
 		"recording": "Nahrávání",
 		"recordingHint": "Komentujte spolu s videem, které se přehrává při nahrávání",
+		"pause": "Pozastavit",
+		"resume": "Pokračovat",
+		"paused": "Pozastaveno",
+		"pausedHint": "Nahrávání i video jsou pozastavené. Pokračujte tlačítkem Pokračovat.",
 		"stop": "Zastavit",
 		"micDenied": "Přístup k mikrofonu byl odepřen",
 		"recordingUnavailable": "Nahrávání zde není dostupné",
+		"emptyRecording": "Nebyl nahrán žádný zvuk. Zkontrolujte mikrofon v nastavení zařízení a zkuste to znovu.",
 		"saveFailed": "Nepodařilo se uložit nahrávku",
 		"importFailed": "Nepodařilo se importovat zvukový soubor"
 	},
-	"focusShapes": {
-		"radial": "Reflektor",
-		"linear": "Pás"
+	"tracks": {
+		"annotation": "Vrstva anotace {{index}}",
+		"dragHint": "Tažením doleva nebo doprava posunete čas. Tažením nahoru nebo dolů změníte vrstvu; vyšší vrstvy jsou v popředí."
+	},
+	"layouts": {
+		"title": "Rozvržení",
+		"changeHere": "Změnit rozvržení zde",
+		"wholeVideo": "Celé video",
+		"sharedSettings": "Společné nastavení kamery",
+		"fromUntil": "Od {{start}} do {{end}}",
+		"noCamera": "K tomuto úseku není připojena kamera.",
+		"removeChange": "Odstranit změnu rozvržení",
+		"moveBoundary": "Přesunout změnu rozvržení",
+		"picture-in-picture": "Obraz v obraze",
+		"dual-frame": "Vedle sebe",
+		"vertical-stack": "Nahoře / dole",
+		"camera-only": "Pouze kamera",
+		"no-webcam": "Pouze obrazovka"
+	},
+	"cameraMotion": {
+		"toFullscreen": "Na celou obrazovku",
+		"toPip": "Zpět na obraz v obraze",
+		"size": "Velikost",
+		"opacity": "Průhlednost",
+		"positionX": "Vodorovná poloha",
+		"roundness": "Zaoblení rohů",
+		"positionY": "Svislá poloha",
+		"title": "Pohyb kamery",
+		"easing": "Zplynulení"
+	},
+	"screenMotion": {
+		"focus": {
+			"target": "Střed",
+			"shape": "Tvar",
+			"angle": "Úhel",
+			"softness": "Prolnutí",
+			"centerX": "Vodorovný střed",
+			"title": "Zaostření",
+			"centerY": "Svislý střed",
+			"dimming": "Ztmavení",
+			"size": "Čistá oblast"
+		},
+		"transform": {
+			"title": "Transformace"
+		},
+		"positionY": "Svislá poloha",
+		"title": "Pohyb obrazovky",
+		"positionX": "Vodorovná poloha",
+		"rotationZ": "Náklon do strany (Z)",
+		"rotationX": "Náklon (X)",
+		"rotationY": "Otočení (Y)",
+		"easing": "Zplynulení",
+		"scale": "Měřítko"
+	},
+	"easingNames": {
+		"cubic": "Kubická",
+		"linear": "Lineární",
+		"quintic": "Kvintická",
+		"spring": "Pružina",
+		"quadratic": "Kvadratická"
+	},
+	"marker": {
+		"labelPlaceholder": "Popisek značky",
+		"delete": "Smazat značku",
+		"seek": "Přejít na značku v {{time}}",
+		"edit": "Přejmenovat značku"
 	},
 	"focusTargets": {
-		"animation": "Sledovat pohyb",
-		"fixed": "Pevný bod"
+		"fixed": "Pevný bod",
+		"animation": "Sledovat pohyb"
+	},
+	"focusShapes": {
+		"linear": "Pás",
+		"radial": "Reflektor"
 	}
 }

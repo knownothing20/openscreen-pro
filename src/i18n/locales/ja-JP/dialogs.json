@@ -78,28 +78,37 @@
 	"fileDialogs": {
 		"saveGif": "エクスポートしたGIFを保存",
 		"saveVideo": "エクスポートした動画を保存",
-		"selectVideo": "動画ファイルを選択",
+		"selectVideoOrImage": "動画または画像を選択",
 		"selectAudio": "オーディオファイルを選択",
 		"saveProject": "OpenScreen プロジェクトを保存",
 		"openProject": "OpenScreen プロジェクトを開く",
 		"gifImage": "GIF 画像",
 		"mp4Video": "MP4 動画",
-		"videoFiles": "動画ファイル",
+		"videoAndImageFiles": "動画と画像",
 		"audioFiles": "オーディオファイル",
 		"openscreenProject": "OpenScreen プロジェクト",
-		"allFiles": "すべてのファイル"
+		"allFiles": "すべてのファイル",
+		"selectRecordingsFolder": "録画フォルダーを選択"
+	},
+	"recording": {
+		"lowDiskSpace": "録画を開始するのに十分なディスク容量がありません（空き容量は{{availableMb}} MBのみ）。空き容量を確保するか、別の録画フォルダーを選択してから、もう一度お試しください。",
+		"folderUnavailable": "録画フォルダー {{path}} にアクセスできません。ドライブを接続し直すか、録画モードで別のフォルダーを選択してください。",
+		"captureInterrupted": "画面キャプチャが {{duration}} 後に予期せず停止しました。それまでに録画された部分は保存されました。",
+		"captureLost": "画面キャプチャが予期せず停止し、使用できる内容は録画されませんでした。",
+		"audioLost": "音声の一部を録音できなかったため、その音声なしで録画を保存しました。"
+	},
+	"regionUnavailable": "範囲録画が利用できないため、全画面録画をブロックしました。Windows 録画ヘルパーを確認してください。",
+	"postRecording": {
+		"edit": "編集",
+		"message": "録画は保存されました。",
+		"title": "録画が完了しました",
+		"save": "保存",
+		"detail": "ファイル：{{fileName}}\n保存：フォルダーに表示し、次の録画に備えて待機\n編集：エディターを開いて編集を続ける"
 	},
 	"windowRegionName": "ウィンドウ範囲 {{width}}×{{height}}",
+	"windowLayoutChanged": "Window layout changed. Preview and confirm the crop again.",
 	"windowChanged": "ウィンドウを復元して再選択してください。",
 	"windowStopped": "最小化、終了またはサイズ変更のため保存中です。",
 	"regionName": "範囲 {{width}}×{{height}}",
-	"regionInvalid": "1 台の画面内で録画範囲を選び直してください。",
-	"regionUnavailable": "範囲録画が利用できないため、全画面録画をブロックしました。Windows 録画ヘルパーを確認してください。",
-	"postRecording": {
-		"title": "録画が完了しました",
-		"message": "録画は保存されました。",
-		"detail": "ファイル：{{fileName}}\n保存：フォルダーに表示し、次の録画に備えて待機\n編集：エディターを開いて編集を続ける",
-		"save": "保存",
-		"edit": "編集"
-	}
+	"regionInvalid": "1 台の画面内で録画範囲を選び直してください。"
 }

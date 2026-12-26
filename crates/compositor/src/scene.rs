@@ -158,6 +158,95 @@ pub struct ResolvedClipLayout {
     pub screen_cover: bool,
 }
 
+/// One source-time fragment of the layout partition, resolved by the same TS geometry as
+/// the default per-clip layout. Boundaries survive trims without restarting transitions.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneLayoutRegion {
+    pub clip_index: usize,
+    pub start_sec: f32,
+    pub end_sec: f32,
+    pub preset: String,
+    pub layout: ResolvedClipLayout,
+    pub webcam_reactive_zoom: bool,
+    #[serde(default)]
+    pub from_layout: Option<ResolvedClipLayout>,
+    #[serde(default)]
+    pub from_preset: Option<String>,
+    #[serde(default)]
+    pub from_webcam_reactive_zoom: Option<bool>,
+    /// Last contained-layout exit in source time. A zoom crossing it keeps its viewport.
+    #[serde(default)]
+    pub keep_screen_clip_from_sec: Option<f32>,
+    pub transition_start_sec: f32,
+    pub transition_sec: f32,
+}
+
+pub struct SampledLayout<'a> {
+    pub preset: &'a str,
+    pub layout: ResolvedClipLayout,
+    pub from_layout: Option<&'a ResolvedClipLayout>,
+    pub hard_cut: bool,
+    pub progress: f32,
+    pub screen_cover_mix: f32,
+    pub webcam_reactive_zoom: f32,
+    pub webcam_shadow: f32,
+    pub keep_screen_clip_from_sec: Option<f32>,
+}
+
+impl SceneLayoutRegion {
+    pub fn sample(&self, t: f32) -> SampledLayout<'_> {
+        let linear = if self.from_layout.is_some() && self.transition_sec > 0.0 {
+            ((t - self.transition_start_sec) / self.transition_sec).clamp(0.0, 1.0)
+        } else { 1.0 };
+        let progress = linear * linear * (3.0 - 2.0 * linear);
+        let mix = |a: f32, b: f32| if progress <= 0.0 { a } else if progress >= 1.0 { b }
+            else { a + (b - a) * progress };
+        let enabled = |on: bool| on as u8 as f32;
+        let shadow = |preset: &str| if preset == "picture-in-picture" { 1.0 } else { 0.0 };
+        let mut layout = self.layout.clone();
+        let mut screen_cover_mix = enabled(layout.screen_cover);
+        let mut reactive = enabled(self.webcam_reactive_zoom);
+        let mut webcam_shadow = shadow(&self.preset);
+        if let Some(from) = self.from_layout.as_ref() {
+            screen_cover_mix = mix(enabled(from.screen_cover), screen_cover_mix);
+            reactive = mix(enabled(self.from_webcam_reactive_zoom.unwrap_or(self.webcam_reactive_zoom)), reactive);
+            webcam_shadow = mix(shadow(self.from_preset.as_deref().unwrap_or(&self.preset)), webcam_shadow);
+            if linear < 1.0 {
+                let rect = |a: SceneRect, b: SceneRect| SceneRect {
+                    x: mix(a.x, b.x), y: mix(a.y, b.y),
+                    width: mix(a.width, b.width), height: mix(a.height, b.height),
+                };
+                let collapsed = |r: SceneRect| SceneRect { x: r.x + r.width / 2.0,
+                    y: r.y + r.height / 2.0, width: 0.0, height: 0.0 };
+                layout.screen_rect = rect(from.screen_rect, layout.screen_rect);
+                layout.webcam_rect = match (from.webcam_rect, layout.webcam_rect) {
+                    (Some(a), Some(b)) => Some(rect(a, b)),
+                    (None, Some(b)) => Some(rect(collapsed(b), b)),
+                    (Some(a), None) => Some(rect(a, collapsed(a))),
+                    _ => None,
+                };
+                // Keep the crop policy through the morph. Its mask is blended separately;
+                // switching the flag at the boundary exposes the entire zoomed footage.
+                layout.screen_cover = from.screen_cover || layout.screen_cover;
+                // A missing camera is a scaled-down endpoint of the visible one, not a
+                // square mask. Keep its relative roundness while its rectangle collapses.
+                layout.webcam_radius_frac = match (from.webcam_rect, self.layout.webcam_rect) {
+                    (Some(_), None) => from.webcam_radius_frac,
+                    (None, Some(_)) => self.layout.webcam_radius_frac,
+                    _ => Some(mix(from.webcam_radius_frac.unwrap_or(0.0),
+                        layout.webcam_radius_frac.unwrap_or(0.0))),
+                };
+                layout.webcam_shape = Some("rectangle".to_owned());
+            }
+        }
+        SampledLayout { preset: &self.preset, layout, from_layout: self.from_layout.as_ref(),
+            hard_cut: self.from_layout.is_none() || self.transition_sec <= 0.0,
+            keep_screen_clip_from_sec: self.keep_screen_clip_from_sec,
+            progress, screen_cover_mix, webcam_reactive_zoom: reactive, webcam_shadow }
+    }
+}
+
 /// Rect normalisé 0..1 du cadre de sortie : x, y en haut-gauche ; width, height.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -193,6 +282,8 @@ pub struct SceneEffects {
     pub blur: f32,
     /// 0..1 force de l'ombre.
     pub shadow: f32,
+    #[serde(default)]
+    pub webcam_shadow: Option<f32>,
     /// Slider Roundness, en FRACTION du petit côté du cadre de sortie.
     ///
     /// Toute longueur qui traverse ce contrat est une fraction, jamais un nombre de pixels, et
@@ -553,6 +644,109 @@ pub struct SceneCameraFullscreenRegion {
     pub clip_index: Option<usize>,
     pub start_sec: f64,
     pub end_sec: f64,
+    /// La région commence avant ce morceau : un trim ou une frontière de clip l'a coupée, et
+    /// `start_sec` est un bord de coupe, pas son vrai début. Pas de montée ici, plein cadre dès
+    /// la première frame, comme un zoom dont l'ease-in tombe hors du clip.
+    #[serde(default)]
+    pub continues_before: bool,
+    /// Pendant de `continues_before` à la fin : pas de descente au bord de la coupe.
+    #[serde(default)]
+    pub continues_after: bool,
+}
+
+/// Un fragment de région d'effet shader (`docs/shader-effects.md`, B.5). Temps source du clip,
+/// comme les autres régions ; la définition (code, paramètres) voyage avec chaque fragment.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneShaderEffect {
+    #[serde(default)]
+    pub clip_index: Option<usize>,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    /// L'étendue de la pilule ENTIÈRE en temps programme, d'où `ctx.region`. Absente : la
+    /// progression court sur le fragment, en temps source.
+    #[serde(default)]
+    pub programme_start_sec: Option<f64>,
+    #[serde(default)]
+    pub programme_end_sec: Option<f64>,
+    #[serde(default)]
+    pub target: ShaderEffectTarget,
+    /// Version du contrat. Une version que ce compositeur ne connaît pas ne se dessine pas.
+    #[serde(default = "default_contract")]
+    pub contract: u32,
+    /// Le WGSL de l'agent : une `fn effect(uv: vec2<f32>) -> vec4<f32>`.
+    pub code: String,
+    /// Les paramètres déclarés, dans l'ordre de la struct `FxParams` générée.
+    #[serde(default)]
+    pub params: Vec<ShaderParamDecl>,
+    /// Les valeurs, déjà normalisées par l'app : un nombre, ou 2 ou 4 floats.
+    #[serde(default)]
+    pub values: std::collections::HashMap<String, ShaderParamValue>,
+    /// Les paramètres animés : nom → images clés triées par `at_sec`. Une piste remplace la valeur
+    /// de `values` ; absente (le cas courant), le paramètre garde sa valeur fixe.
+    #[serde(default)]
+    pub animate: std::collections::HashMap<String, Vec<ShaderKeyframe>>,
+    /// Le fichier de l'image que lit `image()` (PNG ou JPEG). Absent, le cas courant : l'effet
+    /// n'a ni `image()` ni son binding, et compile comme avant que les images existent.
+    #[serde(default)]
+    pub image: Option<String>,
+}
+
+/// Une image clé d'un paramètre animé. `at_sec` est compté depuis le début de la pilule, sur
+/// l'horloge de `ctx.region.z`. La courbe va de cette image clé à la suivante : linéaire par
+/// défaut, `bezier` (x1, y1, x2, y2), `spring` (le rebond, 0 à 0,9) ou `hold` (palier).
+///
+/// Des champs optionnels plutôt qu'une enum, pour la même raison que `SceneAnnotation::space` :
+/// une forme de courbe inconnue d'un binaire plus ancien retombe sur le linéaire au lieu de faire
+/// échouer toute la scène.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShaderKeyframe {
+    pub at_sec: f32,
+    pub value: ShaderParamValue,
+    #[serde(default)]
+    pub bezier: Option<[f32; 4]>,
+    #[serde(default)]
+    pub spring: Option<f32>,
+    #[serde(default)]
+    pub hold: bool,
+}
+
+fn default_contract() -> u32 {
+    crate::shader_fx::CONTRACT
+}
+
+/// Ce qu'un effet transforme : l'image sans les textes, les textes seuls, ou les deux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShaderEffectTarget {
+    #[default]
+    Image,
+    Text,
+    Both,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ShaderParamDecl {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: ShaderParamType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShaderParamType {
+    Number,
+    Toggle,
+    Color,
+    Point,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum ShaderParamValue {
+    Scalar(f32),
+    Vector(Vec<f32>),
 }
 
 /// La cible d'un mouvement d'ÉCRAN, telle que l'auteur l'a écrite.
@@ -937,6 +1131,11 @@ pub struct SceneCursorSprite {
     /// shaders le modèlent au lieu d'extruder le sprite, qui reste l'art en 2D.
     #[serde(default)]
     pub sculpt: Option<String>,
+    /// Le verre de cet état à plat, `"<thème>/<état>"` comme `sculpt` mais 3D éteinte comprise :
+    /// le shader dessine ce modèle en lentille de verre posée sur l'image (mode 19,
+    /// `frame_geometry::cursor_glass_cb`) au lieu du sprite, qui ne sert plus qu'au sélecteur.
+    #[serde(default)]
+    pub glass: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -1006,6 +1205,43 @@ pub enum SceneAudioTrackKind {
     #[default]
     Music,
     Voiceover,
+}
+
+/// One click to be heard: `time_sec` is its place on the OUTPUT programme, `gain` the linear
+/// level of the hit (side clicks a little quieter than the left), `release` which of the two
+/// samples to play.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneClickHit {
+    pub time_sec: f64,
+    #[serde(default = "default_one")]
+    pub gain: f32,
+    #[serde(default)]
+    pub release: bool,
+}
+
+/// The "mouse clicks" toggle: the recorded click times, already projected onto the programme,
+/// plus the two hit samples to play them with.
+///
+/// Deliberately not an imported audio track. A bed baked into one file cannot follow an edit —
+/// `SceneAudioTrack`'s content is placed, never stretched, so every hit after a speed region
+/// drifts — while hits laid out here are positioned by the app's own projection, the same one
+/// imported audio tracks are placed with, so they cannot disagree with the picture.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneClickSound {
+    /// Absolute paths to the press and release samples, 48 kHz-friendly WAV files. `default` for
+    /// the usual reason: a half-written block must cost the sound, never the whole scene parse.
+    #[serde(default)]
+    pub down_path: String,
+    #[serde(default)]
+    pub up_path: String,
+    #[serde(default)]
+    pub hits: Vec<SceneClickHit>,
+}
+
+fn default_one() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -1155,6 +1391,8 @@ pub struct Scene {
     /// d'écran.
     #[serde(default)]
     pub screen_motion_regions: Vec<SceneScreenMotionRegion>,
+    #[serde(default)]
+    pub layout_regions: Vec<SceneLayoutRegion>,
     pub cursor: SceneCursor,
     /// Global audio finishing. Default keeps old scene payloads bit-for-bit compatible.
     #[serde(default)]
@@ -1163,12 +1401,27 @@ pub struct Scene {
     /// absent from every scene written before this, and from a project with none.
     #[serde(default)]
     pub audio_tracks: Vec<SceneAudioTrack>,
+    /// Click hits for the "mouse clicks" toggle. `#[serde(default)]`: an empty `hits` is the
+    /// same as the field being absent, which is every scene written before this.
+    #[serde(default)]
+    pub click_sound: SceneClickSound,
     /// Crop écran par clip, dans le même ordre que `clips` (`cropByClip` côté TS).
     #[serde(default)]
     pub crop_by_clip: Vec<Option<SceneCrop>>,
+    /// Half turn of each clip's main picture, same order as `clips` (`rotationByClip` on
+    /// the TS side). Values are 0 or 180; any other u16 is treated as upright. Absent in every
+    /// scene written before it.
+    #[serde(default)]
+    pub rotation_by_clip: Vec<u16>,
     /// Effet d'arrière-plan de la webcam. Absent = aucun effet.
     #[serde(default)]
     pub webcam_effect: Option<SceneWebcamEffect>,
+    /// Camera only: shadow lift, skin softness, warmth and saturation delta.
+    #[serde(default)]
+    pub webcam_tone: [f32; 4],
+    /// Effets shader écrits par un agent (`shader_fx`). Absent = aucun.
+    #[serde(default)]
+    pub shader_effects: Vec<SceneShaderEffect>,
     /// État de rendu interne, positionné par `for_clip_window` (jamais envoyé par l'app).
     #[serde(skip)]
     pub(crate) active_clip_index: usize,
@@ -1193,10 +1446,139 @@ pub struct Scene {
     pub output: SceneOutput,
 }
 
+/// What `Scene::cursor_breaks` returns: the break sets a cursor track needs, one smoothed
+/// track each, which of them the clip reads, and the source window of the clip's chain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorBreaks {
+    pub sets: Vec<Vec<f32>>,
+    pub active: usize,
+    pub window: (f32, f32),
+}
+
+impl CursorBreaks {
+    /// The breaks the clip's track is smoothed with.
+    pub fn active_set(&self) -> &[f32] {
+        &self.sets[self.active]
+    }
+}
+
 impl Scene {
+    /// Whether clip `index` goes on exactly where the clip before it stopped, on the same file:
+    /// a split with nothing removed between the two.
+    fn continues_previous_clip(&self, index: usize) -> bool {
+        let (Some(previous), Some(clip)) =
+            (index.checked_sub(1).and_then(|i| self.clips.get(i)), self.clips.get(index))
+        else {
+            return false;
+        };
+        previous.screen_path == clip.screen_path
+            && (previous.source_end_sec - clip.source_start_sec).abs() < 1e-3
+    }
+
+    /// The first clip of the chain clip `clip_index` belongs to: the run of clips that play one
+    /// unbroken stretch of one file. A cut (footage removed, or another file) starts a new chain;
+    /// a plain split does not.
+    pub fn cursor_chain_start(&self, clip_index: usize) -> Option<usize> {
+        self.clips.get(clip_index)?;
+        let mut start = clip_index;
+        while self.continues_previous_clip(start) {
+            start -= 1;
+        }
+        Some(start)
+    }
+
+    /// Where the cursor spring restarts while clip `clip_index` plays
+    /// (`CursorTrack::smoothed_with_breaks`): the source start of its chain
+    /// (`cursor_chain_start`), and nothing else. Every clip of a chain gets the same restart, so
+    /// a plain split neither resets the cursor nor forgets the cut the chain started at; another
+    /// clip's start on the same file is no cut in this one and never resets it mid-window. The
+    /// clips are addressed by index, as everywhere else in the scene, so no path comparison
+    /// picks the clip.
+    pub fn cursor_break_for_clip(&self, clip_index: usize) -> Option<f32> {
+        let start = self.cursor_chain_start(clip_index)?;
+        Some(self.clips[start].source_start_sec as f32)
+    }
+
+    /// Every chain of the timeline (`cursor_chain_start`) as its first clip and the source window
+    /// it plays, in timeline order.
+    fn cursor_chains(&self) -> Vec<(usize, f64, f64)> {
+        let mut chains: Vec<(usize, f64, f64)> = Vec::new();
+        for (index, clip) in self.clips.iter().enumerate() {
+            match chains.last_mut() {
+                Some(chain) if self.continues_previous_clip(index) => chain.2 = clip.source_end_sec,
+                _ => chains.push((index, clip.source_start_sec, clip.source_end_sec)),
+            }
+        }
+        chains
+    }
+
+    /// Whether clips `a` and `b` read one cursor track: the same file, turned the same way.
+    fn same_cursor_track(&self, a: usize, b: usize) -> bool {
+        let turned = |i: usize| self.rotation_by_clip.get(i) == Some(&180);
+        self.clips[a].screen_path == self.clips[b].screen_path
+            && turned(a) == turned(b)
+    }
+
+    /// The smoothed cursor tracks the chains on clip `clip_index`'s track need, and the one it
+    /// reads. A track restarts its spring at every break it is given, so one track serves every
+    /// chain whose window holds no other chain's start: in a timeline of plain trims and cuts,
+    /// one track for the whole file, and crossing a cut changes no track. Only chains that
+    /// overlap, the same footage played twice, need a track of their own. Preview and export
+    /// both read this, so they smooth with the same breaks.
+    pub fn cursor_breaks(&self, clip_index: usize) -> Option<CursorBreaks> {
+        // The smoother's own tolerance (`serves` in live.rs): a chain that ends even half a
+        // millisecond after another chain's start must not share its restart.
+        const EPS: f64 = 1e-6;
+        self.clips.get(clip_index)?;
+        let chains = self.cursor_chains();
+        let mine = chains.iter().rposition(|chain| chain.0 <= clip_index)?;
+        let inside = |t: f64, (start, end): (f64, f64)| t > start + EPS && t < end - EPS;
+        let mut groups: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut active = 0;
+        for (k, &(first, start, end)) in chains.iter().enumerate() {
+            if !self.same_cursor_track(first, chains[mine].0) {
+                continue;
+            }
+            let fits = |group: &Vec<(f64, f64)>| {
+                group.iter().all(|&other| !inside(other.0, (start, end)) && !inside(start, other))
+            };
+            let group = match groups.iter().position(fits) {
+                Some(group) => group,
+                None => {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                }
+            };
+            groups[group].push((start, end));
+            if k == mine {
+                active = group;
+            }
+        }
+        let sets = groups
+            .iter()
+            .map(|group| {
+                let mut breaks: Vec<f32> = group.iter().map(|&(start, _)| start as f32).collect();
+                breaks.sort_by(f32::total_cmp);
+                breaks.dedup();
+                breaks
+            })
+            .collect();
+        let (_, start, end) = chains[mine];
+        Some(CursorBreaks { sets, active, window: (start as f32, end as f32) })
+    }
+
+    pub fn layout_at(&self, t: f32) -> Option<SampledLayout<'_>> {
+        self.layout_regions.iter().find(|r| r.clip_index == self.active_clip_index
+            && t >= r.start_sec && t < r.end_sec).map(|r| r.sample(t))
+    }
     /// Parse le JSON produit par `buildSceneDescription` (TS).
     pub fn from_json(json: &str) -> anyhow::Result<Scene> {
         Ok(serde_json::from_str(json)?)
+    }
+
+    /// Whether the clip being composed is turned by 180°.
+    pub fn screen_turned(&self) -> bool {
+        self.rotation_by_clip.get(self.active_clip_index) == Some(&180)
     }
 
     /// Copie de scène limitée aux régions du clip actif. `clipIndex` est l'identité fiable
@@ -1237,8 +1619,12 @@ impl Scene {
         scene.screen_motion_regions.retain(|region| {
             belongs(region.clip_index, region.start_sec, region.end_sec)
         });
+        scene.layout_regions.retain(|region| belongs(Some(region.clip_index), region.start_sec as f64, region.end_sec as f64));
         scene.annotations.retain(|annotation| {
             belongs(annotation.clip_index, annotation.start_sec, annotation.end_sec)
+        });
+        scene.shader_effects.retain(|effect| {
+            belongs(effect.clip_index, effect.start_sec, effect.end_sec)
         });
         // Le layout dépend de la FORME de la source du clip (dimensions natives × crop), qui
         // varie d'un clip à l'autre. On installe donc celui du clip composé dans les champs
@@ -1362,6 +1748,24 @@ mod tests {
     }
 
     #[test]
+    fn a_click_sound_payload_reads_the_apps_camel_case_names() {
+        let clicks: SceneClickSound = serde_json::from_str(
+            r#"{"downPath":"/u/click-down.wav","upPath":"/u/click-up.wav","hits":[
+                {"timeSec":2.5,"gain":0.7,"release":true},{"timeSec":4.0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(clicks.down_path, "/u/click-down.wav");
+        assert_eq!(clicks.hits.len(), 2);
+        assert_eq!(clicks.hits[0].time_sec, 2.5);
+        assert!(clicks.hits[0].release);
+        // A hit that carries no level is a full-strength press.
+        assert_eq!(clicks.hits[1].gain, 1.0);
+        // And a scene from before the field reads as no hits, not as a parse failure.
+        assert!(SceneClickSound::default().hits.is_empty());
+        assert!(serde_json::from_str::<SceneClickSound>("{}").unwrap().hits.is_empty());
+    }
+
+    #[test]
     fn parses_color_and_image_backgrounds() {
         let color = r##"{"clips":[],"layout":{"preset":"no-webcam","webcamSize":1,"webcamShape":"rectangle","webcamMirror":false,"webcamPosition":null,"webcamReactiveZoom":false},"effects":{"padding":0,"blur":false,"shadow":0,"roundnessFrac":0,"motionBlur":0},"background":{"kind":"color","color":"#123456"},"zoomRegions":[],"cursor":{"show":false,"size":1,"smoothing":0,"motionBlur":0,"clickBounce":0,"clipToBounds":false,"theme":"default"},"cropByClip":[],"output":{"width":1280,"height":720,"fps":30}}"##;
         let s = Scene::from_json(color).expect("parse color");
@@ -1434,6 +1838,11 @@ mod tests {
         assert!(s.layout.webcam_rect.is_none());
         assert_eq!(s.layout.preset, "picture-in-picture");
         assert!(s.webcam_effect.is_none());
+        assert_eq!(s.webcam_tone, [0.0; 4]);
+        let mut edited: serde_json::Value = serde_json::from_str(json).unwrap();
+        edited["webcamTone"] = serde_json::json!([0.5, 0.25, -0.25, 0.75]);
+        let edited = Scene::from_json(&edited.to_string()).unwrap();
+        assert_eq!(edited.webcam_tone, [0.5, 0.25, -0.25, 0.75]);
     }
 
     #[test]
@@ -1590,6 +1999,25 @@ mod annotation_tests {
     }
 
     #[test]
+    fn rotation_by_clip_defaults_empty_and_reads_the_active_clip() {
+        let scene = Scene::from_json(&scene_json("[]")).expect("parse");
+        assert!(scene.rotation_by_clip.is_empty());
+        assert!(!scene.screen_turned());
+        let mut turned = scene.clone();
+        turned.rotation_by_clip = vec![0, 180];
+        assert!(!turned.for_clip_window(0, 0.0, 1.0).screen_turned());
+        assert!(turned.for_clip_window(1, 0.0, 1.0).screen_turned());
+        // Only a half turn counts; anything else stays upright.
+        turned.rotation_by_clip = vec![90];
+        assert!(!turned.for_clip_window(0, 0.0, 1.0).screen_turned());
+        // The field arrives from the app as `rotationByClip`.
+        let json = scene_json("[]").replace(r#""cropByClip":[]"#, r#""cropByClip":[],"rotationByClip":[180]"#);
+        let parsed = Scene::from_json(&json).expect("parse rotationByClip");
+        assert_eq!(parsed.rotation_by_clip, vec![180]);
+        assert!(parsed.screen_turned());
+    }
+
+    #[test]
     fn for_clip_window_still_falls_back_to_window_overlap_without_a_clip_index() {
         // Vieux payload : rien ne dit à quel clip la région appartient, le chevauchement de
         // fenêtre reste la seule réponse disponible. C'est le REPLI, pas une seconde condition.
@@ -1603,5 +2031,107 @@ mod annotation_tests {
             filtered.annotations.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             vec!["in-window"]
         );
+    }
+}
+
+#[cfg(test)]
+mod cursor_break_tests {
+    use super::*;
+
+    fn scene_with_clips(clips: &[(&str, f64, f64)]) -> Scene {
+        let clips: Vec<String> = clips
+            .iter()
+            .map(|(path, start, end)| {
+                format!(
+                    r#"{{"screenPath":"{path}","webcamPath":"","sourceStartSec":{start},"sourceEndSec":{end},"webcamOffsetSec":0}}"#
+                )
+            })
+            .collect();
+        let json = format!(
+            r##"{{"clips":[{}],"layout":{{"preset":"no-webcam","webcamSize":1,"webcamShape":"rectangle","webcamMirror":false,"webcamPosition":null,"webcamReactiveZoom":false}},"effects":{{"padding":0,"blur":false,"shadow":0,"roundnessFrac":0,"motionBlur":0}},"background":{{"kind":"color","color":"#000000"}},"zoomRegions":[],"cursor":{{"show":false,"size":1,"smoothing":0,"motionBlur":0,"clickBounce":0,"clipToBounds":false,"theme":"default"}},"cropByClip":[],"output":{{"width":1920,"height":1080,"fps":30}}}}"##,
+            clips.join(",")
+        );
+        Scene::from_json(&json).expect("scene")
+    }
+
+    #[test]
+    fn each_clip_restarts_at_its_own_start_only() {
+        // A = [0, 6] and B = [2, 4] on one file: B's start is no cut inside A.
+        let scene = scene_with_clips(&[("a.mp4", 0.0, 6.0), ("a.mp4", 2.0, 4.0)]);
+        assert_eq!(scene.cursor_break_for_clip(0), Some(0.0));
+        assert_eq!(scene.cursor_break_for_clip(1), Some(2.0));
+        assert_eq!(scene.cursor_break_for_clip(2), None, "no such clip");
+    }
+
+    #[test]
+    fn a_clip_that_continues_the_one_before_it_does_not_restart() {
+        // A trim removed 4..6: the segment after the cut restarts, a plain split at 2 does not.
+        let scene = scene_with_clips(&[
+            ("C:/Capture.mp4", 0.0, 2.0),
+            ("C:/Capture.mp4", 2.0, 4.0),
+            ("C:/Capture.mp4", 6.0, 9.0),
+            ("other.mp4", 9.0, 12.0),
+        ]);
+        assert_eq!(scene.cursor_break_for_clip(1), Some(0.0), "same file, source runs on");
+        assert_eq!(scene.cursor_break_for_clip(2), Some(6.0), "footage was removed before it");
+        assert_eq!(scene.cursor_break_for_clip(3), Some(9.0), "another file");
+    }
+
+    #[test]
+    fn case_distinct_sidecar_paths_have_distinct_restarts() {
+        let scene = scene_with_clips(&[("Take.mp4", 0.0, 2.0), ("take.mp4", 2.0, 4.0)]);
+        assert_eq!(scene.cursor_break_for_clip(1), Some(2.0));
+        assert_eq!(scene.cursor_breaks(0).unwrap().active_set(), &[0.0]);
+        assert_eq!(scene.cursor_breaks(1).unwrap().active_set(), &[2.0]);
+    }
+
+    #[test]
+    fn a_split_after_a_cut_keeps_the_restart_of_the_cut() {
+        // [0, 1], then a cut to 2, then a plain split at 2.05: the third clip must keep the
+        // restart at 2, or it falls back on a spring that crossed the removed footage.
+        let scene = scene_with_clips(&[("a.mp4", 0.0, 1.0), ("a.mp4", 2.0, 2.05), ("a.mp4", 2.05, 4.0)]);
+        assert_eq!(scene.cursor_chain_start(1), Some(1));
+        assert_eq!(scene.cursor_chain_start(2), Some(1));
+        assert_eq!(scene.cursor_break_for_clip(1), Some(2.0));
+        assert_eq!(scene.cursor_break_for_clip(2), Some(2.0), "the chain's restart, not none");
+    }
+
+    #[test]
+    fn cuts_that_do_not_overlap_share_one_track() {
+        // Two trims on one file and another file between: one track per file, so crossing a
+        // cut never asks for another one.
+        let scene = scene_with_clips(&[
+            ("a.mp4", 0.0, 2.0),
+            ("a.mp4", 3.0, 5.0),
+            ("b.mp4", 0.0, 1.0),
+            ("a.mp4", 7.0, 9.0),
+        ]);
+        let first = scene.cursor_breaks(0).unwrap();
+        assert_eq!(first.sets, vec![vec![0.0, 3.0, 7.0]]);
+        assert_eq!(first.window, (0.0, 2.0));
+        assert_eq!(scene.cursor_breaks(3).unwrap().active_set(), first.active_set());
+        assert_eq!(scene.cursor_breaks(2).unwrap().sets, vec![vec![0.0]], "b's own track");
+    }
+
+    #[test]
+    fn a_chain_that_ends_just_after_another_starts_does_not_share_its_restart() {
+        // [0, 2.0005) still plays at 2, where the chain [2, 4) restarts.
+        let scene = scene_with_clips(&[("a.mp4", 0.0, 2.0005), ("b.mp4", 0.0, 1.0), ("a.mp4", 2.0, 4.0)]);
+        assert_eq!(scene.cursor_breaks(0).unwrap().active_set(), &[0.0][..]);
+        assert_eq!(scene.cursor_breaks(2).unwrap().active_set(), &[2.0][..]);
+        let touching = scene_with_clips(&[("a.mp4", 0.0, 2.0), ("b.mp4", 0.0, 1.0), ("a.mp4", 2.0, 4.0)]);
+        assert_eq!(touching.cursor_breaks(0).unwrap().sets, vec![vec![0.0, 2.0]], "disjoint windows share");
+    }
+
+    #[test]
+    fn footage_played_twice_gets_a_track_of_its_own() {
+        // B = [2, 4] plays inside A = [0, 6]: its restart at 2 must not reach A.
+        let scene = scene_with_clips(&[("a.mp4", 0.0, 6.0), ("a.mp4", 2.0, 4.0), ("a.mp4", 8.0, 9.0)]);
+        let a = scene.cursor_breaks(0).unwrap();
+        let b = scene.cursor_breaks(1).unwrap();
+        assert_eq!(a.sets, vec![vec![0.0, 8.0], vec![2.0]]);
+        assert_eq!((a.active_set(), b.active_set()), (&[0.0, 8.0][..], &[2.0][..]));
+        assert_eq!(scene.cursor_breaks(2).unwrap().active_set(), &[0.0, 8.0][..]);
+        assert_eq!(scene.cursor_breaks(3), None, "no such clip");
     }
 }

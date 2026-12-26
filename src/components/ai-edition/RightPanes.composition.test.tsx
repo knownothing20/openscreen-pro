@@ -3,10 +3,11 @@
 // pixel shapes: the Original row and Auto only exist, or only die, under those conditions.
 
 import "@testing-library/jest-dom";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "@/contexts/I18nContext";
 import { LOCALE_STORAGE_KEY } from "@/i18n/config";
+import { addLayoutChange, layoutRuns, setLayoutPreset } from "@/lib/ai-edition/document/layout";
 import type { AxcutDocument } from "@/lib/ai-edition/schema";
 import { createEmptyDocument } from "@/lib/ai-edition/schema";
 import { useProjectStore } from "@/lib/ai-edition/store/projectStore";
@@ -79,10 +80,20 @@ function frameSettings() {
 beforeEach(() => {
 	localStorage.clear();
 	useProjectStore.setState({ document: null });
+	// jsdom has none, and a Radix tooltip measures its trigger when it opens.
+	vi.stubGlobal(
+		"ResizeObserver",
+		class {
+			observe = () => undefined;
+			unobserve = () => undefined;
+			disconnect = () => undefined;
+		},
+	);
 });
 afterEach(() => {
 	cleanup();
 	localStorage.clear();
+	vi.unstubAllGlobals();
 });
 
 describe("the frame row persists the pick", () => {
@@ -90,6 +101,24 @@ describe("the frame row persists the pick", () => {
 		(useProjectStore.getState().document?.legacyEditor as Record<string, unknown>)?.[key];
 	const pick = (row: string, label: string) =>
 		within(screen.getByRole("group", { name: row })).getByRole("button", { name: label });
+
+	it("keeps device frames available after a block passage returns to picture in picture", async () => {
+		const base = documentWithShapes([[1920, 1080]]);
+		base.assets[0].cameraTrack = {
+			sourcePath: "/camera.mp4",
+			startMs: 0,
+			offsetMs: 0,
+			visible: true,
+		};
+		const block = addLayoutChange(base, 2, "dual-frame");
+		const doc = setLayoutPreset(block, layoutRuns(block)[1].ids[0], "picture-in-picture");
+		mount(doc);
+		for (const label of ["Window", "Laptop", "Phone", "Screen"]) {
+			expect(pick("Style", label)).toBeEnabled();
+		}
+		fireEvent.click(pick("Style", "Laptop"));
+		await waitFor(() => expect(stored("frame")).toBe("laptop"));
+	});
 
 	it("writes each frame to the document, with no option withheld", async () => {
 		mount(documentWithShapes([[1920, 1080]]));
@@ -179,9 +208,16 @@ describe("the format row", () => {
 				]),
 				locale,
 			);
-			const read = ["16:9 · 1920×1080", "9:16 · 1080×1920"].map((name) =>
-				screen.getByRole("button", { name }).getAttribute("title"),
-			);
+			// The shared tooltip, opened by a keyboard focus: the count is its accessible description.
+			const read = ["16:9 · 1920×1080", "9:16 · 1080×1920"].map((name) => {
+				const button = screen.getByRole("button", { name });
+				fireEvent.keyDown(window, { key: "Tab" });
+				act(() => button.focus());
+				const description = button.getAttribute("aria-describedby");
+				const text = description ? document.getElementById(description)?.textContent : null;
+				act(() => button.blur());
+				return text;
+			});
 			cleanup();
 			return read;
 		};

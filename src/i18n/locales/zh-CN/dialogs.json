@@ -78,28 +78,37 @@
 	"fileDialogs": {
 		"saveGif": "保存导出的 GIF",
 		"saveVideo": "保存导出的视频",
-		"selectVideo": "选择视频文件",
+		"selectVideoOrImage": "选择视频或图片",
 		"selectAudio": "选择音频文件",
 		"saveProject": "保存 OpenScreen 项目",
 		"openProject": "打开 OpenScreen 项目",
 		"gifImage": "GIF 图片",
 		"mp4Video": "MP4 视频",
-		"videoFiles": "视频文件",
+		"videoAndImageFiles": "视频和图片",
 		"audioFiles": "音频文件",
 		"openscreenProject": "OpenScreen 项目",
-		"allFiles": "所有文件"
+		"allFiles": "所有文件",
+		"selectRecordingsFolder": "选择录制文件夹"
+	},
+	"recording": {
+		"lowDiskSpace": "磁盘空间不足，无法开始录制（仅剩 {{availableMb}} MB 可用空间）。请释放空间或选择其他录制文件夹，然后重试。",
+		"folderUnavailable": "无法访问录制文件夹 {{path}}。请重新连接其所在的驱动器，或在“录制”模式中选择其他文件夹。",
+		"captureInterrupted": "屏幕捕获在 {{duration}} 后意外停止。此前录制的部分已保存。",
+		"captureLost": "屏幕捕获意外停止，未录制到可用的内容。",
+		"audioLost": "部分音频无法录制，因此录制内容已在不含该音频的情况下保存。"
+	},
+	"regionUnavailable": "区域录制不可用，已阻止整屏录制。请检查 Windows 录制组件。",
+	"postRecording": {
+		"edit": "进入编辑",
+		"message": "录制已完成并保存。",
+		"title": "录制完成",
+		"save": "保存",
+		"detail": "文件：{{fileName}}\n保存：在文件夹中显示，悬浮条保留可继续录制\n进入编辑：打开编辑器继续剪辑"
 	},
 	"windowRegionName": "窗口区域 {{width}}×{{height}}",
+	"windowLayoutChanged": "窗口布局已变化，请重新预览并确认选区。",
 	"windowChanged": "请还原窗口并重新框选。",
 	"windowStopped": "窗口已最小化、关闭或尺寸改变，正在保存。",
 	"regionName": "区域 {{width}}×{{height}}",
-	"regionInvalid": "请在同一块显示器内重新框选录制区域。",
-	"regionUnavailable": "区域录制不可用，已阻止整屏录制。请检查 Windows 录制组件。",
-	"postRecording": {
-		"title": "录制完成",
-		"message": "录制已完成并保存。",
-		"detail": "文件：{{fileName}}\n保存：在文件夹中显示，悬浮条保留可继续录制\n进入编辑：打开编辑器继续剪辑",
-		"save": "保存",
-		"edit": "进入编辑"
-	}
+	"regionInvalid": "请在同一块显示器内重新框选录制区域。"
 }

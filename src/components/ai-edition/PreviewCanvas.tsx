@@ -38,6 +38,8 @@ import {
 	type CameraMotionRegion,
 	resolveCameraMotionWinner,
 } from "@/lib/ai-edition/cameraMotion/resolve";
+import { clipRotation } from "@/lib/ai-edition/clipRotation";
+import { materializeLayouts, sampleLayoutRegionsAt } from "@/lib/ai-edition/document/layout";
 import {
 	isFormatFillActive,
 	resolveAspectRatioValue,
@@ -57,6 +59,7 @@ import type { SpeedRegion } from "@/lib/ai-edition/timeline/speed";
 import { locateVirtualPosition } from "@/lib/ai-edition/timeline/virtual-preview";
 import {
 	computeCompositeLayout,
+	interpolateCompositeLayout,
 	paddedContentSize,
 	resolveWebcamLayoutPreset,
 	type WebcamCompositeLayout,
@@ -88,6 +91,7 @@ interface PreviewCanvasProps {
 	clips: AxcutClip[];
 	zoomRegions?: AxcutZoomRegion[];
 	speedRegions?: SpeedRegion[];
+	playUneditedTimeline?: boolean;
 	cameraFullscreenRegions?: CameraFullscreenRegion[];
 	/** Camera Motion regions: where the camera picture travels to, and when. */
 	cameraMotionRegions?: CameraMotionRegion[];
@@ -104,11 +108,12 @@ interface PreviewCanvasProps {
 	onAnnotationChange?: (id: string, patch: Partial<AxcutAnnotationRegion>) => void;
 	onAnnotationBlurDataChange?: (id: string, blurData: BlurData) => void;
 	onAnnotationCommit?: () => void;
-	seekTarget: { timeSec: number; requestId: number } | null;
+	seekTarget: { timeSec: number; requestId: number; preservePlayback?: boolean } | null;
 	onTimeChange: (sec: number) => void;
 	onSeek: (sec: number) => void;
 	onLoadedMetadata: (sec: number, assetId: string) => void;
 	onVideoElement: (el: HTMLVideoElement | null) => void;
+	cancelPendingPlaybackRef?: React.MutableRefObject<(() => void) | null>;
 	currentTimeSec: number;
 	/** Receives the id of the asset whose <video> gave up, plus the MediaError
 	 *  detail for the card. Transient failures are reloaded inside VirtualPreview
@@ -129,6 +134,7 @@ interface PreviewCanvasProps {
 // (the <video> contain-fits its true ratio within a box sized for the wrong
 // one), on top of the intentional `settings.padding` margin.
 const SCREEN_SOURCE_SIZE = { width: 1920, height: 1080 };
+const NO_SPEED_REGIONS: SpeedRegion[] = [];
 
 export function PreviewCanvas(props: PreviewCanvasProps) {
 	const te = useScopedT("editor");
@@ -233,6 +239,7 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 		[props.clips, props.currentTimeSec],
 	);
 	const cropRegion: CropRegion = activeClip?.cropRegion ?? DEFAULT_CROP_REGION;
+	const rotation = activeClip ? clipRotation(activeClip) : 0;
 
 	// P4 — the layout preset is global (one panel for the whole timeline) but the camera
 	// is per clip, so the layout has to be resolved against the clip under the playhead.
@@ -258,16 +265,19 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 			),
 		[activeCameraTrack, settings.webcamCropRegion, webcamSizeRevision],
 	);
+	const layoutRegions = useMemo(() => (document ? materializeLayouts(document) : []), [document]);
+	const sample = useMemo(
+		() => sampleLayoutRegionsAt(layoutRegions, props.currentTimeSec, settings.webcamLayoutPreset),
+		[layoutRegions, props.currentTimeSec, settings.webcamLayoutPreset],
+	);
+	const activePreset = resolveWebcamLayoutPreset(sample.preset, activeClipHasCamera);
 
 	const formatFill = useMemo(() => (document ? isFormatFillActive(document) : false), [document]);
 	const layout = useMemo(() => {
 		// A clip with no camera lays out as "no-webcam", whatever the panel says. Hiding
 		// only the webcam slot is not enough: the block presets size the SCREEN off the
 		// block, so the screen stayed squeezed into its half with nothing beside it.
-		const preset = resolveWebcamLayoutPreset(
-			settings.webcamLayoutPreset as WebcamLayoutPreset,
-			activeClipHasCamera,
-		);
+		const preset = activePreset;
 		const mask = settings.webcamMaskShape as WebcamMaskShape;
 		// Padding shrinks the available content area for ALL layouts (PiP/dual/stack),
 		// through the same `paddedContentSize` the scene description uses.
@@ -285,27 +295,33 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 			width: Math.max(1, Math.round(fullScreenSize.width * cropRegion.width)),
 			height: Math.max(1, Math.round(fullScreenSize.height * cropRegion.height)),
 		};
-		return computeCompositeLayout({
-			canvasSize: frameSize,
-			maxContentSize,
-			// Same box as the scene: a filled format gives the screen the whole padded area.
-			screenSize: formatFill ? maxContentSize : croppedScreenSize,
-			webcamSize: preset === "no-webcam" ? null : webcamSourceSize,
-			layoutPreset: preset,
-			webcamSizePreset: settings.webcamSizePreset,
-			// Picture-in-picture only: the block layouts place and round their own camera.
-			webcamAnchor: settings.webcamAnchor,
-			webcamMaskShape: mask,
-			webcamRoundness: settings.webcamRoundness,
-			frame: settings.frame,
-		});
+		const compute = (layoutPreset: WebcamLayoutPreset) =>
+			computeCompositeLayout({
+				canvasSize: frameSize,
+				maxContentSize,
+				// Same box as the scene: a filled format gives the screen the whole padded area.
+				screenSize: formatFill ? maxContentSize : croppedScreenSize,
+				webcamSize: layoutPreset === "no-webcam" ? null : webcamSourceSize,
+				layoutPreset,
+				webcamSizePreset: settings.webcamSizePreset,
+				// Picture-in-picture only: the block layouts place and round their own camera.
+				webcamAnchor: settings.webcamAnchor,
+				webcamMaskShape: mask,
+				webcamRoundness: settings.webcamRoundness,
+				frame: settings.frame,
+			});
+		const target = compute(preset);
+		const from =
+			sample.fromPreset && sample.progress < 1
+				? compute(resolveWebcamLayoutPreset(sample.fromPreset, activeClipHasCamera))
+				: null;
+		return target && from ? interpolateCompositeLayout(from, target, sample.progress) : target;
 	}, [
 		frameSize,
 		screenNativeSize,
 		cropRegion,
 		activeClipHasCamera,
 		webcamSourceSize,
-		settings.webcamLayoutPreset,
 		settings.webcamMaskShape,
 		settings.webcamSizePreset,
 		settings.webcamAnchor,
@@ -314,6 +330,9 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 		settings.aspectRatio,
 		formatFill,
 		settings.frame,
+		activePreset,
+		sample.fromPreset,
+		sample.progress,
 	]);
 
 	// Camera Motion: where the camera picture travels to, and when. One resolution feeds
@@ -327,7 +346,7 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 				regions: props.cameraMotionRegions ?? [],
 				legacyRegions: props.cameraFullscreenRegions ?? [],
 				timeMs: Math.round(props.currentTimeSec * 1000),
-				speedRegions: props.speedRegions,
+				speedRegions: props.playUneditedTimeline ? NO_SPEED_REGIONS : props.speedRegions,
 				aspects: {
 					cameraAspectRatio:
 						webcamSourceSize.height > 0 ? webcamSourceSize.width / webcamSourceSize.height : 4 / 3,
@@ -335,6 +354,7 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 				},
 			}),
 		[
+			props.playUneditedTimeline,
 			props.cameraMotionRegions,
 			props.cameraFullscreenRegions,
 			props.currentTimeSec,
@@ -399,10 +419,16 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 		onVideoElement: relayIsPlaying,
 		onLoadedMetadata: relayLoadedMetadata,
 		cropRegion,
+		rotation,
 	};
 
 	const handleWebcamPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-		if (settings.webcamLayoutPreset !== "picture-in-picture") return;
+		if (
+			activePreset !== "picture-in-picture" ||
+			sample.progress < 1 ||
+			(cameraMotion?.progress ?? 0) > 0
+		)
+			return;
 		if (isPlaying) return;
 		const slot = webcamSlotRef.current;
 		if (!slot) return;
@@ -445,7 +471,10 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 		slot.addEventListener("pointercancel", handleUp);
 	};
 
-	const isPipGrab = settings.webcamLayoutPreset === "picture-in-picture";
+	const isPipGrab =
+		activePreset === "picture-in-picture" &&
+		sample.progress >= 1 &&
+		(cameraMotion?.progress ?? 0) <= 0;
 
 	const selectedZoomRegion = props.selectedZoomRegionId
 		? (props.zoomRegions?.find((z) => z.id === props.selectedZoomRegionId) ?? null)
@@ -464,7 +493,7 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 			    interactive-only layers (ZoomFocusOverlay, AnnotationLayer, webcam drag
 			    hitbox) still render on top as normal DOM so they stay clickable. No more
 			    dual preview path. */}
-			<NativeCompositorOverlay />
+			<NativeCompositorOverlay playUneditedTimeline={props.playUneditedTimeline} />
 			{layout?.screenRect ? (
 				<div className={styles.screenStage} style={screenStyle}>
 					{(() => {

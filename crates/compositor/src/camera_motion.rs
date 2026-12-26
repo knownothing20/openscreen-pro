@@ -288,6 +288,8 @@ mod tests {
     fn legacy_region(start: f64, end: f64) -> SceneCameraFullscreenRegion {
         SceneCameraFullscreenRegion {
             clip_index: None,
+            continues_before: false,
+            continues_after: false,
             start_sec: start,
             end_sec: end,
         }

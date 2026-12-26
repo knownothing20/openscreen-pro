@@ -13,15 +13,17 @@ import {
 	legacyEditorSchema,
 	parseDocumentFile,
 	rangeSchema,
+	shaderEffectRangeSchema,
+	shaderEffectSchema,
 	timelineSchema,
 	trimRangeSchema,
 	upgradeV7DocumentToV8,
 	zoomRegionSchema,
 } from "./index";
 
-describe("axcut-schema v8", () => {
-	it("uses schema version 8", () => {
-		expect(axcutSchemaVersion).toBe(8);
+describe("axcut-schema v9", () => {
+	it("uses schema version 9", () => {
+		expect(axcutSchemaVersion).toBe(9);
 	});
 
 	it("rejects unknown schema versions", () => {
@@ -33,9 +35,9 @@ describe("axcut-schema v8", () => {
 		).toThrow();
 	});
 
-	it("createEmptyDocument returns a valid v8 doc with empty collections", () => {
+	it("createEmptyDocument returns a valid v9 doc with empty collections", () => {
 		const doc = createEmptyDocument({ projectId: "proj_1", title: "Demo" });
-		expect(doc.schemaVersion).toBe(8);
+		expect(doc.schemaVersion).toBe(9);
 		expect(doc.assets).toEqual([]);
 		expect(doc.timeline.clips).toEqual([]);
 		expect(doc.timeline.trimRanges).toEqual([]);
@@ -346,7 +348,7 @@ describe("axcut-schema v8", () => {
 					v3Doc({ project: { ...v3Doc().project, primaryAssetId: "asset_2" } }),
 				),
 			);
-			expect(doc.schemaVersion).toBe(8);
+			expect(doc.schemaVersion).toBe(9);
 			expect((doc as Record<string, unknown>).cameraTrack).toBeUndefined();
 			expect(doc.assets.find((a) => a.id === "asset_1")?.cameraTrack).toBeNull();
 			expect(doc.assets.find((a) => a.id === "asset_2")?.cameraTrack?.sourcePath).toBe("/cam.mp4");
@@ -360,7 +362,7 @@ describe("axcut-schema v8", () => {
 
 		it("is a no-op when the v3 document has no legacy cameraTrack", () => {
 			const doc = documentSchema.parse(migrateRawDocumentToCurrent(v3Doc({ cameraTrack: null })));
-			expect(doc.schemaVersion).toBe(8);
+			expect(doc.schemaVersion).toBe(9);
 			for (const asset of doc.assets) {
 				expect(asset.cameraTrack).toBeNull();
 			}
@@ -392,6 +394,21 @@ describe("axcut-schema v8", () => {
 					origin: "user",
 				}),
 			).toThrow();
+		});
+
+		it("clipSchema accepts rotation 180 and an absent rotation, rejects 90", () => {
+			const base = {
+				id: "c1",
+				assetId: "a1",
+				sourceStartSec: 0,
+				sourceEndSec: 5,
+				timelineStartSec: 0,
+				timelineEndSec: 5,
+				origin: "user" as const,
+			};
+			expect(clipSchema.safeParse({ ...base, rotation: 180 }).success).toBe(true);
+			expect(clipSchema.safeParse(base).success).toBe(true);
+			expect(clipSchema.safeParse({ ...base, rotation: 90 }).success).toBe(false);
 		});
 
 		it("clipSchema rejects timelineEndSec < timelineStartSec or sourceEndSec < sourceStartSec", () => {
@@ -506,7 +523,7 @@ describe("v4 -> v5 clip-anchored modifier migration", () => {
 				}),
 			),
 		);
-		expect(doc.schemaVersion).toBe(8);
+		expect(doc.schemaVersion).toBe(9);
 		expect(doc.zoomRanges).toHaveLength(1);
 		const z = doc.zoomRanges[0];
 		expect(z).toMatchObject({ id: "z1", clipId: "clip_a", depth: 3 });
@@ -643,7 +660,7 @@ describe("v5 -> v6 native AspectRatio migration", () => {
 				}),
 			),
 		);
-		expect(doc.schemaVersion).toBe(8);
+		expect(doc.schemaVersion).toBe(9);
 		expect((doc.legacyEditor as Record<string, unknown>).aspectRatio).toBe("16:9");
 	});
 
@@ -700,7 +717,7 @@ describe("v5 -> v6 native AspectRatio migration", () => {
 				legacyEditor: { aspectRatio: "native" },
 			}),
 		);
-		expect(doc.schemaVersion).toBe(8);
+		expect(doc.schemaVersion).toBe(9);
 		expect((doc.legacyEditor as Record<string, unknown>).aspectRatio).toBe("9:16");
 	});
 
@@ -711,7 +728,7 @@ describe("v5 -> v6 native AspectRatio migration", () => {
 		const doc = documentSchema.parse(
 			migrateRawDocumentToCurrent(makeV5Doc({ legacyEditor: { aspectRatio: "native" } })),
 		);
-		expect(doc.schemaVersion).toBe(8);
+		expect(doc.schemaVersion).toBe(9);
 		expect((doc.legacyEditor as Record<string, unknown>).aspectRatio).toBe("native");
 	});
 
@@ -719,7 +736,7 @@ describe("v5 -> v6 native AspectRatio migration", () => {
 		const doc = documentSchema.parse(
 			migrateRawDocumentToCurrent(makeV5Doc({ legacyEditor: { aspectRatio: "4:5" } })),
 		);
-		expect(doc.schemaVersion).toBe(8);
+		expect(doc.schemaVersion).toBe(9);
 		expect((doc.legacyEditor as Record<string, unknown>).aspectRatio).toBe("4:5");
 	});
 
@@ -727,7 +744,7 @@ describe("v5 -> v6 native AspectRatio migration", () => {
 		const doc = documentSchema.parse(
 			migrateRawDocumentToCurrent(makeV5Doc({ legacyEditor: { someOtherField: "preserved" } })),
 		);
-		expect(doc.schemaVersion).toBe(8);
+		expect(doc.schemaVersion).toBe(9);
 		const legacy = doc.legacyEditor as Record<string, unknown>;
 		expect(legacy.someOtherField).toBe("preserved");
 		expect(legacy.aspectRatio).toBe("16:9");
@@ -736,7 +753,7 @@ describe("v5 -> v6 native AspectRatio migration", () => {
 	it("passes through a v5 doc with no legacyEditor at all, which v8 then pins to 16:9", () => {
 		const v5 = makeV5Doc();
 		const doc = documentSchema.parse(migrateRawDocumentToCurrent(v5));
-		expect(doc.schemaVersion).toBe(8);
+		expect(doc.schemaVersion).toBe(9);
 		expect(doc.legacyEditor).toEqual({ aspectRatio: "16:9" });
 	});
 
@@ -790,7 +807,7 @@ describe("v5 -> v6 native AspectRatio migration", () => {
 				legacyEditor: { aspectRatio: "native" },
 			}),
 		);
-		expect(doc.schemaVersion).toBe(8);
+		expect(doc.schemaVersion).toBe(9);
 		expect((doc.legacyEditor as Record<string, unknown>).aspectRatio).toBe("native");
 	});
 
@@ -832,7 +849,7 @@ describe("v5 -> v6 native AspectRatio migration", () => {
 				legacyEditor: { aspectRatio: "native" },
 			}),
 		);
-		expect(doc.schemaVersion).toBe(8);
+		expect(doc.schemaVersion).toBe(9);
 		expect((doc.legacyEditor as Record<string, unknown>).aspectRatio).toBe("9:16");
 	});
 
@@ -876,7 +893,7 @@ describe("v5 -> v6 native AspectRatio migration", () => {
 				legacyEditor: { aspectRatio: "native" },
 			}),
 		);
-		expect(doc.schemaVersion).toBe(8);
+		expect(doc.schemaVersion).toBe(9);
 		expect((doc.legacyEditor as Record<string, unknown>).aspectRatio).toBe("8:9");
 	});
 });
@@ -946,7 +963,7 @@ describe("v6 -> v7 trim clip-anchor migration", () => {
 				[{ id: "t1", assetId: "asset_1", startSec: 3, endSec: 5, origin: "user", reason: "" }],
 			),
 		);
-		expect((out as Record<string, unknown>).schemaVersion).toBe(8);
+		expect((out as Record<string, unknown>).schemaVersion).toBe(9);
 		expect(trimsOf(out)).toEqual([
 			{
 				id: "t1",
@@ -1277,5 +1294,73 @@ describe("follow-cursor zooms read as orbits under auto focus", () => {
 	it("leaves an orbit set to manual alone, so a second load changes nothing", () => {
 		const manualOrbit = docWith([zoom({ rotationPreset: "orbit", focusMode: "manual" })]);
 		expect(migrateRawDocumentToCurrent(manualOrbit)).toBe(manualOrbit);
+	});
+});
+
+describe("shader effects (docs/shader-effects.md)", () => {
+	const effect = {
+		id: "fx",
+		name: "Dim",
+		contract: 1,
+		code: "fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv); }",
+		params: [{ type: "number", name: "level", default: 1, min: 0, max: 2 }],
+	};
+
+	it("fills the defaults of a definition and of a region", () => {
+		expect(shaderEffectSchema.parse(effect)).toMatchObject({
+			description: "",
+			origin: "agent",
+			params: [{ name: "level", label: "" }],
+		});
+		expect(
+			shaderEffectRangeSchema.parse({ id: "r", startMs: 0, endMs: 1000, effectId: "fx" }),
+		).toMatchObject({ values: {}, target: "image" });
+	});
+
+	it("refuses a parameter declared twice, or a default out of its bounds", () => {
+		const twice = { ...effect, params: [effect.params[0], effect.params[0]] };
+		expect(shaderEffectSchema.safeParse(twice).success).toBe(false);
+		const outside = { ...effect, params: [{ ...effect.params[0], default: 3 }] };
+		expect(shaderEffectSchema.safeParse(outside).success).toBe(false);
+	});
+
+	// A newer build may write a contract this one does not know: the document must still open,
+	// and the compositor leaves those regions undrawn.
+	it("loads a contract version it does not know", () => {
+		expect(shaderEffectSchema.safeParse({ ...effect, contract: 2 }).success).toBe(true);
+	});
+
+	it("keeps a document without effects free of both keys", () => {
+		const doc = createEmptyDocument({ title: "t", projectId: "p" });
+		const parsed = documentSchema.parse(doc);
+		expect("shaderEffects" in parsed).toBe(false);
+		expect("shaderEffectRanges" in parsed).toBe(false);
+	});
+
+	it("parses a region written before animate unchanged, with no animate key", () => {
+		const old = { id: "r", startMs: 0, endMs: 1000, effectId: "fx", values: { level: 2 } };
+		const parsed = shaderEffectRangeSchema.parse({ ...old, target: "image" });
+		expect(parsed).toEqual({ ...old, target: "image" });
+		expect("animate" in parsed).toBe(false);
+	});
+
+	it("reads keyframes with every kind of ease, and refuses a malformed track", () => {
+		const region = (animate: unknown) =>
+			shaderEffectRangeSchema.safeParse({ id: "r", startMs: 0, endMs: 1, effectId: "fx", animate });
+		const track = [
+			{ atSec: 0, value: 0 },
+			{ atSec: 1, value: 1, ease: "ease-in-out" },
+			{ atSec: 2, value: 1, ease: [0.2, 0, 0.4, 1.5] },
+			{ atSec: 3, value: 0, ease: { spring: { bounce: 0.4 } } },
+			{ atSec: 4, value: 1, ease: "hold" },
+		];
+		expect(region({ level: track }).success).toBe(true);
+		expect(region({ level: [] }).success).toBe(false);
+		expect(region({ level: [{ atSec: -1, value: 0 }] }).success).toBe(false);
+		expect(region({ level: [{ atSec: 0, value: 0, ease: [1.2, 0, 0, 1] }] }).success).toBe(false);
+		expect(
+			region({ level: [{ atSec: 0, value: 0, ease: { spring: { bounce: 1 } } }] }).success,
+		).toBe(false);
+		expect(region({ level: [{ atSec: 0, value: 0, ease: "bounce" }] }).success).toBe(false);
 	});
 });

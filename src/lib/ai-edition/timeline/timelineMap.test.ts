@@ -13,11 +13,14 @@ import {
 	clampSpanAgainstNeighbours,
 	coalesceByIdentity,
 	coalesceRegionsForRuler,
+	dropPillById,
 	projectRegionsToSource,
 	regionIdentityKey,
 	replacePillSpan,
 	resolveNativePosition,
 	resolvePillIds,
+	resolveRegionIds,
+	wholePillOf,
 } from "./timelineMap";
 
 function clip(overrides: Partial<AxcutClip> & Pick<AxcutClip, "id" | "assetId">): AxcutClip {
@@ -99,8 +102,22 @@ describe("projectRegionsToSource", () => {
 		});
 		const out = projectRegionsToSource([region("r", 3, 7, "keep")], [c1, c2], [c1, c2], () => "r2");
 		expect(out).toEqual([
-			{ id: "r", startMs: 103000, endMs: 105000, clipIndex: 0, payload: "keep" },
-			{ id: "r2", startMs: 200000, endMs: 202000, clipIndex: 1, payload: "keep" },
+			{
+				id: "r",
+				startMs: 103000,
+				endMs: 105000,
+				clipIndex: 0,
+				payload: "keep",
+				continuesAfter: true,
+			},
+			{
+				id: "r2",
+				startMs: 200000,
+				endMs: 202000,
+				clipIndex: 1,
+				payload: "keep",
+				continuesBefore: true,
+			},
 		]);
 	});
 
@@ -117,8 +134,8 @@ describe("projectRegionsToSource", () => {
 		const segments = resolvePlaybackSegments([c], [trim("a", 4, 6)]);
 		const out = projectRegionsToSource([region("r", 3, 8)], segments, [c], () => "r2");
 		expect(out).toEqual([
-			{ id: "r", startMs: 3000, endMs: 4000, clipIndex: 0 },
-			{ id: "r2", startMs: 6000, endMs: 8000, clipIndex: 1 },
+			{ id: "r", startMs: 3000, endMs: 4000, clipIndex: 0, continuesAfter: true },
+			{ id: "r2", startMs: 6000, endMs: 8000, clipIndex: 1, continuesBefore: true },
 		]);
 	});
 
@@ -281,8 +298,8 @@ describe("projectRegionsToSource", () => {
 		};
 		const out = projectRegionsToSource([anchored], segments, [c], () => "r2");
 		expect(out).toEqual([
-			{ ...anchored, id: "r", startMs: 3000, endMs: 4000, clipIndex: 0 },
-			{ ...anchored, id: "r2", startMs: 6000, endMs: 8000, clipIndex: 1 },
+			{ ...anchored, id: "r", startMs: 3000, endMs: 4000, clipIndex: 0, continuesAfter: true },
+			{ ...anchored, id: "r2", startMs: 6000, endMs: 8000, clipIndex: 1, continuesBefore: true },
 		]);
 	});
 
@@ -328,6 +345,40 @@ describe("projectRegionsToSource", () => {
 		const partial = { ...region("r", 3, 5), clipId: "c1" }; // no source span
 		const out = projectRegionsToSource([partial], [c], [c], () => "x");
 		expect(out).toEqual([{ ...partial, startMs: 3000, endMs: 5000, clipIndex: 0 }]);
+	});
+
+	// A piece at a cut is gated in f32 by the compositor (`continues_before` → `t < start`,
+	// `continues_after` → `t > end`), and a clip's first and last frames land on the clip's own
+	// bounds. A bound rounded to the ms past them left that frame out of the Full Camera piece:
+	// camera back in its PiP corner, motion blur trailing it there (issue #1300, cuts of the
+	// v2.1.0-rc.5 passes). The cuts that rounded the other way were clean: the controls.
+	const pieceAcross = (trimStartSec: number, trimEndSec: number) => {
+		const c = clip({
+			id: "c1",
+			assetId: "a",
+			sourceStartSec: 0,
+			sourceEndSec: 60,
+			timelineEndSec: 60,
+		});
+		const anchored = { ...region("r", 0, 60), clipId: "c1", sourceStartSec: 0, sourceEndSec: 60 };
+		const segments = resolvePlaybackSegments([c], [trim("a", trimStartSec, trimEndSec)]);
+		return projectRegionsToSource([anchored], segments, [c], () => "r2");
+	};
+
+	it.each([
+		10.292957, 18.361809, 46.34986635, 6.284394,
+	])("keeps the first frame after a cut at %s in the Full Camera piece", (cut) => {
+		const [, after] = pieceAcross(cut - 2, cut);
+		expect(after.continuesBefore).toBe(true);
+		expect(Math.fround(after.startMs / 1000)).toBe(Math.fround(cut));
+	});
+
+	it.each([
+		6.284394, 14.340314, 10.292957,
+	])("keeps the last frame before a cut at %s in the Full Camera piece", (cut) => {
+		const [before] = pieceAcross(cut, cut + 2);
+		expect(before.continuesAfter).toBe(true);
+		expect(Math.fround(before.endMs / 1000)).toBe(Math.fround(cut));
 	});
 });
 
@@ -638,46 +689,104 @@ describe("coalesceByIdentity (rule 1 — merge)", () => {
 });
 
 describe("clampSpanAgainstNeighbours (rule 2 — repel)", () => {
-	const other = (id: string, start: number, end: number, identity: string) => ({
-		id,
-		start,
-		end,
-		identity,
-	});
+	const other = (start: number, end: number) => ({ start, end });
 
-	it("stops at a different-identity neighbour on the right", () => {
-		const out = clampSpanAgainstNeighbours({ start: 0, end: 8 }, "fast", [
-			other("n", 5, 12, "slow"),
-		]);
+	it("stops at a neighbour on the right", () => {
+		// The right edge dragged from 4 to 8.
+		const out = clampSpanAgainstNeighbours({ start: 0, end: 8 }, [other(5, 12)], {
+			start: 0,
+			end: 4,
+		});
 		expect(out).toEqual({ start: 0, end: 5 });
 	});
 
-	it("stops at a different-identity neighbour on the left", () => {
-		const out = clampSpanAgainstNeighbours({ start: 3, end: 10 }, "fast", [
-			other("n", 0, 5, "slow"),
-		]);
+	it("stops at a neighbour on the left", () => {
+		// The left edge dragged from 6 to 3.
+		const out = clampSpanAgainstNeighbours({ start: 3, end: 10 }, [other(0, 5)], {
+			start: 6,
+			end: 10,
+		});
 		expect(out).toEqual({ start: 5, end: 10 });
 	});
 
-	it("treats a same-identity neighbour as no obstacle (they simply merge)", () => {
-		const out = clampSpanAgainstNeighbours({ start: 0, end: 8 }, "fast", [
-			other("n", 5, 12, "fast"),
-		]);
-		expect(out).toEqual({ start: 0, end: 8 });
-	});
-
 	it("is squeezed by blockers on both sides", () => {
-		const out = clampSpanAgainstNeighbours({ start: 1, end: 10 }, "fast", [
-			other("l", 0, 3, "slow"),
-			other("r", 7, 12, "other"),
-		]);
+		// Stretched both ways, from 4–6: each edge stops at its own blocker.
+		const out = clampSpanAgainstNeighbours({ start: 1, end: 10 }, [other(0, 3), other(7, 12)], {
+			start: 4,
+			end: 6,
+		});
 		expect(out).toEqual({ start: 3, end: 7 });
 	});
 
 	it("leaves a span that overlaps nothing untouched", () => {
 		expect(
-			clampSpanAgainstNeighbours({ start: 2, end: 4 }, "fast", [other("n", 8, 9, "slow")]),
+			clampSpanAgainstNeighbours({ start: 2, end: 4 }, [other(8, 9)], {
+				start: 0,
+				end: 2,
+			}),
 		).toEqual({ start: 2, end: 4 });
+	});
+
+	it("keeps a moved span whole, flush against the neighbour it ran into", () => {
+		const n = [other(6, 12)];
+		// From the left: it stops with its end on the neighbour's start…
+		expect(clampSpanAgainstNeighbours({ start: 5, end: 9 }, n, { start: 0, end: 4 })).toEqual({
+			start: 2,
+			end: 6,
+		});
+		// …and from the right, with its start on the neighbour's end.
+		expect(clampSpanAgainstNeighbours({ start: 9, end: 13 }, n, { start: 20, end: 24 })).toEqual({
+			start: 12,
+			end: 16,
+		});
+	});
+
+	it("never throws a moved span to the far side of a neighbour it overlaps", () => {
+		// Dropped with its start past the neighbour's start, which decided the side before.
+		expect(
+			clampSpanAgainstNeighbours({ start: 7, end: 11 }, [other(6, 10)], {
+				start: 0,
+				end: 4,
+			}),
+		).toEqual({ start: 2, end: 6 });
+	});
+
+	it("keeps a drop that overlaps nothing, even past a neighbour", () => {
+		expect(
+			clampSpanAgainstNeighbours({ start: 12, end: 16 }, [other(6, 10)], {
+				start: 0,
+				end: 4,
+			}),
+		).toEqual({ start: 12, end: 16 });
+	});
+
+	it("stops a left edge dragged past a whole neighbour at that neighbour", () => {
+		expect(
+			clampSpanAgainstNeighbours({ start: 30, end: 77 }, [other(40, 50)], {
+				start: 64,
+				end: 77,
+			}),
+		).toEqual({ start: 50, end: 77 });
+	});
+
+	it("leaves a move with no room where it was", () => {
+		// Neighbours at 0–3 and 7–12, and the span already flush against the second one.
+		expect(
+			clampSpanAgainstNeighbours({ start: 2, end: 7 }, [other(0, 3), other(7, 12)], {
+				start: 12,
+				end: 17,
+			}),
+		).toEqual({ start: 12, end: 17 });
+	});
+
+	it("ignores a neighbour the span already overlapped before the edit", () => {
+		// An add does not clamp, so two regions can overlap; no position on the way clears that.
+		expect(
+			clampSpanAgainstNeighbours({ start: 0, end: 5 }, [other(4, 9)], {
+				start: 1,
+				end: 6,
+			}),
+		).toEqual({ start: 0, end: 5 });
 	});
 });
 
@@ -755,6 +864,100 @@ describe("pills wired to the universal rules", () => {
 		expect(pills[0].ids).toEqual(["a", "b"]);
 	});
 
+	it("wholePillOf gives the pill a fragment belongs to, over its whole span", () => {
+		// One zoom cut by the clip boundary at 25.557 s: two fragments, one pill.
+		const regions = [
+			{ id: "a", startMs: 20000, endMs: 25557, depth: 3 },
+			{ id: "b", startMs: 25557, endMs: 30000, depth: 3 },
+			{ id: "c", startMs: 30000, endMs: 31000, depth: 5 },
+		];
+		expect(wholePillOf(regions, "b")).toEqual({ id: "a", startMs: 20000, endMs: 30000, depth: 3 });
+		expect(wholePillOf(regions, "c")).toEqual(regions[2]);
+		expect(wholePillOf(regions, "gone")).toBeNull();
+	});
+
+	it("keeps identical overlapping annotations separate for selection, edits and deletion", () => {
+		const regions = [
+			{ id: "background", startMs: 0, endMs: 67000, type: "text", content: "Hi", zIndex: 1 },
+			{ id: "second", startMs: 35000, endMs: 40000, type: "text", content: "Hi", zIndex: 1 },
+		];
+		expect(
+			coalesceRegionsForRuler(regions, 0.001, { annotations: true }).map((p) => p.ids),
+		).toEqual([["background"], ["second"]]);
+		expect(resolveRegionIds(regions, "second", 0.001, { annotations: true })).toEqual(["second"]);
+		expect(dropPillById(regions, "second", { annotations: true })).toEqual([regions[0]]);
+		const moved = replacePillSpan(
+			regions,
+			"second",
+			5000,
+			10000,
+			[],
+			ids(),
+			0.001,
+			{},
+			{ annotations: true },
+		);
+		expect(moved).toContainEqual(regions[0]);
+		expect(moved.find((r) => r.id === "second")).toMatchObject({ startMs: 5000, endMs: 10000 });
+	});
+
+	it("lets annotations overlap across layers and preserves a layer change across clip fragments", () => {
+		const regions = [
+			{ id: "low", startMs: 0, endMs: 10000, type: "text", content: "Low", zIndex: 1 },
+			{ id: "high", startMs: 30000, endMs: 40000, type: "text", content: "High", zIndex: 2 },
+		];
+		const moved = replacePillSpan(
+			regions,
+			"high",
+			5000,
+			30000,
+			clips,
+			ids(),
+			0.001,
+			{ zIndex: 0 },
+			{ annotations: true },
+		);
+		expect(moved[0]).toEqual(regions[0]);
+		const fragments = moved.slice(1);
+		expect(fragments.length).toBeGreaterThan(1);
+		expect(fragments.every((r) => r.zIndex === 0)).toBe(true);
+		const pill = coalesceRegionsForRuler(fragments, 0.001, { annotations: true })[0];
+		expect(pill).toMatchObject({ start: 5, end: 30 });
+		expect(resolveRegionIds(moved, "high", 0.001, { annotations: true })).toHaveLength(
+			fragments.length,
+		);
+	});
+
+	it("does not exchange ambiguous identical annotation fragments at a shared clip boundary", () => {
+		const payload = { type: "text", content: "Same", zIndex: 1 };
+		const regions = [
+			{ ...payload, id: "back-a", startMs: 0, endMs: 25000, clipId: "a" },
+			{ ...payload, id: "back-b", startMs: 25000, endMs: 50000, clipId: "b" },
+			{ ...payload, id: "front-a", startMs: 20000, endMs: 25000, clipId: "a" },
+			{ ...payload, id: "front-b", startMs: 25000, endMs: 30000, clipId: "b" },
+		];
+		expect(coalesceRegionsForRuler(regions, 0.001, { annotations: true })).toHaveLength(4);
+		expect(resolveRegionIds(regions, "front-a", 0.001, { annotations: true })).toEqual(["front-a"]);
+		expect(dropPillById(regions, "front-a", { annotations: true })).toEqual(
+			regions.filter((r) => r.id !== "front-a"),
+		);
+	});
+
+	it("keeps ordinary region merge and repulsion rules when they carry a zIndex", () => {
+		const regions = [
+			{ id: "a", startMs: 0, endMs: 1000, zIndex: 1, speed: 2 },
+			{ id: "b", startMs: 500, endMs: 1500, zIndex: 1, speed: 2 },
+		];
+		expect(coalesceRegionsForRuler(regions)).toHaveLength(1);
+		const separate = [
+			{ ...regions[0], endMs: 1000 },
+			{ ...regions[1], startMs: 2000, endMs: 3000 },
+		];
+		expect(
+			replacePillSpan(separate, "a", 1500, 2500, [], ids()).find((r) => r.id === "a"),
+		).toMatchObject({ startMs: 1000, endMs: 2000 });
+	});
+
 	it("keeps adjacent regions with different properties as separate pills", () => {
 		const pills = coalesceRegionsForRuler([
 			{ id: "a", startMs: 2000, endMs: 5000, speed: 3 },
@@ -773,6 +976,53 @@ describe("pills wired to the universal rules", () => {
 		expect(resolvePillIds(regions, "c")).toEqual(["c"]);
 	});
 
+	it("resolveRegionIds narrows a pill to one region, with every fragment of it (#1017)", () => {
+		// `mine` is drawn across the A|B junction, so it is stored as two fragments; `other`
+		// merely matches it and touches it on clip A. One pill, two regions.
+		const regions = [
+			...anchorRegionsWithDerivedMs(
+				[{ id: "other", startMs: 10000, endMs: 20000, speed: 3 }],
+				clips,
+				ids(),
+			),
+			...anchorRegionsWithDerivedMs(
+				[{ id: "mine", startMs: 20000, endMs: 30000, speed: 3 }],
+				clips,
+				ids(),
+			),
+		];
+		const mineOnB = regions.find((r) => (r as { clipId?: string }).clipId === "clip_b")?.id;
+		expect(resolvePillIds(regions, "other")).toHaveLength(3);
+		expect(resolveRegionIds(regions, "other")).toEqual(["other"]);
+		expect(resolveRegionIds(regions, mineOnB as string)).toEqual(["mine", mineOnB]);
+	});
+
+	it("resolveRegionIds keeps overlapping regions together: one changed alone would overlap", () => {
+		const regions = anchorRegionsWithDerivedMs(
+			[
+				{ id: "a", startMs: 2000, endMs: 6000, speed: 3 },
+				{ id: "b", startMs: 5000, endMs: 9000, speed: 3 },
+				{ id: "c", startMs: 9000, endMs: 12000, speed: 3 },
+			],
+			clips,
+			ids(),
+		);
+		expect(resolveRegionIds(regions, "a")).toEqual(["a", "b"]);
+		expect(resolveRegionIds(regions, "c")).toEqual(["c"]);
+	});
+
+	it("resolveRegionIds keeps a 1 ms overlap together too: only an exact touch splits", () => {
+		const regions = anchorRegionsWithDerivedMs(
+			[
+				{ id: "a", startMs: 2000, endMs: 6001, speed: 3 },
+				{ id: "b", startMs: 6000, endMs: 9000, speed: 3 },
+			],
+			clips,
+			ids(),
+		);
+		expect(resolveRegionIds(regions, "a")).toEqual(["a", "b"]);
+	});
+
 	it("resizing a pill across a clip boundary re-anchors it into one fragment per clip", () => {
 		const regions = anchorRegionsWithDerivedMs(
 			[{ id: "s", startMs: 2000, endMs: 5000, speed: 3 }],
@@ -784,6 +1034,19 @@ describe("pills wired to the universal rules", () => {
 		expect(out.map((r) => (r as { clipId?: string }).clipId)).toEqual(["clip_a", "clip_b"]);
 		// …and it still reads as a single pill, because the halves share properties.
 		expect(coalesceRegionsForRuler(out)).toHaveLength(1);
+	});
+
+	it("a moved pill keeps the id it was grabbed by, so a selection on any member survives", () => {
+		const regions = anchorRegionsWithDerivedMs(
+			[
+				{ id: "a", startMs: 2000, endMs: 5000, speed: 3 },
+				{ id: "b", startMs: 5000, endMs: 9000, speed: 3 },
+			],
+			clips,
+			ids(),
+		);
+		const out = replacePillSpan(regions, "b", 3000, 10000, clips, ids());
+		expect(out.map((r) => [r.id, r.startMs, r.endMs])).toEqual([["b", 3000, 10000]]);
 	});
 
 	it("clamps a resize at a neighbouring pill of different properties (magnet)", () => {
@@ -807,6 +1070,150 @@ describe("pills wired to the universal rules", () => {
 		// the neighbour is never moved or trimmed
 		expect(slow?.startMs).toBe(10000);
 		expect(slow?.endMs).toBe(15000);
+	});
+
+	it.each([
+		["speed", { speed: 1.5 }],
+		["zoom", { depth: 2 }],
+		["annotation", { type: "text", content: "Hi" }],
+		["full-camera", {}],
+	])("stops a %s region flush against an identical one instead of overlapping it (#1133)", (_kind, payload) => {
+		// The report's layout, shifted into clip A: 13.711–16.202 and 16.307–18.798, the second
+		// dragged 1.375 s left. It used to land on 14.932–17.423, stored over the first.
+		const regions = anchorRegionsWithDerivedMs(
+			[
+				{ id: "a", startMs: 13_711, endMs: 16_202, ...payload },
+				{ id: "b", startMs: 16_307, endMs: 18_798, ...payload },
+			],
+			clips,
+			ids(),
+		);
+		const out = replacePillSpan(regions, "b", 14_932, 17_423, clips, ids());
+		expect(out.map((r) => [r.id, r.startMs, r.endMs])).toEqual([
+			["a", 13_711, 16_202],
+			["b", 16_202, 18_693],
+		]);
+		// Flush, they show as one pill, and an edit of either half reaches only that half.
+		expect(coalesceRegionsForRuler(out)).toHaveLength(1);
+		expect(resolveRegionIds(out, "b")).toEqual(["b"]);
+	});
+});
+
+describe("a dragged pill stays whole against its neighbour (#1008)", () => {
+	const ids = () => {
+		let n = 0;
+		return () => `gen_${n++}`;
+	};
+	const spans = (regions: Array<{ startMs: number; endMs: number }>) =>
+		regions.map((r) => [r.startMs, r.endMs, (r as { clipId?: string }).clipId]);
+
+	// The report's layout. Clip 1 ends on no whole millisecond, like any real clip, and zoom B
+	// (1.5×) ends on that boundary.
+	const clip1 = clip({
+		id: "clip_1",
+		assetId: "rec",
+		sourceStartSec: 29.4196,
+		sourceEndSec: 135.32,
+		timelineStartSec: 0,
+		timelineEndSec: 105.9004,
+	});
+	const clip2 = clip({
+		id: "clip_2",
+		assetId: "rec_2",
+		sourceStartSec: 0,
+		sourceEndSec: 60,
+		timelineStartSec: 105.9004,
+		timelineEndSec: 165.9004,
+	});
+	const clips = [clip1, clip2];
+
+	it("stops a zoom against a neighbour that ends on a clip boundary, keeping its length", () => {
+		const regions = anchorRegionsWithDerivedMs(
+			[
+				{ id: "a", startMs: 64_030, endMs: 77_000, depth: 3 },
+				{ id: "b", startMs: 100_100, endMs: 105_900, depth: 2 },
+			],
+			clips,
+			ids(),
+		);
+		// A (12.97 s) dropped with its start past B's start: it covers B and runs into clip 2.
+		const out = replacePillSpan(regions, "a", 101_160, 114_130, clips, ids());
+		expect(spans(out.filter((r) => r.depth === 3))).toEqual([[87_130, 100_100, "clip_1"]]);
+		expect(spans(out.filter((r) => r.depth === 2))).toEqual([[100_100, 105_900, "clip_1"]]);
+	});
+
+	it("keeps a speed region whole when it is dragged into a neighbour in the same clip", () => {
+		// #1017: a 13.6 s 2× region dragged into a 1.5× one came out 1.6 s long.
+		const regions = anchorRegionsWithDerivedMs(
+			[
+				{ id: "fast", startMs: 10_000, endMs: 23_600, speed: 2 },
+				{ id: "slow", startMs: 40_000, endMs: 50_000, speed: 1.5 },
+			],
+			clips,
+			ids(),
+		);
+		const out = replacePillSpan(regions, "fast", 38_400, 52_000, clips, ids());
+		expect(spans(out.filter((r) => r.speed === 2))).toEqual([[26_400, 40_000, "clip_1"]]);
+		expect(spans(out.filter((r) => r.speed === 1.5))).toEqual([[40_000, 50_000, "clip_1"]]);
+	});
+
+	it("keeps a zoom whole when it is dragged left into a neighbour in the same clip", () => {
+		// #1017: a 27.1 s zoom came out 19.3 s long.
+		const regions = anchorRegionsWithDerivedMs(
+			[
+				{ id: "z", startMs: 60_000, endMs: 87_100, depth: 4 },
+				{ id: "n", startMs: 20_000, endMs: 40_000, depth: 2 },
+			],
+			clips,
+			ids(),
+		);
+		const out = replacePillSpan(regions, "z", 32_200, 59_300, clips, ids());
+		expect(spans(out.filter((r) => r.depth === 4))).toEqual([[40_000, 67_100, "clip_1"]]);
+		expect(spans(out.filter((r) => r.depth === 2))).toEqual([[20_000, 40_000, "clip_1"]]);
+	});
+
+	it("stores no zero-length fragment for an edge rounded onto a clip boundary", () => {
+		// Snapped onto the 105.9004 s junction, a start is stored as 105.900 s: 0.4 ms short of
+		// clip 2. That 0.4 ms used to become a fragment of its own on clip 1, zero-length once
+		// rounded back to ms, and it took the region's id away from the fragment that plays.
+		const out = anchorRegionsWithDerivedMs(
+			[{ id: "z", startMs: 105_900, endMs: 114_130, depth: 3 }],
+			clips,
+			ids(),
+		);
+		expect(out.map((r) => r.id)).toEqual(["z"]);
+		expect(spans(out)).toEqual([[105_900, 114_130, "clip_2"]]);
+	});
+
+	it("keeps a half-millisecond piece that rounds to a whole millisecond", () => {
+		// A boundary at 1.0005 s leaves 0.5 ms of a 1000–1002 ms region on the first clip. Stored,
+		// that piece is 1000–1001 ms: dropping it would bring the region back a millisecond short.
+		const halfMsClips = [
+			clip({
+				id: "clip_1",
+				assetId: "rec",
+				sourceStartSec: 0,
+				sourceEndSec: 1.0005,
+				timelineStartSec: 0,
+				timelineEndSec: 1.0005,
+			}),
+			clip({
+				id: "clip_2",
+				assetId: "rec_2",
+				sourceStartSec: 0,
+				sourceEndSec: 30,
+				timelineStartSec: 1.0005,
+				timelineEndSec: 31.0005,
+			}),
+		];
+		const out = anchorRegionsWithDerivedMs(
+			[{ id: "z", startMs: 1_000, endMs: 1_002, depth: 3 }],
+			halfMsClips,
+			ids(),
+		);
+		expect(out[0].id).toBe("z");
+		expect(Math.min(...out.map((r) => r.startMs))).toBe(1_000);
+		expect(Math.max(...out.map((r) => r.endMs))).toBe(1_002);
 	});
 });
 

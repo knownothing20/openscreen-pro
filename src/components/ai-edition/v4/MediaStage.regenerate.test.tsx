@@ -77,10 +77,12 @@ describe("MediaStage Regenerate button", () => {
 	it("asks for a new transcription, and says what it redoes in its tooltip", async () => {
 		const regenerate = await openDetail();
 		expect(regenerate).not.toHaveAttribute("title");
+		// A keyboard focus: one the mouse gave opens no tooltip.
+		fireEvent.keyDown(window, { key: "Tab" });
 		act(() => regenerate.focus());
 		expect((await screen.findByRole("tooltip")).textContent).toBe("mediaStage.regenerateTip");
 		fireEvent.click(regenerate);
-		expect(transcription.request).toHaveBeenCalledWith("asset-1", "auto");
+		await vi.waitFor(() => expect(transcription.request).toHaveBeenCalledWith("asset-1", "auto"));
 	});
 
 	it("stays focusable and keeps its tooltip while a transcription runs, and fires nothing", async () => {
@@ -93,11 +95,39 @@ describe("MediaStage Regenerate button", () => {
 		expect(regenerate).toHaveStyle({ opacity: "0.6", cursor: "not-allowed" });
 		expect(regenerate.querySelector("svg")).toHaveClass("animate-spin");
 
+		// A keyboard focus: one the mouse gave opens no tooltip.
+		fireEvent.keyDown(window, { key: "Tab" });
 		act(() => regenerate.focus());
 		expect(regenerate).toHaveFocus();
 		expect((await screen.findByRole("tooltip")).textContent).toBe("mediaStage.regenerateTip");
 
 		fireEvent.click(regenerate);
 		expect(transcription.request).not.toHaveBeenCalled();
+	});
+
+	it("offers no transcription for a still image, which has no sound", async () => {
+		const document = useProjectStore.getState().document;
+		if (!document) throw new Error("no document");
+		useProjectStore.setState({
+			document: {
+				...document,
+				assets: [
+					assetSchema.parse({
+						id: "asset-1",
+						label: "logo",
+						originalPath: "/rec/stills/logo_1a2b3c4d_5000.still.mp4",
+					}),
+				],
+			},
+		});
+		render(
+			<TooltipProvider>
+				<MediaStage onAddToTimeline={vi.fn(async () => undefined)} />
+			</TooltipProvider>,
+		);
+		fireEvent.click(await screen.findByRole("button", { name: /logo/ }));
+		expect(await screen.findByText("mediaStage.addToTimeline")).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "mediaStage.regenerate" })).toBeNull();
+		expect(screen.queryByText("mediaStage.namesAndTerms")).toBeNull();
 	});
 });

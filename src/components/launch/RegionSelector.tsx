@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useScopedT } from "@/contexts/I18nContext";
+import { type Drag, dragRegion, type Grip, type Ratio } from "@/lib/preciseRegion";
 import { MIN_REGION_SIZE } from "@/lib/regionSource";
+import { RegionFields, RegionGrips } from "./RegionFields";
 import styles from "./RegionSelector.module.css";
 
 interface SelectionRect {
@@ -8,15 +10,6 @@ interface SelectionRect {
 	y: number;
 	width: number;
 	height: number;
-}
-
-function normalizeRect(ax: number, ay: number, bx: number, by: number): SelectionRect {
-	return {
-		x: Math.min(ax, bx),
-		y: Math.min(ay, by),
-		width: Math.abs(ax - bx),
-		height: Math.abs(ay - by),
-	};
 }
 
 function isInside(rect: SelectionRect, x: number, y: number) {
@@ -31,7 +24,8 @@ export function RegionSelector() {
 	const [selection, setSelection] = useState<SelectionRect | null>(null);
 	const [dragging, setDragging] = useState(false);
 	const [submitting, setSubmitting] = useState(false);
-	const anchorRef = useRef<{ x: number; y: number } | null>(null);
+	const anchorRef = useRef<Drag | null>(null);
+	const [ratio, setRatio] = useState<Ratio>("");
 
 	const hasValidSelection =
 		selection !== null && selection.width >= MIN_REGION_SIZE && selection.height >= MIN_REGION_SIZE;
@@ -69,7 +63,10 @@ export function RegionSelector() {
 			if (event.key === "Escape") {
 				event.preventDefault();
 				cancel();
-			} else if (event.key === "Enter") {
+			} else if (
+				event.key === "Enter" &&
+				!(event.target instanceof HTMLElement && event.target.closest("button,select,input"))
+			) {
 				event.preventDefault();
 				void confirm();
 			}
@@ -83,7 +80,15 @@ export function RegionSelector() {
 		const handleMove = (event: MouseEvent) => {
 			const anchor = anchorRef.current;
 			if (!anchor) return;
-			setSelection(normalizeRect(anchor.x, anchor.y, event.clientX, event.clientY));
+			setSelection(
+				dragRegion(
+					anchor,
+					{ x: event.clientX, y: event.clientY },
+					{ width: window.innerWidth, height: window.innerHeight },
+					ratio,
+					1,
+				),
+			);
 		};
 		const handleUp = (event: MouseEvent) => {
 			const anchor = anchorRef.current;
@@ -100,8 +105,14 @@ export function RegionSelector() {
 				setSelection(null);
 				return;
 			}
-			const rect = normalizeRect(anchor.x, anchor.y, event.clientX, event.clientY);
-			if (rect.width < MIN_REGION_SIZE || rect.height < MIN_REGION_SIZE) {
+			const rect = dragRegion(
+				anchor,
+				{ x: event.clientX, y: event.clientY },
+				{ width: window.innerWidth, height: window.innerHeight },
+				ratio,
+				1,
+			);
+			if (!rect || rect.width < MIN_REGION_SIZE || rect.height < MIN_REGION_SIZE) {
 				setSelection(null);
 				return;
 			}
@@ -113,26 +124,30 @@ export function RegionSelector() {
 			window.removeEventListener("mousemove", handleMove);
 			window.removeEventListener("mouseup", handleUp);
 		};
-	}, [dragging]);
+	}, [dragging, ratio]);
 
 	const handleMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
 		if (event.button !== 0 || submitting) return;
-		// Clicks inside an existing selection belong to its buttons / double-click
-		// confirm, not to drawing a new rectangle.
-		if (hasValidSelection && selection && isInside(selection, event.clientX, event.clientY)) {
-			return;
-		}
+		const grip = (event.target as HTMLElement).dataset.grip as Grip | undefined;
+		const inside = selection && isInside(selection, event.clientX, event.clientY);
 		setInvalid(false);
-		anchorRef.current = { x: event.clientX, y: event.clientY };
+		anchorRef.current = {
+			anchor: { x: event.clientX, y: event.clientY },
+			initial: selection,
+			grip: grip ?? (inside ? "move" : "draw"),
+		};
 		setDragging(true);
-		setSelection({ x: event.clientX, y: event.clientY, width: 0, height: 0 });
+		if (!grip && !inside) setSelection(null);
 	};
 
 	const showSelection = selection !== null && selection.width > 0 && selection.height > 0;
 	const actionBarTop = selection
-		? Math.min(selection.y + selection.height + 12, window.innerHeight - 56)
+		? Math.min(
+				selection.y + selection.height + 12,
+				window.innerHeight - (window.innerWidth < 680 ? 114 : 62),
+			)
 		: 0;
-	const actionBarLeft = selection ? Math.max(8, Math.min(selection.x, window.innerWidth - 236)) : 0;
+	const actionBarLeft = selection ? Math.max(8, Math.min(selection.x, window.innerWidth - 660)) : 0;
 
 	return (
 		<div
@@ -153,6 +168,7 @@ export function RegionSelector() {
 						height: selection.height,
 					}}
 				>
+					<RegionGrips />
 					<span className={styles.sizeTag}>
 						{Math.round(selection.width)} × {Math.round(selection.height)}
 					</span>
@@ -167,13 +183,21 @@ export function RegionSelector() {
 				<div className={styles.hint}>{t("regionSelector.hint")}</div>
 			) : null}
 
-			{hasValidSelection && !dragging ? (
+			{selection && hasValidSelection && !dragging ? (
 				<div
 					className={styles.actions}
 					style={{ left: actionBarLeft, top: actionBarTop }}
 					onMouseDown={(event) => event.stopPropagation()}
 					onDoubleClick={(event) => event.stopPropagation()}
 				>
+					<RegionFields
+						rect={selection}
+						frame={{ width: window.innerWidth, height: window.innerHeight }}
+						step={1}
+						setRect={setSelection}
+						ratio={ratio}
+						setRatio={setRatio}
+					/>
 					<button
 						type="button"
 						className={styles.confirmButton}

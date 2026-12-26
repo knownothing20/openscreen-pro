@@ -24,7 +24,12 @@
 		transform 0.15s ease;
 }
 
-.sourceCard:hover {
+.sourceCard:disabled {
+	cursor: default;
+	opacity: 0.72;
+}
+
+.sourceCard:hover:not(:disabled) {
 	border-color: #333a45;
 	transform: translateY(-2px);
 }
@@ -43,7 +48,30 @@
 	transform: translateY(-2px);
 }
 
+.restoreAction {
+    position: absolute;
+    left: 50%;
+    bottom: 14%;
+    transform: translateX(-50%);
+    border-radius: 999px;
+    border: 1px solid rgba(52, 211, 153, 0.45);
+    background: #102922;
+    color: #6ee7b7;
+    font-size: 12px;
+    padding: 6px 12px;
+    width: max-content;
+    max-width: 95%;
+    text-align: center;
+}
+
+.sourceCard:hover .restoreAction {
+    background: #154436;
+    color: white;
+}
+
 .thumb {
+	width: 100%;
+	flex-shrink: 0;
 	position: relative;
 	aspect-ratio: 16 / 10.5;
 	background: #0a0c10;

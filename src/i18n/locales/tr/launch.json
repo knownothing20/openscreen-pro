@@ -1,22 +1,43 @@
 {
+	"precise": {
+		"changed": "The window layout differs from the preset. Check the sidebar and crop or select again.",
+		"proceed": "Record this area anyway",
+		"border": "Recording border",
+		"preview": "Live crop preview",
+		"live": "Window layout may have changed. Recording continues. Check the sidebar and crop.",
+		"dismiss": "Dismiss",
+		"ratio": "Aspect ratio",
+		"free": "Free",
+		"presets": "Window presets",
+		"name": "Preset name",
+		"save": "Save",
+		"remove": "Remove",
+		"confirmRemove": "Confirm removal",
+		"presetError": "Use a unique name with letters, numbers or spaces. Check the preset file if this persists.",
+		"mismatch": "Window size changed. Select a new area."
+	},
+	"floatingCamera": {
+		"title": "Kamera önizlemesi",
+		"show": "Kamera önizlemesini göster",
+		"hide": "Kamera önizlemesini gizle",
+		"smaller": "Önizlemeyi küçült",
+		"larger": "Önizlemeyi büyüt"
+	},
 	"tooltips": {
-		"hideHUD": "Kontrol panelini gizle",
-		"hideHUDTip": "Araç çubuğunu gizle. Bildirim alanındaki simgeden yeniden gösterebilirsiniz.",
+		"hideHUD": "Kayıt çubuğunu gizle",
+		"hideHUDTip": "Kayıt çubuğunu gizle. Menü çubuğundaki ya da bildirim alanındaki simgeden yeniden açabilirsiniz.",
 		"closeApp": "Sistem tepsisine küçült",
-		"expandHUD": "Kontrolleri genişlet",
-		"collapseHUD": "Yüzen düğmeye daralt",
-		"restartRecording": "Bu kaydı sil ve yenisini başlat",
-		"cancelRecording": "Durdur ve bu kaydı sil",
+		"restartRecording": "Bu kaydı sil ve yeniden başla",
+		"cancelRecording": "Bu kaydı durdur ve sil",
 		"pauseRecording": "Kaydı duraklat",
 		"resumeRecording": "Kayda devam et",
-		"useVerticalTray": "Dikey araç çubuğunu kullan",
-		"useHorizontalTray": "Yatay araç çubuğunu kullan",
+		"useVerticalTray": "Dikey çubuğa geç",
+		"useHorizontalTray": "Yatay çubuğa geç",
 		"changeSource": "Başka bir ekran veya pencere seç",
-		"systemAudio": "Sistem sesi: bilgisayarın çaldığı sesi kaydeder",
+		"systemAudio": "Sistem sesi: bilgisayarınızda çalan sesi kaydeder",
 		"microphone": "Mikrofon: sesinizi kaydeder",
-		"camera": "Kamera: sizi düzenleyicide taşıyabileceğiniz ayrı bir katman olarak kaydeder",
-		"openStudio": "Stüdyoyu aç: kayıtlarınızın düzenleyicisi",
-		"addMarker": "İşaret ekle (Ctrl+Alt+M)",
+		"camera": "Kamera: görüntünüzü, düzenleyicide taşıyabileceğiniz ayrı bir katmana kaydeder",
+		"openStudio": "Stüdyo'yu aç: kayıtlarınızı düzenlediğiniz yer",
 		"openNotes": "Notları aç: kayıt sırasında okuyacağınız metin",
 		"openNotesPlaceholder": "Notlarınızı buraya yazın...",
 		"notesToolbar": {
@@ -32,12 +53,15 @@
 			"speed": "Kaydırma hızı",
 			"decreaseSpeed": "Kaydırma hızını azalt",
 			"increaseSpeed": "Kaydırma hızını artır",
-			"fontSize": "Yazı tipi boyutu",
-			"decreaseFontSize": "Yazı tipi boyutunu küçült",
-			"increaseFontSize": "Yazı tipi boyutunu büyüt",
-			"mirror": "Yatay aynala",
-			"mirrorTip": "Metni aynalar, böylece aynada okunabilir"
-		}
+			"fontSize": "Yazı boyutu",
+			"decreaseFontSize": "Yazıyı küçült",
+			"increaseFontSize": "Yazıyı büyüt",
+			"mirror": "Yatay çevir",
+			"mirrorTip": "Metni aynada düz okunacak şekilde yatay çevir"
+		},
+		"addMarker": "İşaret ekle (Ctrl+Alt+M)",
+		"collapseHUD": "Yüzen düğmeye daralt",
+		"expandHUD": "Kontrolleri genişlet"
 	},
 	"audio": {
 		"systemAudio": "Sistem sesi",
@@ -57,10 +81,14 @@
 	},
 	"cursor": {
 		"name": "Düzenlenebilir imleç",
-		"editableTip": "Düzenlenebilir imleç: ayrı kaydedilir; düzenleyicide stilini değiştirebilir, otomatik yakınlaştırma kullanabilirsiniz",
-		"systemTip": "Sistem imleci: gerçek imleciniz, videoya kaydedilir. Stil değişikliği ve otomatik yakınlaştırma yok."
+		"editableTip": "Düzenlenebilir imleç: ayrı kaydedilir; düzenleyicide görünümünü değiştirebilir ve otomatik yakınlaştırma kullanabilirsiniz",
+		"systemTip": "Sistem imleci: gerçek imleciniz videoya işlenir. Görünümü değiştirilemez, otomatik yakınlaştırma yapılamaz."
 	},
 	"sourceSelector": {
+		"noThumbnail": "Preview unavailable",
+		"restorePreview": "Restore and preview",
+		"restoreWindow": "Restore this window and refresh",
+		"noWindows": "Open or restore a window, then refresh.",
 		"loading": "Kaynaklar yükleniyor...",
 		"screens": "Ekranlar ({{count}})",
 		"windows": "Pencereler ({{count}})",
@@ -68,16 +96,16 @@
 		"emptyDescription": "Ekran kaydı iznini az önce verdiyseniz bu seçiciyi yeniden yükleyin. macOS'ta OpenScreen'i yeniden açmanız gerekebilir.",
 		"loadFailedDescription": "OpenScreen yakalama kaynaklarını yükleyemedi. Bu seçiciyi yeniden yükleyip tekrar deneyin.",
 		"defaultSourceName": "Ekran",
-		"windowCrop": "Pencereyi kırp",
 		"windowHint": "Seçmek için sürükleyin. Küçültme, kapatma veya boyut değiştirme kaydı durdurur ve kaydeder.",
-		"windowAudio": "Sistem sesi açıksa yalnızca bu uygulama ve alt işlemleri",
-		"selectRegion": "Özel bölge"
+		"selectRegion": "Özel bölge",
+		"windowCrop": "Pencereyi kırp",
+		"windowAudio": "Sistem sesi açıksa yalnızca bu uygulama ve alt işlemleri"
 	},
 	"recording": {
-		"selectSource": "Lütfen kayıt için bir kaynak seçin",
-		"systemPicker": "Sisteminiz neyi paylaşacağınızı soracak",
+		"selectSource": "Kaydedilecek bir ekran veya pencere seçin",
+		"systemPicker": "Neyi paylaşacağınızı sistem soracak",
 		"start": "Kaydı başlat",
-		"stop": "Kaydı durdur ve kaydet",
+		"stop": "Kaydı durdur ve dosyaya kaydet",
 		"saving": "Kaydediliyor..."
 	},
 	"language": "Dil",
@@ -95,10 +123,6 @@
 		"dontShowAgain": "Bir daha gösterme"
 	},
 	"deviceSettings": {
-		"noticeOpacity": "Bildirim opaklığı",
-		"noticeOpacityHigh": "Opak",
-		"noticeOpacityMedium": "Yarı saydam",
-		"noticeOpacityLow": "Soluk",
 		"title": "Cihaz ayarları",
 		"close": "Kapat",
 		"micLevel": "Giriş seviyesi",
@@ -109,15 +133,19 @@
 		"about": "Hakkında",
 		"version": "Sürüm {{version}}",
 		"checkingForUpdates": "Denetleniyor…",
+		"noticeOpacity": "Bildirim opaklığı",
 		"afterRecording": "Kayıttan sonra",
-		"afterRecordingEdit": "Düzenleyiciyi aç",
-		"afterRecordingAsk": "Minimal mod: kaydet veya düzenle diye sor",
-		"minimalModeHint": "Minimal mod düzenleyiciyi açmaz. Kaydet seçildiğinde dosya klasöründe gösterilir ve yüzen çubuk yeni bir kayıt için hazır kalır; işiniz bitince kendiniz kapatın.",
-		"stopAfter": "Otomatik kaydet · SS / DD / sn (0 kapalı)",
+		"noticeOpacityLow": "Soluk",
 		"recordStart": "Kayıt başlangıcı",
+		"stopAfter": "Otomatik kaydet · SS / DD / sn (0 kapalı)",
 		"recordStartStandard": "Kaynak seç, sonra 3-2-1 geri sayım",
+		"afterRecordingEdit": "Düzenleyiciyi aç",
+		"noticeOpacityHigh": "Opak",
 		"recordStartInstant": "Anında: tek tıkla hemen başlar",
-		"instantRecordHint": "Anında kayıt kaynak seçiciyi ve geri sayımı atlar: geçerli seçimi (seçim yoksa ana ekranı) kaydeder ve hemen başlar."
+		"afterRecordingAsk": "Minimal mod: kaydet veya düzenle diye sor",
+		"noticeOpacityMedium": "Yarı saydam",
+		"instantRecordHint": "Anında kayıt kaynak seçiciyi ve geri sayımı atlar: geçerli seçimi (seçim yoksa ana ekranı) kaydeder ve hemen başlar.",
+		"minimalModeHint": "Minimal mod düzenleyiciyi açmaz. Kaydet seçildiğinde dosya klasöründe gösterilir ve yüzen çubuk yeni bir kayıt için hazır kalır; işiniz bitince kendiniz kapatın."
 	},
 	"permissions": {
 		"title": "OpenScreen'in birkaç izne ihtiyacı var",
@@ -176,7 +204,7 @@
 	},
 	"regionSelector": {
 		"hint": "Kaydedilecek alanı seçmek için sürükleyin, bırakıp onaylayın. Esc iptal eder.",
-		"confirm": "Bu alanı kaydet",
-		"cancel": "İptal"
+		"cancel": "İptal",
+		"confirm": "Bu alanı kaydet"
 	}
 }

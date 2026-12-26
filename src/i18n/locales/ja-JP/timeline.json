@@ -1,63 +1,15 @@
 {
-	"cameraMotion": {
-		"title": "カメラの動き",
-		"positionX": "水平位置",
-		"positionY": "垂直位置",
-		"size": "サイズ",
-		"roundness": "角の丸み",
-		"opacity": "不透明度",
-		"toPip": "ピクチャインピクチャに戻す",
-		"toFullscreen": "全画面にする",
-		"easing": "イージング"
-	},
-	"screenMotion": {
-		"title": "画面の動き",
-		"positionX": "水平位置",
-		"positionY": "垂直位置",
-		"scale": "拡大縮小",
-		"rotationX": "上下の傾き (X)",
-		"rotationY": "左右の回転 (Y)",
-		"rotationZ": "ロール (Z)",
-		"easing": "イージング",
-		"focus": {
-			"title": "フォーカス",
-			"shape": "形状",
-			"angle": "角度",
-			"size": "明るい領域",
-			"softness": "ぼかし幅",
-			"dimming": "暗さ",
-			"target": "中心",
-			"centerX": "水平方向の中心",
-			"centerY": "垂直方向の中心"
-		},
-		"transform": {
-			"title": "変形"
-		}
-	},
-	"easingNames": {
-		"linear": "リニア",
-		"quadratic": "二次",
-		"cubic": "三次",
-		"quintic": "五次",
-		"spring": "スプリング"
-	},
-	"marker": {
-		"seek": "{{time}} のマーカーへ移動",
-		"edit": "マーカーの名前を変更",
-		"delete": "マーカーを削除",
-		"labelPlaceholder": "マーカーのラベル"
-	},
 	"buttons": {
 		"addZoom": "現在の再生位置にズームを追加",
 		"autoFocusAll": "すべてのズームでオートフォーカス",
-		"autoFocusAllTip": "すべてのズームがカーソルを追従します。オフ：ズームごとにフォーカスを選べます。",
+		"autoFocusAllTip": "すべてのズームがカーソルに追従します。オフ：ズームごとにフォーカスを選べます。",
 		"clearTimeline": "すべてのズーム、トリム、再生速度、注釈、フルスクリーンカメラを削除します。クリップ、音声、字幕は残ります。",
 		"addTrim": "トリムを追加：現在の再生位置で動画の一部を削除します",
-		"split": "Split",
 		"addAnnotation": "現在の再生位置にテキスト、矢印、画像、ぼかしを追加",
 		"addSpeed": "現在の再生位置に再生速度の変更を追加",
 		"addCameraFullscreen": "フルスクリーンカメラを追加：現在の再生位置でカメラを全画面表示します",
-		"addScreenMotion": "画面の動きを追加：現在の再生位置で画面を動かします"
+		"addScreenMotion": "画面の動きを追加：現在の再生位置で画面を動かします",
+		"split": "Split"
 	},
 	"hints": {
 		"pressZoom": "{{key}}キーを押してズームを追加",
@@ -83,6 +35,15 @@
 		"emptyText": "空のテキスト",
 		"cameraFullscreen": "フルスクリーンカメラ",
 		"cameraFullscreenItem": "フルスクリーンカメラ {{index}}"
+	},
+	"trails": {
+		"zoomIn": "ズームイン：ズームの開始まで画面が拡大していきます",
+		"zoomOut": "ズームアウト：ズームの終了後に画面が元に戻ります",
+		"zoomInCut": "トリムでズームインの {{seconds}} 秒が削除されます。書き出しはカット位置で飛びます。",
+		"zoomOutCut": "トリムでズームアウトの {{seconds}} 秒が削除されます。書き出しはカット位置で飛びます。",
+		"zoomInJunction": "クリップのつなぎ目でズームインの {{seconds}} 秒が削除されます。書き出しはつなぎ目で飛びます。",
+		"zoomOutJunction": "クリップのつなぎ目でズームアウトの {{seconds}} 秒が削除されます。書き出しはつなぎ目で飛びます。",
+		"pan": "パン：画面がそのまま次のズームへ移動します"
 	},
 	"emptyState": {
 		"noVideo": "ビデオが読み込まれていません",
@@ -121,7 +82,7 @@
 		"arrangeClips": "クリップを配置",
 		"arrangeClipsHint": "下のクリップをドラッグして並べ替えるか、新しいクリップをドロップします",
 		"newAnnotation": "注釈",
-		"dragToReorderHint": "ドラッグで並べ替え。ダブルクリックで開始と終了を変更。",
+		"dragToReorderHint": "ドラッグで並べ替え。ダブルクリックで開始位置と終了位置を変更。",
 		"editInOutPoints": "イン/アウトポイントを編集",
 		"deleteClip": "クリップを削除",
 		"dropToAdd": "ドロップしてタイムラインに追加",
@@ -149,18 +110,90 @@
 		"importFileHint": "音楽やオーディオファイルを読み込む",
 		"recording": "録音中",
 		"recordingHint": "動画に合わせて話してください — 録音中も再生されます",
+		"pause": "一時停止",
+		"resume": "再開",
+		"paused": "一時停止中",
+		"pausedHint": "録音と動画は一時停止中です。「再開」で続けられます。",
 		"stop": "停止",
 		"micDenied": "マイクへのアクセスが拒否されました",
 		"recordingUnavailable": "ここでは録音できません",
+		"emptyRecording": "音声が録音されませんでした。デバイス設定でマイクを確認して、もう一度お試しください。",
 		"saveFailed": "録音を保存できませんでした",
 		"importFailed": "音声ファイルを読み込めませんでした"
 	},
-	"focusShapes": {
-		"radial": "スポットライト",
-		"linear": "バンド"
+	"tracks": {
+		"annotation": "注釈レイヤー {{index}}",
+		"dragHint": "左右にドラッグして時間を移動します。上下にドラッグしてレイヤーを変更します。上のレイヤーが手前に表示されます。"
+	},
+	"layouts": {
+		"title": "レイアウト",
+		"changeHere": "ここでレイアウトを変更",
+		"wholeVideo": "動画全体",
+		"sharedSettings": "ウェブカメラ設定 · 動画全体",
+		"fromUntil": "{{start}} から {{end}} まで",
+		"noCamera": "この区間にウェブカメラはありません。画面のみ表示します。",
+		"removeChange": "この変更を削除",
+		"moveBoundary": "{{time}} の変更位置を移動",
+		"picture-in-picture": "ピクチャーインピクチャ",
+		"dual-frame": "左右に並べる",
+		"vertical-stack": "上下に並べる",
+		"camera-only": "カメラのみ",
+		"no-webcam": "画面のみ"
+	},
+	"cameraMotion": {
+		"toFullscreen": "全画面にする",
+		"toPip": "ピクチャインピクチャに戻す",
+		"size": "サイズ",
+		"opacity": "不透明度",
+		"positionX": "水平位置",
+		"roundness": "角の丸み",
+		"positionY": "垂直位置",
+		"title": "カメラの動き",
+		"easing": "イージング"
+	},
+	"screenMotion": {
+		"focus": {
+			"target": "中心",
+			"shape": "形状",
+			"angle": "角度",
+			"softness": "ぼかし幅",
+			"centerX": "水平方向の中心",
+			"title": "フォーカス",
+			"centerY": "垂直方向の中心",
+			"dimming": "暗さ",
+			"size": "明るい領域"
+		},
+		"transform": {
+			"title": "変形"
+		},
+		"positionY": "垂直位置",
+		"title": "画面の動き",
+		"positionX": "水平位置",
+		"rotationZ": "ロール (Z)",
+		"rotationX": "上下の傾き (X)",
+		"rotationY": "左右の回転 (Y)",
+		"easing": "イージング",
+		"scale": "拡大縮小"
+	},
+	"easingNames": {
+		"cubic": "三次",
+		"linear": "リニア",
+		"quintic": "五次",
+		"spring": "スプリング",
+		"quadratic": "二次"
+	},
+	"marker": {
+		"labelPlaceholder": "マーカーのラベル",
+		"delete": "マーカーを削除",
+		"seek": "{{time}} のマーカーへ移動",
+		"edit": "マーカーの名前を変更"
 	},
 	"focusTargets": {
-		"animation": "動きに追従",
-		"fixed": "固定位置"
+		"fixed": "固定位置",
+		"animation": "動きに追従"
+	},
+	"focusShapes": {
+		"linear": "バンド",
+		"radial": "スポットライト"
 	}
 }

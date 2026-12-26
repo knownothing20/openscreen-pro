@@ -78,28 +78,37 @@
 	"fileDialogs": {
 		"saveGif": "Lưu GIF đã xuất",
 		"saveVideo": "Lưu Video đã xuất",
-		"selectVideo": "Chọn tệp video",
+		"selectVideoOrImage": "Chọn video hoặc hình ảnh",
 		"selectAudio": "Chọn tệp âm thanh",
 		"saveProject": "Lưu dự án OpenScreen",
 		"openProject": "Mở dự án OpenScreen",
 		"gifImage": "Hình ảnh GIF",
 		"mp4Video": "Video MP4",
-		"videoFiles": "Tệp Video",
+		"videoAndImageFiles": "Video và hình ảnh",
 		"audioFiles": "Tệp âm thanh",
 		"openscreenProject": "Dự án OpenScreen",
-		"allFiles": "Tất cả các tệp"
+		"allFiles": "Tất cả các tệp",
+		"selectRecordingsFolder": "Chọn thư mục bản ghi"
+	},
+	"recording": {
+		"lowDiskSpace": "Không đủ dung lượng ổ đĩa để bắt đầu quay (chỉ còn {{availableMb}} MB trống). Hãy giải phóng dung lượng hoặc chọn thư mục bản ghi khác rồi thử lại.",
+		"folderUnavailable": "Không thể truy cập thư mục bản ghi {{path}}. Hãy kết nối lại ổ đĩa của thư mục, hoặc chọn thư mục khác trong chế độ Ghi hình.",
+		"captureInterrupted": "Quá trình ghi màn hình đã dừng đột ngột sau {{duration}}. Phần đã ghi đến lúc đó đã được lưu.",
+		"captureLost": "Quá trình ghi màn hình đã dừng đột ngột và không ghi được gì có thể dùng.",
+		"audioLost": "Không ghi được một phần âm thanh, nên bản ghi đã được lưu mà không có phần đó."
+	},
+	"regionUnavailable": "Không thể ghi vùng. Đã chặn ghi toàn màn hình. Hãy kiểm tra trình hỗ trợ ghi hình Windows.",
+	"postRecording": {
+		"edit": "Chỉnh sửa",
+		"message": "Bản ghi đã được lưu.",
+		"title": "Đã ghi xong",
+		"save": "Lưu",
+		"detail": "Tệp: {{fileName}}\nLưu: hiển thị tệp trong thư mục và sẵn sàng cho lần quay tiếp theo\nChỉnh sửa: mở trình chỉnh sửa để tiếp tục"
 	},
 	"windowRegionName": "Vùng cửa sổ {{width}}×{{height}}",
+	"windowLayoutChanged": "Window layout changed. Preview and confirm the crop again.",
 	"windowChanged": "Khôi phục cửa sổ và chọn lại.",
 	"windowStopped": "Cửa sổ bị thu nhỏ, đóng hoặc đổi kích thước. Đang lưu.",
 	"regionName": "Vùng {{width}}×{{height}}",
-	"regionInvalid": "Chọn lại vùng trong phạm vi một màn hình.",
-	"regionUnavailable": "Không thể ghi vùng. Đã chặn ghi toàn màn hình. Hãy kiểm tra trình hỗ trợ ghi hình Windows.",
-	"postRecording": {
-		"title": "Đã ghi xong",
-		"message": "Bản ghi đã được lưu.",
-		"detail": "Tệp: {{fileName}}\nLưu: hiển thị tệp trong thư mục và sẵn sàng cho lần quay tiếp theo\nChỉnh sửa: mở trình chỉnh sửa để tiếp tục",
-		"save": "Lưu",
-		"edit": "Chỉnh sửa"
-	}
+	"regionInvalid": "Chọn lại vùng trong phạm vi một màn hình."
 }

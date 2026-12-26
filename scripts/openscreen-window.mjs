@@ -2,7 +2,7 @@
 // One operation per child and one receipt tied to that child's exact output path.
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants, copyFileSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -33,16 +33,52 @@ async function main() {
 	const { positionals, values: v } = parseArgs({
 		allowPositionals: true,
 		options: Object.fromEntries(
-			["hwnd", "output", "frame", "crop", "duration", "audio", "fps"].map((k) => [
+			["hwnd", "output", "frame", "crop", "preset", "duration", "audio", "fps"].map((k) => [
 				k,
 				{ type: "string" },
 			]),
 		),
 	});
 	const [mode] = positionals;
+	const presets = () => {
+		check(process.env.LOCALAPPDATA, "LOCALAPPDATA missing");
+		let rows;
+		try {
+			rows = JSON.parse(
+				readFileSync(
+					join(process.env.LOCALAPPDATA, "OpenScreen-2.5-Preview", "window-presets.json"),
+					"utf8",
+				),
+			);
+		} catch (err) {
+			if (err.code === "ENOENT") return [];
+			throw err;
+		}
+		check(Array.isArray(rows), "Invalid preset catalog");
+		return rows.map(({ name, width, height, rect, audio }) => {
+			const values = [width, height, rect.x, rect.y, rect.width, rect.height];
+			check(
+				typeof name === "string" &&
+					typeof audio === "boolean" &&
+					values.every((n) => Number.isSafeInteger(n) && n >= 0) &&
+					rect.width >= 16 &&
+					rect.height >= 16 &&
+					!(rect.width % 2 || rect.height % 2) &&
+					rect.x + rect.width <= width &&
+					rect.y + rect.height <= height,
+				"Invalid preset",
+			);
+			return { name, width, height, crop: values.slice(2).join(","), audio: audio ? "app" : "off" };
+		});
+	};
+	if (mode === "presets" && positionals.length === 1) {
+		report("presets", { items: presets() });
+		return;
+	}
+	check(!(v.crop !== undefined && v.preset !== undefined), "Choose --crop or --preset");
 	check(
 		positionals.length === 1 && ["preview", "record"].includes(mode),
-		"preview|record --hwnd HWND --output PATH. record also requires --frame PID,W,H --crop X,Y,W,H --duration SECONDS [--audio app|off|system] [--fps 30|60]",
+		"preview|record --hwnd HWND --output PATH. record also requires --frame PID,W,H (--crop X,Y,W,H | --preset NAME) --duration SECONDS [--audio app|off|system] [--fps 30|60]",
 	);
 	check(process.platform === "win32" && helper, "Windows WGC helper required");
 	check(/^[1-9]\d{0,9}$/.test(v.hwnd) && Number(v.hwnd) <= 0xffffffff, "Pass one decimal HWND");
@@ -70,6 +106,17 @@ async function main() {
 		"Invalid window metadata",
 	);
 	const frame = [pid, width, height].join(",");
+	if (v.preset !== undefined) {
+		const matches = presets().filter((p) => p.name === v.preset);
+		check(matches.length === 1, "Unknown or ambiguous preset");
+		const saved = matches[0];
+		check(
+			saved.width === width && saved.height === height,
+			"Preset does not match window size. Select again.",
+		);
+		v.crop = saved.crop;
+		// Presets never authorize audio in unattended mode.
+	}
 	if (preview) {
 		mkdirSync(dirname(output), { recursive: true });
 		media(
@@ -92,7 +139,14 @@ async function main() {
 			],
 			raw.subarray(offset + 1),
 		);
-		report("preview", { hwnd: v.hwnd, frame, width, height, output });
+		report("preview", {
+			hwnd: v.hwnd,
+			frame,
+			width,
+			height,
+			output,
+			...(v.preset ? { preset: v.preset, crop: v.crop } : {}),
+		});
 		return;
 	}
 	check(frame === v.frame, "Window process or size changed. Preview again.");

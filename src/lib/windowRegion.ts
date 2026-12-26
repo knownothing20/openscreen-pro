@@ -6,7 +6,19 @@ export interface WindowFrame {
 	width: number;
 	height: number;
 }
-export type WindowPreview = WindowFrame & { image: string };
+export type WindowPreview = WindowFrame & { image: string; layout?: string };
+
+export const layoutPattern = /^v1(?:,[1-9]\d{0,7}){0,8}$/;
+
+// Keep the tolerance in sync with crop_layout.h. An old preset has no baseline.
+export function layoutChanged(previous?: string, current?: string) {
+	if (!previous || !current) return false;
+	const before = previous.split(",").slice(1).map(Number);
+	const after = current.split(",").slice(1).map(Number);
+	return before.length !== after.length || before.some((x, i) => Math.abs(x - after[i]) > 6);
+}
+
+export type CropControl = "border" | "preview";
 
 export function isWindowRegion(id?: string | null) {
 	return id?.startsWith("window-region:") === true;

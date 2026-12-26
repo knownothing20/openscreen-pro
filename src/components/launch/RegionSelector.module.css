@@ -14,7 +14,7 @@
 	border: 2px solid #10b981;
 	background: rgba(16, 185, 129, 0.08);
 	box-shadow: 0 0 0 9999px rgba(8, 9, 13, 0.5);
-	pointer-events: none;
+	cursor: move;
 }
 
 .sizeTag {
@@ -48,6 +48,9 @@
 }
 
 .actions {
+	flex-wrap: wrap;
+	max-width: calc(100vw - 16px);
+	z-index: 1;
 	position: absolute;
 	display: flex;
 	align-items: center;
@@ -91,4 +94,53 @@
 
 .cancelButton:hover {
 	background: rgba(255, 255, 255, 0.08);
+}
+
+.fields {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+	font-size: 12px;
+	color: #b5becb;
+	font-variant-numeric: tabular-nums;
+}
+
+.fields label {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+
+.fields input,
+.fields select,
+.preset {
+	background: #20252e;
+	color: #f4f7fa;
+	border: 1px solid #424954;
+	border-radius: 6px;
+	height: 29px;
+	padding: 0 5px;
+	font-size: 12px;
+}
+
+.fields input {
+	width: 62px;
+}
+
+.fields select {
+	max-width: 106px;
+}
+
+.grip {
+	pointer-events: auto;
+	position: absolute;
+	display: block;
+	width: 12px;
+	height: 12px;
+	transform: translate(-50%, -50%);
+	border: 2px solid #fff;
+	background: #059669;
+	border-radius: 4px;
+	touch-action: none;
 }

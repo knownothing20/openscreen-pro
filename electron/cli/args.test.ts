@@ -84,6 +84,29 @@ describe("parseCliArgs", () => {
 		});
 	});
 
+	it("exports the audio alone to a .wav or .m4a, the whole programme or one track", () => {
+		expect(
+			parse(["export", "a.openscreen", "-o", "voice.wav", "--track", "audio_1"]),
+		).toMatchObject({
+			kind: "export",
+			outPath: inCwd("voice.wav"),
+			format: "wav",
+			audioTrackId: "audio_1",
+		});
+		expect(parse(["export", "a.openscreen", "--format", "m4a"])).toMatchObject({ format: "m4a" });
+		// One track only makes an audio file, and an audio file takes none of the picture's options.
+		for (const args of [
+			["--track", "audio_1"],
+			["-o", "out.mp4", "--track", "audio_1"],
+			["-o", "out.wav", "--audio", "v.mp3"],
+			["-o", "out.wav", "--quality", "good"],
+			["-o", "out.m4a", "--gif-size", "small"],
+			["-o", "out.flac"],
+		]) {
+			expect(parse(["export", "a.openscreen", ...args])).toMatchObject({ kind: "error" });
+		}
+	});
+
 	it("defaults audio mode to mix and rejects --audio with gif", () => {
 		expect(parse(["export", "a.openscreen", "--audio", "v.mp3"])).toMatchObject({
 			audioMode: "mix",
@@ -108,9 +131,20 @@ describe("parseCliArgs", () => {
 			windowTitle: null,
 			mic: false,
 			systemAudio: false,
+			camera: false,
+			cameraDevice: null,
 			cursorMode: "editable-overlay",
 			durationMs: null,
 		});
+	});
+
+	it("parses the camera: --camera for the default one, --camera-device for one by name", () => {
+		expect(parse(["record", "--camera"])).toMatchObject({ camera: true, cameraDevice: null });
+		expect(parse(["record", "--camera-device", "BRIO"])).toMatchObject({
+			camera: true,
+			cameraDevice: "BRIO",
+		});
+		expect(parse(["record", "--camera-device"])).toMatchObject({ kind: "error" });
 	});
 
 	it("parses record options", () => {
@@ -141,6 +175,30 @@ describe("parseCliArgs", () => {
 		expect(parse(["record", "--duration", "0"])).toMatchObject({ kind: "error" });
 		expect(parse(["record", "--cursor", "off"])).toMatchObject({ kind: "error" });
 		expect(parse(["record", "--project", "demo.json"])).toMatchObject({ kind: "error" });
+	});
+
+	it("parses the Export dialog's frame rates, GIF sizes and GIF loop", () => {
+		expect(parse(["export", "a.openscreen"])).toMatchObject({ mp4FrameRate: 60, gifLoop: null });
+		expect(parse(["export", "a.openscreen", "--fps", "24"])).toMatchObject({ mp4FrameRate: 24 });
+		expect(parse(["export", "a.openscreen", "--fps", "25"])).toMatchObject({ kind: "error" });
+		expect(parse(["export", "a.openscreen", "--gif-size", "small"])).toMatchObject({
+			gifSizePreset: "small",
+		});
+		expect(parse(["export", "a.openscreen", "--gif-size", "toString"])).toMatchObject({
+			kind: "error",
+		});
+		expect(parse(["export", "a.openscreen", "--no-gif-loop"])).toMatchObject({ gifLoop: false });
+		expect(parse(["export", "a.openscreen", "--gif-loop"])).toMatchObject({ gifLoop: true });
+		expect(parse(["export", "a.openscreen", "-o", "x.gif", "--quality", "good"])).toMatchObject({
+			kind: "error",
+		});
+		expect(parse(["export", "a.openscreen", "--format", "gif", "--fps", "30"])).toMatchObject({
+			kind: "error",
+		});
+		expect(parse(["export", "a.openscreen", "-o", "a.mp4", "--no-gif-loop"])).toMatchObject({
+			kind: "error",
+			message: "--no-gif-loop is only supported for GIF exports",
+		});
 	});
 
 	it("parses --auto-zoom", () => {
@@ -228,6 +286,11 @@ describe("parseCliArgs", () => {
 		expect(parse(["captions", "a.openscreen", "--min-words", "0"])).toMatchObject({
 			kind: "error",
 		});
+	});
+
+	it("parses mcp, which takes no argument", () => {
+		expect(parse(["mcp"])).toEqual({ kind: "mcp" });
+		expect(parse(["mcp", "--port", "1"])).toMatchObject({ kind: "error" });
 	});
 
 	it("parses info and help", () => {

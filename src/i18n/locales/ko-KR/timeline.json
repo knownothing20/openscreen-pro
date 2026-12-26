@@ -1,63 +1,15 @@
 {
-	"cameraMotion": {
-		"title": "카메라 움직임",
-		"positionX": "가로 위치",
-		"positionY": "세로 위치",
-		"size": "크기",
-		"roundness": "모서리 둥글기",
-		"opacity": "불투명도",
-		"toPip": "작은 화면으로 돌아가기",
-		"toFullscreen": "전체 화면",
-		"easing": "이징"
-	},
-	"screenMotion": {
-		"title": "화면 움직임",
-		"positionX": "가로 위치",
-		"positionY": "세로 위치",
-		"scale": "크기",
-		"rotationX": "상하 기울기 (X)",
-		"rotationY": "좌우 회전 (Y)",
-		"rotationZ": "롤 (Z)",
-		"easing": "이징",
-		"focus": {
-			"title": "포커스",
-			"shape": "모양",
-			"angle": "각도",
-			"size": "선명한 영역",
-			"softness": "번짐",
-			"dimming": "어둡게",
-			"target": "중심",
-			"centerX": "가로 중심",
-			"centerY": "세로 중심"
-		},
-		"transform": {
-			"title": "변형"
-		}
-	},
-	"easingNames": {
-		"linear": "선형",
-		"quadratic": "2차",
-		"cubic": "3차",
-		"quintic": "5차",
-		"spring": "스프링"
-	},
-	"marker": {
-		"seek": "{{time}} 마커로 이동",
-		"edit": "마커 이름 바꾸기",
-		"delete": "마커 삭제",
-		"labelPlaceholder": "마커 라벨"
-	},
 	"buttons": {
 		"addZoom": "현재 시점에 줌 추가",
 		"autoFocusAll": "모든 줌에 자동 초점",
 		"autoFocusAllTip": "모든 줌이 커서를 따라갑니다. 꺼짐: 줌마다 초점을 직접 고릅니다.",
 		"clearTimeline": "모든 줌, 트림, 속도, 주석, 전체 화면 카메라를 제거합니다. 클립, 오디오, 자막은 그대로 남습니다.",
 		"addTrim": "트림 추가: 현재 시점에서 영상의 한 구간을 제거합니다",
-		"split": "Split",
 		"addAnnotation": "현재 시점에 텍스트, 화살표, 이미지 또는 블러 추가",
 		"addSpeed": "현재 시점에 속도 변경 추가",
 		"addCameraFullscreen": "전체 화면 카메라 추가: 현재 시점에 카메라를 전체 화면으로 표시합니다",
-		"addScreenMotion": "화면 움직임 추가: 현재 시점에 화면을 움직입니다"
+		"addScreenMotion": "화면 움직임 추가: 현재 시점에 화면을 움직입니다",
+		"split": "Split"
 	},
 	"hints": {
 		"pressZoom": "{{key}}를 눌러 줌 추가",
@@ -83,6 +35,15 @@
 		"emptyText": "빈 텍스트",
 		"cameraFullscreen": "전체 화면 카메라",
 		"cameraFullscreenItem": "전체 화면 카메라 {{index}}"
+	},
+	"trails": {
+		"zoomIn": "줌 인: 줌이 시작될 때까지 화면이 확대됩니다",
+		"zoomOut": "줌 아웃: 줌이 끝난 뒤 화면이 다시 축소됩니다",
+		"zoomInCut": "트림이 줌 인의 {{seconds}}초를 제거합니다. 내보내기는 컷 지점에서 건너뜁니다.",
+		"zoomOutCut": "트림이 줌 아웃의 {{seconds}}초를 제거합니다. 내보내기는 컷 지점에서 건너뜁니다.",
+		"zoomInJunction": "클립 연결 지점이 줌 인의 {{seconds}}초를 제거합니다. 내보내기는 연결 지점에서 건너뜁니다.",
+		"zoomOutJunction": "클립 연결 지점이 줌 아웃의 {{seconds}}초를 제거합니다. 내보내기는 연결 지점에서 건너뜁니다.",
+		"pan": "패닝: 화면이 바로 다음 줌으로 이동합니다"
 	},
 	"emptyState": {
 		"noVideo": "불러온 비디오 없음",
@@ -149,18 +110,90 @@
 		"importFileHint": "음악이나 오디오 파일 가져오기",
 		"recording": "녹음 중",
 		"recordingHint": "영상에 맞춰 말하세요 — 녹음하는 동안 재생됩니다",
+		"pause": "일시 정지",
+		"resume": "다시 시작",
+		"paused": "일시 정지됨",
+		"pausedHint": "녹음과 동영상이 일시 정지되었습니다. 다시 시작을 눌러 계속하세요.",
 		"stop": "중지",
 		"micDenied": "마이크 접근이 거부되었습니다",
 		"recordingUnavailable": "여기에서는 녹음할 수 없습니다",
+		"emptyRecording": "오디오가 녹음되지 않았습니다. 기기 설정에서 마이크를 확인한 후 다시 시도하세요.",
 		"saveFailed": "녹음을 저장하지 못했습니다",
 		"importFailed": "오디오 파일을 가져오지 못했습니다"
 	},
-	"focusShapes": {
-		"radial": "스포트라이트",
-		"linear": "밴드"
+	"tracks": {
+		"annotation": "주석 레이어 {{index}}",
+		"dragHint": "좌우로 드래그하여 시간을 이동합니다. 위아래로 드래그하여 레이어를 변경합니다. 위쪽 레이어가 앞에 표시됩니다."
+	},
+	"layouts": {
+		"title": "레이아웃",
+		"changeHere": "여기서 레이아웃 변경",
+		"wholeVideo": "전체 동영상",
+		"sharedSettings": "웹캠 설정 · 전체 동영상",
+		"fromUntil": "{{start}} ~ {{end}}",
+		"noCamera": "이 구간에는 웹캠이 없어 화면만 표시됩니다.",
+		"removeChange": "이 변경 삭제",
+		"moveBoundary": "{{time}}의 변경 이동",
+		"picture-in-picture": "화면 속 화면",
+		"dual-frame": "나란히",
+		"vertical-stack": "위 / 아래",
+		"camera-only": "카메라만",
+		"no-webcam": "화면만"
+	},
+	"cameraMotion": {
+		"toFullscreen": "전체 화면",
+		"toPip": "작은 화면으로 돌아가기",
+		"size": "크기",
+		"opacity": "불투명도",
+		"positionX": "가로 위치",
+		"roundness": "모서리 둥글기",
+		"positionY": "세로 위치",
+		"title": "카메라 움직임",
+		"easing": "이징"
+	},
+	"screenMotion": {
+		"focus": {
+			"target": "중심",
+			"shape": "모양",
+			"angle": "각도",
+			"softness": "번짐",
+			"centerX": "가로 중심",
+			"title": "포커스",
+			"centerY": "세로 중심",
+			"dimming": "어둡게",
+			"size": "선명한 영역"
+		},
+		"transform": {
+			"title": "변형"
+		},
+		"positionY": "세로 위치",
+		"title": "화면 움직임",
+		"positionX": "가로 위치",
+		"rotationZ": "롤 (Z)",
+		"rotationX": "상하 기울기 (X)",
+		"rotationY": "좌우 회전 (Y)",
+		"easing": "이징",
+		"scale": "크기"
+	},
+	"easingNames": {
+		"cubic": "3차",
+		"linear": "선형",
+		"quintic": "5차",
+		"spring": "스프링",
+		"quadratic": "2차"
+	},
+	"marker": {
+		"labelPlaceholder": "마커 라벨",
+		"delete": "마커 삭제",
+		"seek": "{{time}} 마커로 이동",
+		"edit": "마커 이름 바꾸기"
 	},
 	"focusTargets": {
-		"animation": "움직임 따라가기",
-		"fixed": "고정 지점"
+		"fixed": "고정 지점",
+		"animation": "움직임 따라가기"
+	},
+	"focusShapes": {
+		"linear": "밴드",
+		"radial": "스포트라이트"
 	}
 }

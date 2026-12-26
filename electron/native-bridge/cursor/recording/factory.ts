@@ -1,4 +1,5 @@
 import type { Rectangle } from "electron";
+import { isWaylandSession } from "../../../wayland";
 import { MacNativeCursorRecordingSession } from "./macNativeCursorRecordingSession";
 import { PipeWireCursorRecordingSession } from "./pipeWireCursorRecordingSession";
 import type { CursorRecordingSession } from "./session";
@@ -41,7 +42,7 @@ export function createCursorRecordingSession(
 		});
 	}
 
-	if (options.platform === "linux") {
+	if (options.platform === "linux" && isWaylandSession(process.env)) {
 		// The ScreenCast portal's METADATA cursor mode is the only source of a real
 		// pointer position on Wayland: `screen.getCursorScreenPoint()` returns
 		// {0,0} there, so TelemetryRecordingSession produced well-formed recordings
@@ -55,7 +56,7 @@ export function createCursorRecordingSession(
 		});
 	}
 
-	// Anything else (a future platform, or a test harness): capture cursor
+	// Anything else (X11, a future platform, or a test harness): capture cursor
 	// positions via Electron's `screen` API on an interval. No cursor
 	// sprites/assets and no clicks, just position telemetry.
 	return new TelemetryRecordingSession({

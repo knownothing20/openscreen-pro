@@ -10,6 +10,7 @@
 // ponytail: Phase 1 surface area is intentionally narrow (list / get / create
 // / save / addAsset / removeAsset). ops/history/agent runtime land in Phase 6.
 
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { createId } from "../../src/lib/ai-edition/document/ids";
@@ -26,6 +27,7 @@ import {
 	type StylePresetAppearance,
 	stylePresetLegacyEditor,
 } from "../../src/lib/ai-edition/stylePresets";
+import { renameSyncWithFallback, renameWithRetry } from "../atomic-rename";
 import { ensureDocumentExtensions } from "../media/extensionClip";
 import { relinkProjectMedia } from "../media/projectMediaRelinker";
 
@@ -33,12 +35,26 @@ const PROJECT_FILE_EXTENSION = ".openscreen";
 // Older builds stored these same v3/v4 AxcutDocuments under `.axcut`. We read
 // them for back-compat and rename them to PROJECT_FILE_EXTENSION on access.
 const LEGACY_PROJECT_FILE_EXTENSION = ".axcut";
+// Which project the app's editor holds, for the OpenScreen processes beside it
+// (`openscreen mcp`): see markOpenInEditor. Not a `.openscreen`, so never listed.
+const OPEN_IN_EDITOR_FILE = ".open-in-editor.json";
 
 export interface ProjectSummary {
 	id: string;
 	title: string;
 	updatedAt: string;
 	assetCount: number;
+}
+
+function stampForSave(document: AxcutDocument): AxcutDocument {
+	const parsed = documentSchema.parse(document);
+	return { ...parsed, project: { ...parsed.project, updatedAt: new Date().toISOString() } };
+}
+
+/** What `saveProjectIfUnchanged` checks against: the read that returned it. */
+export interface ProjectVersion {
+	readonly generation: number;
+	readonly raw: string;
 }
 
 export interface AddAssetInput {
@@ -53,6 +69,30 @@ export class DocumentNotFoundError extends Error {
 	constructor(public readonly projectId: string) {
 		super(`Project not found: ${projectId}`);
 		this.name = "DocumentNotFoundError";
+	}
+}
+
+/**
+ * A file write refused because an editor holds the project and would save over it. Edits
+ * to it go through that editor, `openscreen mcp`'s through the app (#1174), so this is
+ * only met when the editor or the app does not answer, or the app predates forwarding.
+ */
+export class ProjectOpenInEditorError extends Error {
+	constructor(public readonly projectId: string) {
+		super(
+			"The edit was NOT applied: this project is open in the OpenScreen editor, and the editor could not be reached to apply it there (a file edit would be overwritten by its next save). Retry in a moment. If it is refused again, ask the user to close the project in OpenScreen, or to restart or update OpenScreen.",
+		);
+		this.name = "ProjectOpenInEditorError";
+	}
+}
+
+/** Whether a process with this pid is running. EPERM: it is, just not ours to signal. */
+export function isProcessAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
 	}
 }
 
@@ -110,6 +150,75 @@ function isSupportedAudioPath(filePath: string): boolean {
 	return SUPPORTED_AUDIO_EXTENSIONS.has(ext);
 }
 
+/** Why `input` cannot be filed as its kind of asset, or `null` when it can. */
+export function unsupportedAssetPath(input: Pick<AddAssetInput, "path" | "kind">): string | null {
+	if (!input.path) return "Asset path is required.";
+	if ((input.kind ?? "video") === "audio") {
+		return isSupportedAudioPath(input.path)
+			? null
+			: `Unsupported audio extension: ${path.extname(input.path)} (supported: ${[...SUPPORTED_AUDIO_EXTENSIONS].join(", ")})`;
+	}
+	return isSupportedVideoPath(input.path)
+		? null
+		: `Unsupported video extension: ${path.extname(input.path)} (supported: ${[...SUPPORTED_VIDEO_EXTENSIONS].join(", ")})`;
+}
+
+/** The kind a media file is imported as, from its extension: audio only when it cannot be a video. */
+export function assetKindForPath(filePath: string): "video" | "audio" {
+	return !isSupportedVideoPath(filePath) && isSupportedAudioPath(filePath) ? "audio" : "video";
+}
+
+/** `doc` with `asset` added to its media, as an import adds it. */
+export function documentWithAsset(doc: AxcutDocument, asset: AxcutAsset): AxcutDocument {
+	// An audio import is an overlay, never the thing the timeline is built
+	// around, so it must not claim the empty primaryAssetId slot — otherwise the
+	// first file dropped into a fresh project (a BGM track) would become its
+	// primary asset and the editor would try to lay out clips from a file with
+	// no video.
+	const claimsPrimary = asset.kind !== "audio" && !doc.project.primaryAssetId;
+	return {
+		...doc,
+		assets: [...doc.assets, asset],
+		project: {
+			...doc.project,
+			...(claimsPrimary ? { primaryAssetId: asset.id } : {}),
+			updatedAt: new Date().toISOString(),
+		},
+	};
+}
+
+/** `doc` without the asset, its clips, trims and audio tracks. */
+export function documentWithoutAsset(doc: AxcutDocument, assetId: string): AxcutDocument {
+	const assets = doc.assets.filter((a) => a.id !== assetId);
+	// Primary is the thing the timeline is built around, so it must fall to the
+	// next VIDEO asset — never an audio overlay (issue #350), which can't be
+	// primary (see addAsset). Falling back to `assets[0]` would hand primary to
+	// an audio asset when the removed one was the last video.
+	const primaryAssetId =
+		doc.project.primaryAssetId === assetId
+			? (assets.find((a) => a.kind !== "audio")?.id ?? undefined)
+			: doc.project.primaryAssetId;
+	const withoutAssetClips = doc.timeline.clips
+		.filter((clip) => clip.assetId === assetId)
+		.reduce((current, clip) => removeClip(current, clip.id), doc);
+	return {
+		...withoutAssetClips,
+		assets,
+		// Drop imported audio tracks that referenced the removed asset — they
+		// would otherwise dangle, pointing at an asset the document no longer has.
+		audioTracks: withoutAssetClips.audioTracks.filter((t) => t.assetId !== assetId),
+		timeline: {
+			...withoutAssetClips.timeline,
+			trimRanges: withoutAssetClips.timeline.trimRanges.filter((r) => r.assetId !== assetId),
+		},
+		project: {
+			...withoutAssetClips.project,
+			primaryAssetId,
+			updatedAt: new Date().toISOString(),
+		},
+	};
+}
+
 function safeProjectId(raw: string): string {
 	// ponytail: project ids are uuid-prefixed strings (e.g. "proj_<uuid>"). Reject
 	// anything that smells like path traversal before we ever touch the disk.
@@ -131,33 +240,14 @@ function parseLoadedDocument(raw: string): AxcutDocument {
 	return documentSchema.parse(migrateRawDocumentToCurrent(JSON.parse(raw)));
 }
 
-/**
- * Windows fails a rename onto an open file with EPERM/EBUSY: an indexer, an
- * antivirus or a backup agent can hold the destination for a few milliseconds
- * after we last touched it. The write itself is sound, so retry briefly rather
- * than surface a save error the user cannot act on. POSIX renames don't hit this
- * and take the first attempt.
- */
-async function renameWithRetry(from: string, to: string): Promise<void> {
-	const RETRYABLE = new Set(["EPERM", "EACCES", "EBUSY"]);
-	for (let attempt = 0; ; attempt++) {
-		try {
-			await fs.rename(from, to);
-			return;
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException)?.code ?? "";
-			if (attempt >= 5 || !RETRYABLE.has(code)) throw error;
-			await new Promise((resolve) => setTimeout(resolve, 10 * 2 ** attempt));
-		}
-	}
-}
-
 export class DocumentService {
 	private readonly projectsRoot: string;
 	private readonly mediaRegistryDir: string;
 	private legacyMigrationDone = false;
-	/** Tail of the in-flight save chain per project id — see writeProject. */
+	/** Tail of the in-flight read and save chain per project id — see writeProject. */
 	private readonly writeQueues = new Map<string, Promise<void>>();
+	/** Bumped as each read or save of a project starts — see saveProjectIfUnchanged. */
+	private readonly generations = new Map<string, number>();
 
 	// `mediaRegistryDir` is where the media-links registry file lives
 	// (RECORDINGS_DIR in production) — see getProject. Injected for the same
@@ -215,11 +305,9 @@ export class DocumentService {
 						await fs.access(to);
 						await fs.unlink(from);
 					} catch {
-						await fs
-							.rename(from, to)
-							.catch((err) =>
-								console.warn(`[ai-edition] failed to migrate ${from} -> ${to}:`, err),
-							);
+						await renameWithRetry(from, to).catch((err) =>
+							console.warn(`[ai-edition] failed to migrate ${from} -> ${to}:`, err),
+						);
 					}
 				}),
 		);
@@ -230,9 +318,59 @@ export class DocumentService {
 		return path.join(this.projectsRoot, `${safe}${PROJECT_FILE_EXTENSION}`);
 	}
 
+	/** The project's own file, for a reader that takes a path (the export runner). */
+	filePathFor(projectId: string): string {
+		return this.fileFor(projectId);
+	}
+
 	private legacyFileFor(projectId: string): string {
 		const safe = safeProjectId(projectId);
 		return path.join(this.projectsRoot, `${safe}${LEGACY_PROJECT_FILE_EXTENSION}`);
+	}
+
+	/**
+	 * Records which project this process's editor holds (`null`: none), for the other
+	 * OpenScreen processes that write projects. `openscreen mcp` runs beside the app
+	 * with no editor of its own to ask, and a file edit to a project the editor holds
+	 * is lost on the editor's next save (#1138).
+	 *
+	 * Synchronous so the removal lands even as the app quits. A crash leaves the file
+	 * behind, which `projectOpenInEditor` ignores once its pid is gone.
+	 */
+	markOpenInEditor(projectId: string | null): void {
+		const marker = path.join(this.projectsRoot, OPEN_IN_EDITOR_FILE);
+		try {
+			if (projectId === null) {
+				rmSync(marker, { force: true });
+				return;
+			}
+			mkdirSync(this.projectsRoot, { recursive: true });
+			// Temp + rename: a reader never sees a half-written marker.
+			const temp = `${marker}.tmp-${process.pid}`;
+			writeFileSync(temp, JSON.stringify({ pid: process.pid, projectId }), "utf8");
+			renameSyncWithFallback(temp, marker);
+		} catch (error) {
+			console.warn("[document-service] could not record the project open in the editor:", error);
+		}
+	}
+
+	/**
+	 * The project an OpenScreen editor holds, in this process or another, or `null`.
+	 * ponytail: liveness is by pid alone, so a pid reused after the app crashed keeps
+	 * its project "open" until the app's editor runs again. That refuses, never loses.
+	 */
+	async projectOpenInEditor(): Promise<string | null> {
+		const raw = await fs
+			.readFile(path.join(this.projectsRoot, OPEN_IN_EDITOR_FILE), "utf8")
+			.catch(() => null);
+		if (raw === null) return null;
+		try {
+			const { pid, projectId } = JSON.parse(raw) as { pid?: unknown; projectId?: unknown };
+			if (typeof pid !== "number" || typeof projectId !== "string") return null;
+			return isProcessAlive(pid) ? projectId : null;
+		} catch {
+			return null;
+		}
 	}
 
 	async listProjects(): Promise<ProjectSummary[]> {
@@ -247,12 +385,21 @@ export class DocumentService {
 	}
 
 	/** Every project that parses, unrelinked and unannounced: a listing, not an open. */
-	private async readAllProjects(): Promise<AxcutDocument[]> {
+	async readAllProjects(): Promise<AxcutDocument[]> {
+		return (await this.readAllProjectsReport()).documents;
+	}
+
+	/**
+	 * `readAllProjects`, plus the project files it skipped. A caller deciding whether no project
+	 * uses a file needs those: a project that does not parse may still be using it.
+	 */
+	async readAllProjectsReport(): Promise<{ documents: AxcutDocument[]; unreadable: string[] }> {
 		await this.ensureProjectsDir();
 		const entries = await fs.readdir(this.projectsRoot);
 		// ensureProjectsDir (above) already migrated any legacy `.axcut` files.
 		const projectFiles = entries.filter((name) => name.endsWith(PROJECT_FILE_EXTENSION));
 		const documents: AxcutDocument[] = [];
+		const unreadable: string[] = [];
 		for (const name of projectFiles) {
 			const filePath = path.join(this.projectsRoot, name);
 			try {
@@ -261,9 +408,10 @@ export class DocumentService {
 				// ponytail: skip unreadable files rather than failing the whole list.
 				// A future migration pass can recover them.
 				console.warn(`[ai-edition] failed to read ${filePath}:`, error);
+				unreadable.push(filePath);
 			}
 		}
-		return documents;
+		return { documents, unreadable };
 	}
 
 	/**
@@ -286,30 +434,24 @@ export class DocumentService {
 	}
 
 	async getProject(projectId: string): Promise<AxcutDocument> {
-		// Prefer the canonical `.openscreen` file, falling back to a not-yet-migrated
-		// legacy `.axcut` so a project opened before its migration pass still loads.
-		let raw: string;
-		try {
-			raw = await fs.readFile(this.fileFor(projectId), "utf8");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-				throw new ProjectFileError(
-					`Failed to read project ${projectId}: ${error instanceof Error ? error.message : String(error)}`,
-					projectId,
-				);
-			}
-			try {
-				raw = await fs.readFile(this.legacyFileFor(projectId), "utf8");
-			} catch (legacyError) {
-				if ((legacyError as NodeJS.ErrnoException)?.code === "ENOENT") {
-					throw new DocumentNotFoundError(projectId);
-				}
-				throw new ProjectFileError(
-					`Failed to read project ${projectId}: ${legacyError instanceof Error ? legacyError.message : String(legacyError)}`,
-					projectId,
-				);
-			}
-		}
+		return (await this.getProjectForUpdate(projectId)).document;
+	}
+
+	/** `getProject`, plus the version to hand `saveProjectIfUnchanged`. */
+	async getProjectForUpdate(
+		projectId: string,
+	): Promise<{ document: AxcutDocument; version: ProjectVersion }> {
+		const generation = this.touch(projectId);
+		// In the project's queue: behind its saves, so a read never returns the file one
+		// is about to replace, and behind its other reads, so a read asked for earlier
+		// has returned first. saveProjectIfUnchanged and the MCP server rely on both.
+		return this.enqueue(projectId, async () => {
+			const raw = await this.readProjectFile(projectId);
+			return { document: await this.parseProjectFile(raw), version: { generation, raw } };
+		});
+	}
+
+	private async parseProjectFile(raw: string): Promise<AxcutDocument> {
 		// Relink here rather than in the .openscreen import handlers, because this
 		// is the one place every open funnels through — the project picker, the
 		// agent, and the auto-load-last-project effect on launch. A document whose
@@ -328,6 +470,54 @@ export class DocumentService {
 		return document;
 	}
 
+	/**
+	 * The id of the project `filePath` is the own file of, or undefined for any other
+	 * file. The open-file dialog hands it to the editor, which then loads that project
+	 * instead of saving back the file as read, over any change made since.
+	 */
+	storedProjectId(filePath: string): string | undefined {
+		const resolved = path.resolve(filePath);
+		if (path.relative(path.resolve(this.projectsRoot), path.dirname(resolved)) !== "") {
+			return undefined;
+		}
+		const extension = [PROJECT_FILE_EXTENSION, LEGACY_PROJECT_FILE_EXTENSION].find((ext) =>
+			resolved.endsWith(ext),
+		);
+		return extension ? path.basename(resolved, extension) : undefined;
+	}
+
+	private touch(projectId: string): number {
+		const generation = (this.generations.get(projectId) ?? 0) + 1;
+		this.generations.set(projectId, generation);
+		return generation;
+	}
+
+	private async readProjectFile(projectId: string): Promise<string> {
+		// Prefer the canonical `.openscreen` file, falling back to a not-yet-migrated
+		// legacy `.axcut` so a project opened before its migration pass still loads.
+		try {
+			return await fs.readFile(this.fileFor(projectId), "utf8");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+				throw new ProjectFileError(
+					`Failed to read project ${projectId}: ${error instanceof Error ? error.message : String(error)}`,
+					projectId,
+				);
+			}
+		}
+		try {
+			return await fs.readFile(this.legacyFileFor(projectId), "utf8");
+		} catch (legacyError) {
+			if ((legacyError as NodeJS.ErrnoException)?.code === "ENOENT") {
+				throw new DocumentNotFoundError(projectId);
+			}
+			throw new ProjectFileError(
+				`Failed to read project ${projectId}: ${legacyError instanceof Error ? legacyError.message : String(legacyError)}`,
+				projectId,
+			);
+		}
+	}
+
 	async createProject(title: string): Promise<AxcutDocument> {
 		await this.ensureProjectsDir();
 		const projectId = createId("proj");
@@ -342,14 +532,44 @@ export class DocumentService {
 	}
 
 	async saveProject(document: AxcutDocument): Promise<AxcutDocument> {
-		const parsed = documentSchema.parse(document);
-		const stamped: AxcutDocument = {
-			...parsed,
-			project: { ...parsed.project, updatedAt: new Date().toISOString() },
-		};
+		const stamped = stampForSave(document);
+		this.touch(stamped.project.id);
 		await this.writeProject(stamped);
 		// After the write, never before: a derived file is not worth delaying the user's edit
 		// reaching disk, and a failure to generate one must not fail the save.
+		await ensureDocumentExtensions(stamped);
+		return stamped;
+	}
+
+	/**
+	 * `saveProject` for a writer that does not hold the project open (the MCP
+	 * server), unless anything read or saved the project since the
+	 * `getProjectForUpdate` that returned `version`, or its file changed: then
+	 * nothing is written and this resolves null.
+	 *
+	 * The read is the case that matters: an editor that opened the project after
+	 * `version` holds a copy without this save, and its own next save would drop
+	 * it without a word. The check runs inside the project's write queue, and reads
+	 * wait behind that queue, so nothing in this process reads or saves the project
+	 * between the check and the write. An editor in another process is seen through
+	 * `projectOpenInEditor` instead: then this rejects with `ProjectOpenInEditorError`.
+	 */
+	async saveProjectIfUnchanged(
+		document: AxcutDocument,
+		version: ProjectVersion,
+	): Promise<AxcutDocument | null> {
+		const stamped = stampForSave(document);
+		const projectId = stamped.project.id;
+		const written = await this.writeProject(stamped, async () => {
+			if ((await this.projectOpenInEditor()) === projectId) {
+				throw new ProjectOpenInEditorError(projectId);
+			}
+			return (
+				this.generations.get(projectId) === version.generation &&
+				(await this.readProjectFile(projectId).catch(() => null)) === version.raw
+			);
+		});
+		if (!written) return null;
 		await ensureDocumentExtensions(stamped);
 		return stamped;
 	}
@@ -367,25 +587,32 @@ export class DocumentService {
 		}
 	}
 
+	/**
+	 * Deletes the project once `removeMedia` has run. The file is moved aside first, so a project
+	 * that cannot be deleted fails before anything irreversible, and it comes back if
+	 * `removeMedia` throws.
+	 */
+	async deleteProjectAfter(projectId: string, removeMedia: () => Promise<void>): Promise<void> {
+		const filePath = this.fileFor(projectId);
+		const parked = `${filePath}.deleting`;
+		await renameWithRetry(filePath, parked);
+		try {
+			await removeMedia();
+		} catch (error) {
+			await renameWithRetry(parked, filePath);
+			throw error;
+		}
+		// The project is gone from every list already: a parked file left behind is only clutter.
+		await fs
+			.rm(parked, { force: true })
+			.catch((error) => console.warn(`[ai-edition] could not remove ${parked}:`, error));
+		await this.deleteProject(projectId);
+	}
+
 	async addAsset(projectId: string, input: AddAssetInput): Promise<AxcutDocument> {
 		const doc = await this.getProject(projectId);
-		if (!input.path) {
-			throw new ProjectFileError("Asset path is required.", projectId);
-		}
-		const kind = input.kind ?? "video";
-		if (kind === "audio") {
-			if (!isSupportedAudioPath(input.path)) {
-				throw new ProjectFileError(
-					`Unsupported audio extension: ${path.extname(input.path)} (supported: ${[...SUPPORTED_AUDIO_EXTENSIONS].join(", ")})`,
-					projectId,
-				);
-			}
-		} else if (!isSupportedVideoPath(input.path)) {
-			throw new ProjectFileError(
-				`Unsupported video extension: ${path.extname(input.path)} (supported: ${[...SUPPORTED_VIDEO_EXTENSIONS].join(", ")})`,
-				projectId,
-			);
-		}
+		const unsupported = unsupportedAssetPath(input);
+		if (unsupported) throw new ProjectFileError(unsupported, projectId);
 		const absolutePath = path.isAbsolute(input.path) ? input.path : path.resolve(input.path);
 		// P3.1 — capture the file size at import. Non-fatal: a stat failure
 		// (network drive, permissions) just leaves sizeBytes undefined.
@@ -397,28 +624,13 @@ export class DocumentService {
 		}
 		const asset: AxcutAsset = {
 			id: createId("asset"),
-			kind,
+			kind: input.kind ?? "video",
 			label: input.label?.trim() || path.basename(absolutePath),
 			originalPath: absolutePath,
 			sizeBytes,
 			cameraTrack: null,
 		};
-		// An audio import is an overlay, never the thing the timeline is built
-		// around, so it must not claim the empty primaryAssetId slot — otherwise the
-		// first file dropped into a fresh project (a BGM track) would become its
-		// primary asset and the editor would try to lay out clips from a file with
-		// no video.
-		const claimsPrimary = kind !== "audio" && !doc.project.primaryAssetId;
-		const next: AxcutDocument = {
-			...doc,
-			assets: [...doc.assets, asset],
-			project: {
-				...doc.project,
-				...(claimsPrimary ? { primaryAssetId: asset.id } : {}),
-				updatedAt: new Date().toISOString(),
-			},
-		};
-		return this.saveProject(next);
+		return this.saveProject(documentWithAsset(doc, asset));
 	}
 
 	async removeAsset(projectId: string, assetId: string): Promise<AxcutDocument> {
@@ -426,35 +638,7 @@ export class DocumentService {
 		if (!doc.assets.some((a) => a.id === assetId)) {
 			throw new ProjectFileError(`Asset ${assetId} not found in project ${projectId}.`, projectId);
 		}
-		const assets = doc.assets.filter((a) => a.id !== assetId);
-		// Primary is the thing the timeline is built around, so it must fall to the
-		// next VIDEO asset — never an audio overlay (issue #350), which can't be
-		// primary (see addAsset). Falling back to `assets[0]` would hand primary to
-		// an audio asset when the removed one was the last video.
-		const primaryAssetId =
-			doc.project.primaryAssetId === assetId
-				? (assets.find((a) => a.kind !== "audio")?.id ?? undefined)
-				: doc.project.primaryAssetId;
-		const withoutAssetClips = doc.timeline.clips
-			.filter((clip) => clip.assetId === assetId)
-			.reduce((current, clip) => removeClip(current, clip.id), doc);
-		const next: AxcutDocument = {
-			...withoutAssetClips,
-			assets,
-			// Drop imported audio tracks that referenced the removed asset — they
-			// would otherwise dangle, pointing at an asset the document no longer has.
-			audioTracks: withoutAssetClips.audioTracks.filter((t) => t.assetId !== assetId),
-			timeline: {
-				...withoutAssetClips.timeline,
-				trimRanges: withoutAssetClips.timeline.trimRanges.filter((r) => r.assetId !== assetId),
-			},
-			project: {
-				...withoutAssetClips.project,
-				primaryAssetId,
-				updatedAt: new Date().toISOString(),
-			},
-		};
-		return this.saveProject(next);
+		return this.saveProject(documentWithoutAsset(doc, assetId));
 	}
 
 	/**
@@ -476,21 +660,49 @@ export class DocumentService {
 	 * The queue alone would still leave a torn file on a crash; the rename alone
 	 * would still let two saves race for the same destination.
 	 */
-	private writeProject(doc: AxcutDocument): Promise<void> {
-		const projectId = doc.project.id;
+	private writeProject(
+		doc: AxcutDocument,
+		precondition?: () => Promise<boolean>,
+	): Promise<boolean> {
+		return this.enqueue(doc.project.id, async () => {
+			if (precondition && !(await precondition())) return false;
+			await this.writeProjectNow(doc);
+			return true;
+		});
+	}
+
+	/** Runs `step` once every read and save of the project asked for before it is done. */
+	private enqueue<T>(projectId: string, step: () => Promise<T>): Promise<T> {
 		const tail = this.writeQueues.get(projectId) ?? Promise.resolve();
 		// Chained on both settlements: one save failing must not cancel the next.
-		const run = tail.then(
-			() => this.writeProjectNow(doc),
-			() => this.writeProjectNow(doc),
+		const run = tail.then(step, step);
+		const settled = run.then(
+			() => undefined,
+			() => undefined,
 		);
-		const settled = run.catch(() => undefined);
 		this.writeQueues.set(projectId, settled);
 		void settled.then(() => {
 			// Only the tail clears the entry — a later save may already own it.
 			if (this.writeQueues.get(projectId) === settled) this.writeQueues.delete(projectId);
 		});
 		return run;
+	}
+
+	/** Preserve the original file before the first v9 save. An interrupted backup
+	 * cannot replace a good one, and a failed backup stops the upgrade. */
+	private async preservePreviousVersion(projectId: string): Promise<void> {
+		let original: string;
+		try {
+			original = await this.readProjectFile(projectId);
+		} catch (error) {
+			if (error instanceof DocumentNotFoundError) return;
+			throw error;
+		}
+		const { schemaVersion } = JSON.parse(original);
+		if (typeof schemaVersion !== "number" || schemaVersion >= 9) return;
+		const backup =
+			this.fileFor(projectId) + ".v" + schemaVersion + "-" + createId("backup") + ".bak";
+		await fs.writeFile(backup, original, { flag: "wx", flush: true });
 	}
 
 	private async writeProjectNow(doc: AxcutDocument): Promise<void> {
@@ -521,6 +733,7 @@ export class DocumentService {
 		await handle.close();
 
 		try {
+			await this.preservePreviousVersion(doc.project.id);
 			await renameWithRetry(tempPath, filePath);
 		} catch (error) {
 			await fs.unlink(tempPath).catch(() => undefined);

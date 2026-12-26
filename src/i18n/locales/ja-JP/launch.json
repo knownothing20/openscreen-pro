@@ -1,11 +1,33 @@
 {
+	"precise": {
+		"changed": "The window layout differs from the preset. Check the sidebar and crop or select again.",
+		"proceed": "Record this area anyway",
+		"border": "Recording border",
+		"preview": "Live crop preview",
+		"live": "Window layout may have changed. Recording continues. Check the sidebar and crop.",
+		"dismiss": "Dismiss",
+		"ratio": "Aspect ratio",
+		"free": "Free",
+		"presets": "Window presets",
+		"name": "Preset name",
+		"save": "Save",
+		"remove": "Remove",
+		"confirmRemove": "Confirm removal",
+		"presetError": "Use a unique name with letters, numbers or spaces. Check the preset file if this persists.",
+		"mismatch": "Window size changed. Select a new area."
+	},
+	"floatingCamera": {
+		"title": "カメラプレビュー",
+		"show": "カメラプレビューを表示",
+		"hide": "カメラプレビューを非表示",
+		"smaller": "プレビューを縮小",
+		"larger": "プレビューを拡大"
+	},
 	"tooltips": {
 		"hideHUD": "HUDを隠す",
 		"hideHUDTip": "録画バーを隠します。通知領域のアイコンから再表示できます。",
 		"closeApp": "タスクトレイに最小化",
-		"expandHUD": "コントロールを展開",
-		"collapseHUD": "フローティングボタンに折りたたむ",
-		"restartRecording": "この録画を削除して、新しく録画を開始",
+		"restartRecording": "この録画を削除して新しく録画を開始",
 		"cancelRecording": "停止してこの録画を削除",
 		"pauseRecording": "録画を一時停止",
 		"resumeRecording": "録画を再開",
@@ -16,7 +38,6 @@
 		"microphone": "マイク：声を録音します",
 		"camera": "カメラ：自分の映像を別レイヤーとして録画し、エディターで動かせます",
 		"openStudio": "スタジオを開く：録画を編集するエディター",
-		"addMarker": "マーカーを追加（Ctrl+Alt+M）",
 		"openNotes": "ノートを開く：録画中に読むテキスト",
 		"openNotesPlaceholder": "ここにメモを入力...",
 		"notesToolbar": {
@@ -36,8 +57,11 @@
 			"decreaseFontSize": "フォントサイズを小さくする",
 			"increaseFontSize": "フォントサイズを大きくする",
 			"mirror": "左右反転",
-			"mirrorTip": "テキストを左右反転し、鏡越しに読めるようにします"
-		}
+			"mirrorTip": "テキストを左右反転し、鏡文字にします"
+		},
+		"addMarker": "マーカーを追加（Ctrl+Alt+M）",
+		"collapseHUD": "フローティングボタンに折りたたむ",
+		"expandHUD": "コントロールを展開"
 	},
 	"audio": {
 		"systemAudio": "システム音声",
@@ -57,10 +81,14 @@
 	},
 	"cursor": {
 		"name": "編集可能なカーソル",
-		"editableTip": "編集可能なカーソル：別途記録されるため、エディターでスタイルを変更でき、自動ズームも使えます",
-		"systemTip": "システムカーソル：実際のカーソルが動画に録画されます。スタイル変更や自動ズームは使えません。"
+		"editableTip": "編集可能なカーソル：映像とは別に記録されるので、エディターでスタイルを変更でき、自動ズームも使えます",
+		"systemTip": "システムカーソル：実際のカーソルがそのまま動画に記録されます。スタイルの変更や自動ズームはできません。"
 	},
 	"sourceSelector": {
+		"noThumbnail": "Preview unavailable",
+		"restorePreview": "Restore and preview",
+		"restoreWindow": "Restore this window and refresh",
+		"noWindows": "Open or restore a window, then refresh.",
 		"loading": "ソースを読み込み中...",
 		"screens": "画面 ({{count}})",
 		"windows": "ウィンドウ ({{count}})",
@@ -68,10 +96,10 @@
 		"emptyDescription": "画面収録の権限を許可したばかりの場合は、このピッカーを再読み込みしてください。macOSではOpenScreenの再起動が必要な場合があります。",
 		"loadFailedDescription": "OpenScreenはキャプチャソースを読み込めませんでした。このピッカーを再読み込みしてもう一度お試しください。",
 		"defaultSourceName": "画面",
-		"windowCrop": "ウィンドウ範囲",
 		"windowHint": "プレビューでドラッグ。最小化、終了、サイズ変更で停止して保存します。",
-		"windowAudio": "システム音声がオンのとき、このアプリと子プロセスのみ録音",
-		"selectRegion": "カスタム領域"
+		"selectRegion": "カスタム領域",
+		"windowCrop": "ウィンドウ範囲",
+		"windowAudio": "システム音声がオンのとき、このアプリと子プロセスのみ録音"
 	},
 	"recording": {
 		"selectSource": "録画するソースを選択してください",
@@ -95,10 +123,6 @@
 		"dontShowAgain": "今後表示しない"
 	},
 	"deviceSettings": {
-		"noticeOpacity": "通知の不透明度",
-		"noticeOpacityHigh": "不透明",
-		"noticeOpacityMedium": "半透明",
-		"noticeOpacityLow": "薄い",
 		"title": "デバイス設定",
 		"close": "閉じる",
 		"micLevel": "入力レベル",
@@ -109,15 +133,19 @@
 		"about": "情報",
 		"version": "バージョン {{version}}",
 		"checkingForUpdates": "確認中…",
+		"noticeOpacity": "通知の不透明度",
 		"afterRecording": "録画終了後",
-		"afterRecordingEdit": "エディターを開く",
-		"afterRecordingAsk": "シンプルモード：保存か編集を選ぶ",
-		"minimalModeHint": "シンプルモードではエディターを開きません。[保存] を選ぶとファイルがフォルダーに表示され、フローティングバーは次の録画に備えて残ります。終わったらご自身で閉じてください。",
-		"stopAfter": "自動保存 · 時 / 分 / 秒（すべて0で無効）",
+		"noticeOpacityLow": "薄い",
 		"recordStart": "録画の開始",
+		"stopAfter": "自動保存 · 時 / 分 / 秒（すべて0で無効）",
 		"recordStartStandard": "ソースを選んで 3-2-1 カウントダウン",
+		"afterRecordingEdit": "エディターを開く",
+		"noticeOpacityHigh": "不透明",
 		"recordStartInstant": "インスタント：ワンクリックですぐ開始",
-		"instantRecordHint": "インスタント録画はソース選択とカウントダウンを省略し、現在の選択（未選択時はメインディスプレイ）をすぐに録画します。"
+		"afterRecordingAsk": "シンプルモード：保存か編集を選ぶ",
+		"noticeOpacityMedium": "半透明",
+		"instantRecordHint": "インスタント録画はソース選択とカウントダウンを省略し、現在の選択（未選択時はメインディスプレイ）をすぐに録画します。",
+		"minimalModeHint": "シンプルモードではエディターを開きません。[保存] を選ぶとファイルがフォルダーに表示され、フローティングバーは次の録画に備えて残ります。終わったらご自身で閉じてください。"
 	},
 	"permissions": {
 		"title": "OpenScreen にはいくつかの許可が必要です",
@@ -176,7 +204,7 @@
 	},
 	"regionSelector": {
 		"hint": "ドラッグして録画する範囲を選択し、離してから確定します。Esc でキャンセル。",
-		"confirm": "この範囲を録画",
-		"cancel": "キャンセル"
+		"cancel": "キャンセル",
+		"confirm": "この範囲を録画"
 	}
 }

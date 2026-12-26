@@ -1,11 +1,25 @@
-import { describe, expect, it } from "vitest";
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
 import {
+	type AxcutAnnotationRegion,
 	type AxcutDocument,
 	createEmptyDocument,
 	documentSchema,
 } from "../../src/lib/ai-edition/schema";
 import { ZOOM_DEPTH_SCALES } from "../../src/lib/ai-edition/timeline/zoom-scale";
-import { executeAgentTool, isMutatingTool, MUTATING_TOOL_NAMES } from "./agent-tools";
+import { zoomScaleLimit } from "../../src/native/sceneDescription";
+import {
+	type AgentToolOptions,
+	addZoomArgs,
+	documentSnapshotForModel,
+	effectImageToStore,
+	executeAgentTool,
+	isMutatingTool,
+	MUTATING_TOOL_NAMES,
+	shaderEffectCheckLookup,
+	shaderEffectToCheck,
+} from "./agent-tools";
+import { measureTextInShippedFonts } from "./text-measure";
 
 /** ponytail: every fixture in this file starts from the SAME instant.
  *  `createEmptyDocument` reads the wall clock when a caller hands it no
@@ -15,6 +29,15 @@ import { executeAgentTool, isMutatingTool, MUTATING_TOOL_NAMES } from "./agent-t
  *  already failed a PR touching none of this code. No test here reads the value,
  *  so pinning it costs nothing and makes every document in the file comparable. */
 const FIXTURE_CREATED_AT = "2026-01-01T00:00:00.000Z";
+
+/** Where an annotation's box is centred, in frame percentages. */
+function centreOf(region: Pick<AxcutAnnotationRegion, "position" | "size"> | undefined) {
+	if (!region) return undefined;
+	return {
+		x: region.position.x + region.size.width / 2,
+		y: region.position.y + region.size.height / 2,
+	};
+}
 
 function fixtureDocument(): AxcutDocument {
 	const base = createEmptyDocument({
@@ -174,24 +197,41 @@ describe("the mutating-tool table", () => {
 				"addAnnotation",
 				"addAudio",
 				"addCameraFullscreen",
+				"addEffect",
+				"addLayoutChange",
 				"addSpeed",
 				"addTrim",
 				"addTrims",
 				"addZoom",
 				"addZooms",
+				"addAutoZooms",
+				"duplicateClip",
+				"insertClip",
 				"moveClip",
+				"moveLayoutBoundary",
 				"removeClip",
 				"removeModifier",
 				"removeTrim",
+				"removeWords",
 				"replaceTimeline",
 				"setAnnotation",
+				"setAspectRatio",
 				"setAudio",
 				"setCameraFullscreen",
 				"setClipRange",
+				"setEffect",
+				"setEffectDefinition",
+				"setEditorSettings",
+				"applyStylePreset",
+				"setLayoutPreset",
 				"setSpeed",
 				"setTrim",
 				"setWordText",
 				"setZoom",
+				"setCaptionSettings",
+				"putCaptionTranslation",
+				"removeCaptionTranslation",
+				"setVocabulary",
 			].sort(),
 		);
 		expect(isMutatingTool("getCurrentDocument")).toBe(false);
@@ -207,6 +247,109 @@ describe("the mutating-tool table", () => {
 });
 
 describe("executeAgentTool", () => {
+	it("refuses layout edits that would not change the document", () => {
+		const doc = withCameraTrack(fixtureDocument());
+		const unchanged = executeAgentTool(
+			doc,
+			"addLayoutChange",
+			JSON.stringify({
+				timeSec: 5,
+				preset: "picture-in-picture",
+			}),
+		);
+		expect(unchanged.ok).toBe(false);
+		expect(unchanged.document).toBeUndefined();
+		expect(JSON.parse(unchanged.resultJson).error).toMatch(/nothing to change/i);
+
+		const added = executeAgentTool(
+			doc,
+			"addLayoutChange",
+			JSON.stringify({
+				timeSec: 5,
+				preset: "dual-frame",
+			}),
+		);
+		expect(added.ok).toBe(true);
+		const next = added.document as AxcutDocument;
+		const layoutId = next.layoutRegions?.find((r) => r.preset === "dual-frame")?.id;
+		expect(layoutId).toBeDefined();
+		const samePassage = executeAgentTool(
+			next,
+			"setLayoutPreset",
+			JSON.stringify({
+				layoutId,
+				preset: "dual-frame",
+			}),
+		);
+		expect(samePassage.ok).toBe(false);
+		expect(samePassage.document).toBeUndefined();
+		expect(JSON.parse(samePassage.resultJson).error).toMatch(/nothing to change/i);
+		const sameChange = executeAgentTool(
+			next,
+			"addLayoutChange",
+			JSON.stringify({
+				timeSec: 6,
+				preset: "dual-frame",
+			}),
+		);
+		expect(sameChange.ok).toBe(false);
+		expect(sameChange.document).toBeUndefined();
+	});
+
+	it("edits the same continuous layouts as the timeline and protects the first passage", () => {
+		const first = executeAgentTool(
+			withCameraTrack(fixtureDocument()),
+			"addLayoutChange",
+			JSON.stringify({ timeSec: 5, preset: "dual-frame" }),
+		);
+		expect(first.ok).toBe(true);
+		expect(first.document?.legacyEditor?.cameraFullscreenRegions).toBeUndefined();
+		const second = executeAgentTool(
+			first.document as AxcutDocument,
+			"addLayoutChange",
+			JSON.stringify({ timeSec: 10, preset: "no-webcam" }),
+		);
+		const segments = documentSnapshotForModel(second.document as AxcutDocument)
+			.layoutSegments as Array<{ id: string; startSec: number; endSec: number; preset: string }>;
+		expect(segments.slice(0, 2).map((r) => [r.startSec, r.endSec, r.preset])).toEqual([
+			[0, 5, "picture-in-picture"],
+			[5, 10, "dual-frame"],
+		]);
+		const moved = executeAgentTool(
+			second.document as AxcutDocument,
+			"moveLayoutBoundary",
+			JSON.stringify({ layoutId: segments[1].id, timeSec: 8 }),
+		);
+		expect(moved.ok).toBe(true);
+		const changed = executeAgentTool(
+			moved.document as AxcutDocument,
+			"setLayoutPreset",
+			JSON.stringify({ layoutId: segments[1].id, preset: "camera-only" }),
+		);
+		expect(changed.ok).toBe(true);
+		const updated = documentSnapshotForModel(changed.document as AxcutDocument)
+			.layoutSegments as typeof segments;
+		expect(updated[1]).toMatchObject({ startSec: 8, endSec: 10, preset: "camera-only" });
+		expect(
+			executeAgentTool(
+				changed.document as AxcutDocument,
+				"removeModifier",
+				JSON.stringify({ id: updated[0].id }),
+			).ok,
+		).toBe(false);
+		const removed = executeAgentTool(
+			changed.document as AxcutDocument,
+			"removeModifier",
+			JSON.stringify({ id: updated[1].id }),
+		);
+		expect(removed.ok).toBe(true);
+		expect(
+			(
+				documentSnapshotForModel(removed.document as AxcutDocument)
+					.layoutSegments as typeof segments
+			)[0],
+		).toMatchObject({ startSec: 0, endSec: 10, preset: "picture-in-picture" });
+	});
 	it("getCurrentDocument returns a compact snapshot with ids and times", () => {
 		const result = executeAgentTool(fixtureDocument(), "getCurrentDocument", "");
 		expect(result.ok).toBe(true);
@@ -435,8 +578,8 @@ describe("executeAgentTool", () => {
 	it("addZooms leaves overlapping regions overlapping, exactly as one-at-a-time does", () => {
 		// A deliberate non-decision, pinned so it stays deliberate.
 		//
-		// `timelineMap.ts` forbids two zooms of different identities from
-		// overlapping, but only the `set*` path clamps (via `replacePillSpan`) —
+		// `timelineMap.ts` forbids a moved zoom from overlapping another zoom,
+		// but only the `set*` path clamps (via `replacePillSpan`) —
 		// no `add*` does, in the agent OR in the UI. So two overlapping addZoom
 		// calls already produce an overlapping document today. Deconflicting
 		// inside the batch would make `addZooms` mean something its unitary
@@ -647,6 +790,52 @@ describe("executeAgentTool", () => {
 		);
 	});
 
+	it("sets a zoom's 3D camera, reports it, and takes it back off with none", () => {
+		const added = executeAgentTool(
+			fixtureDocument(),
+			"addZoom",
+			JSON.stringify({ startSec: 2, endSec: 4, rotationPreset: "orbit" }),
+		);
+		expect(added.ok).toBe(true);
+		const withZoom = added.document as AxcutDocument;
+		expect(withZoom.zoomRanges[0]).toMatchObject({ rotationPreset: "orbit" });
+		expect(JSON.parse(added.resultJson)).toMatchObject({ rotationPreset: "orbit" });
+		expect(() => documentSchema.parse(withZoom)).not.toThrow();
+
+		const id = withZoom.zoomRanges[0].id;
+		const turned = executeAgentTool(
+			withZoom,
+			"setZoom",
+			JSON.stringify({ zoomId: id, rotationPreset: "left" }),
+		).document as AxcutDocument;
+		expect(turned.zoomRanges[0]).toMatchObject({ rotationPreset: "left", depth: 3 });
+
+		const flat = executeAgentTool(
+			turned,
+			"setZoom",
+			JSON.stringify({ zoomId: id, rotationPreset: "none" }),
+		).document as AxcutDocument;
+		expect(flat.zoomRanges[0]).not.toHaveProperty("rotationPreset");
+
+		// Left out, it stays as it was; an unknown camera is refused.
+		const deeper = executeAgentTool(turned, "setZoom", JSON.stringify({ zoomId: id, depth: 5 }));
+		expect(deeper.document?.zoomRanges[0]).toMatchObject({ rotationPreset: "left", depth: 5 });
+		expect(
+			executeAgentTool(withZoom, "setZoom", JSON.stringify({ zoomId: id, rotationPreset: "up" }))
+				.ok,
+		).toBe(false);
+	});
+
+	it("addZoom without a camera stays flat", () => {
+		const result = executeAgentTool(
+			fixtureDocument(),
+			"addZoom",
+			JSON.stringify({ startSec: 2, endSec: 4 }),
+		);
+		expect(result.document?.zoomRanges[0]).not.toHaveProperty("rotationPreset");
+		expect(JSON.parse(result.resultJson)).not.toHaveProperty("rotationPreset");
+	});
+
 	it("addSpeed writes a legacyEditor speed region the snapshot exposes", () => {
 		const result = executeAgentTool(
 			fixtureDocument(),
@@ -684,10 +873,29 @@ describe("executeAgentTool", () => {
 			endMs: 3000,
 			type: "text",
 			textContent: "Look here",
-			// x/y are the text's centre: a 30x20 box centred on (20, 80).
-			position: { x: 5, y: 70 },
+			// On the output frame, as the editor places text: padding and zooms never move it.
+			space: "frame",
 		});
+		// x/y are the text's centre, and the box is fitted to the text around it.
+		expect(centreOf(ann)).toEqual({ x: expect.closeTo(20, 5), y: expect.closeTo(80, 5) });
 		expect(() => documentSchema.parse(result.document)).not.toThrow();
+	});
+
+	it("MCP addAnnotation uses the highest saved layer after deletions", () => {
+		const initial = executeAgentTool(
+			fixtureDocument(),
+			"addAnnotation",
+			JSON.stringify({ startSec: 1, endSec: 2, text: "First" }),
+		);
+		const doc = initial.document as AxcutDocument;
+		doc.annotations[0].zIndex = 12;
+		const added = executeAgentTool(
+			doc,
+			"addAnnotation",
+			JSON.stringify({ startSec: 3, endSec: 4, text: "Next" }),
+		);
+		expect(added.ok).toBe(true);
+		expect(added.document?.annotations.map((a) => a.zIndex)).toEqual([12, 13]);
 	});
 
 	it("addAnnotation centres the text on a dark plate by default, and keeps it in frame", () => {
@@ -696,16 +904,205 @@ describe("executeAgentTool", () => {
 			"addAnnotation",
 			JSON.stringify({ startSec: 1, endSec: 3, text: "Hi" }),
 		).document?.annotations.at(-1);
-		expect(centred).toMatchObject({
-			position: { x: 35, y: 40 },
-			style: { backgroundColor: "rgba(0, 0, 0, 0.7)" },
-		});
+		expect(centred).toMatchObject({ style: { backgroundColor: "rgba(0, 0, 0, 0.7)" } });
+		expect(centreOf(centred)).toEqual({ x: expect.closeTo(50, 5), y: expect.closeTo(50, 5) });
 		const corner = executeAgentTool(
 			fixtureDocument(),
 			"addAnnotation",
 			JSON.stringify({ startSec: 1, endSec: 3, text: "Hi", x: 100, y: 0 }),
 		).document?.annotations.at(-1);
-		expect(corner).toMatchObject({ position: { x: 70, y: 0 } });
+		expect(corner?.position.y).toBe(0);
+		expect((corner?.position.x ?? 0) + (corner?.size.width ?? 0)).toBeCloseTo(100, 5);
+	});
+
+	it("addAnnotation takes the look the editor's inspector offers", () => {
+		const add = (look: Record<string, unknown>) =>
+			executeAgentTool(
+				fixtureDocument(),
+				"addAnnotation",
+				JSON.stringify({ startSec: 1, endSec: 3, text: "Palettes in one click", ...look }),
+			).document?.annotations.at(-1);
+		const plain = add({});
+		const title = add({
+			fontSize: 72,
+			color: "#ffcc00",
+			background: "none",
+			bold: false,
+			animation: "typewriter",
+		});
+		expect(title?.style).toMatchObject({
+			fontSize: 72,
+			color: "#ffcc00",
+			backgroundColor: "transparent",
+			fontWeight: "normal",
+			textAnimation: "typewriter",
+		});
+		// Bigger text, bigger box: the box is the text's.
+		expect(title?.size.width).toBeGreaterThan(plain?.size.width ?? 0);
+	});
+
+	it("setAnnotation moves the text, restyles it and refits its box around its centre", () => {
+		const added = executeAgentTool(
+			fixtureDocument(),
+			"addAnnotation",
+			JSON.stringify({ startSec: 1, endSec: 3, text: "Hi", x: 30, y: 30 }),
+		);
+		const id = JSON.parse(added.resultJson).annotationId;
+		const moved = executeAgentTool(
+			added.document as AxcutDocument,
+			"setAnnotation",
+			JSON.stringify({ annotationId: id, x: 70, y: 85, animation: "pop" }),
+		).document?.annotations.find((a) => a.id === id);
+		expect(centreOf(moved)).toEqual({ x: expect.closeTo(70, 5), y: expect.closeTo(85, 5) });
+		expect(moved?.style.textAnimation).toBe("pop");
+
+		const retexted = executeAgentTool(
+			added.document as AxcutDocument,
+			"setAnnotation",
+			JSON.stringify({ annotationId: id, text: "A much longer callout than before" }),
+		).document?.annotations.find((a) => a.id === id);
+		expect(retexted?.size.width).toBeGreaterThan(moved?.size.width ?? 0);
+		expect(centreOf(retexted)).toEqual({ x: expect.closeTo(30, 5), y: expect.closeTo(30, 5) });
+	});
+
+	it("setAspectRatio sets the video's shape, keeping frame text where it was", () => {
+		const added = executeAgentTool(
+			fixtureDocument(),
+			"addAnnotation",
+			JSON.stringify({ startSec: 1, endSec: 3, text: "Centred", x: 50, y: 50 }),
+		);
+		const result = executeAgentTool(
+			added.document as AxcutDocument,
+			"setAspectRatio",
+			JSON.stringify({ aspectRatio: "9:16" }),
+		);
+		expect(result.ok).toBe(true);
+		expect(JSON.parse(result.resultJson)).toMatchObject({ aspectRatio: "9:16" });
+		expect(
+			(result.document?.legacyEditor as { aspectRatio?: string } | undefined)?.aspectRatio,
+		).toBe("9:16");
+		expect(centreOf(result.document?.annotations.at(-1))).toEqual({
+			x: expect.closeTo(50, 5),
+			y: expect.closeTo(50, 5),
+		});
+		expect(
+			executeAgentTool(fixtureDocument(), "setAspectRatio", JSON.stringify({ aspectRatio: "7:3" }))
+				.ok,
+		).toBe(false);
+	});
+
+	it("fits a title to its words in the shipped font, in 16:9 and once switched to 9:16", () => {
+		// The e2e pass's turn: a bold Inter title at 64 px, then the vertical format. Measured with
+		// the estimate Node used to fall back on, the box held 554 px of text for 587 px of words,
+		// and the 9:16 export showed "Demo" with "OpenScreen" wrapped out of the box.
+		vi.stubEnv("OPENSCREEN_FONTS_DIR", path.resolve(__dirname, "../../public/fonts"));
+		try {
+			/** The room the box leaves its words, inside the plate, against their measured width. */
+			const room = (ann: AxcutAnnotationRegion | undefined, aspect: number) => {
+				if (!ann) throw new Error("no annotation");
+				const box = (ann.size.width / 100) * 1080 * aspect - 0.4 * ann.style.fontSize;
+				return box - measureTextInShippedFonts(ann.content ?? "", ann.style).width;
+			};
+			let document = executeAgentTool(
+				fixtureDocument(),
+				"setAspectRatio",
+				JSON.stringify({ aspectRatio: "16:9" }),
+			).document as AxcutDocument;
+			const added = executeAgentTool(
+				document,
+				"addAnnotation",
+				JSON.stringify({ startSec: 1, endSec: 4, text: "Demo OpenScreen", fontSize: 64, x: 50 }),
+			);
+			const id = JSON.parse(added.resultJson).annotationId;
+			document = added.document as AxcutDocument;
+			const wide = document.annotations.find((a) => a.id === id);
+			expect(wide?.style.fontSize).toBe(64);
+			expect(room(wide, 16 / 9)).toBeGreaterThan(0);
+
+			document = executeAgentTool(
+				document,
+				"setAspectRatio",
+				JSON.stringify({ aspectRatio: "9:16" }),
+			).document as AxcutDocument;
+			const tall = document.annotations.find((a) => a.id === id);
+			expect(room(tall, 9 / 16)).toBeGreaterThan(0);
+			expect(tall?.size.width).toBeLessThanOrEqual(100);
+			// 64 px of Inter bold does not fit a portrait frame's width: brought down just enough.
+			expect(tall?.style.fontSize).toBeLessThan(64);
+			expect(tall?.style.fontSize).toBeGreaterThan(55);
+			expect(centreOf(tall)).toEqual({ x: expect.closeTo(50, 5), y: expect.closeTo(50, 5) });
+
+			// Added straight into the portrait frame, the same title fits too.
+			const direct = executeAgentTool(
+				document,
+				"addAnnotation",
+				JSON.stringify({ startSec: 5, endSec: 6, text: "Demo OpenScreen", fontSize: 64 }),
+			).document?.annotations.at(-1);
+			expect(room(direct, 9 / 16)).toBeGreaterThan(0);
+			expect(direct?.size.width).toBeLessThanOrEqual(100);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("allows overlapping annotations while refusing overlapping modifiers", () => {
+		let document = fixtureDocument();
+		const add = (name: string, args: Record<string, unknown>) => {
+			const result = executeAgentTool(document, name, JSON.stringify(args));
+			document = result.document as AxcutDocument;
+			return result;
+		};
+		const first = add("addAnnotation", { startSec: 1, endSec: 2, text: "One" });
+		add("addAnnotation", { startSec: 6, endSec: 8, text: "Two" });
+		const firstId = JSON.parse(first.resultJson).annotationId;
+		const blocked = executeAgentTool(
+			document,
+			"setAnnotation",
+			JSON.stringify({ annotationId: firstId, startSec: 7, endSec: 9 }),
+		);
+		expect(blocked.ok).toBe(true);
+		expect(blocked.document?.annotations.find((a) => a.id === firstId)).toMatchObject({
+			startMs: 7000,
+			endMs: 9000,
+		});
+
+		// The same rule for every kind of effect.
+		const zoom = add("addZoom", { startSec: 1, endSec: 2, depth: 2 });
+		add("addZoom", { startSec: 6, endSec: 8, depth: 4 });
+		const zoomId = JSON.parse(zoom.resultJson).zoomId;
+		const zoomBlocked = executeAgentTool(
+			document,
+			"setZoom",
+			JSON.stringify({ zoomId, startSec: 7, endSec: 9 }),
+		);
+		expect(zoomBlocked.ok).toBe(false);
+		// A span clear of it still moves.
+		expect(
+			executeAgentTool(document, "setZoom", JSON.stringify({ zoomId, startSec: 3, endSec: 4 })).ok,
+		).toBe(true);
+
+		// A look-alike is in the way too: the drag would stop against it (#1133), so a set is
+		// refused rather than landed short of where it was asked.
+		add("addZoom", { startSec: 12, endSec: 14, depth: 2 });
+		expect(
+			executeAgentTool(document, "setZoom", JSON.stringify({ zoomId, startSec: 13, endSec: 15 }))
+				.ok,
+		).toBe(false);
+		add("addSpeed", { startSec: 20, endSec: 22, speed: 2 });
+		add("addSpeed", { startSec: 24, endSec: 26, speed: 2 });
+		const speedId = (
+			(document.legacyEditor as Record<string, unknown>).speedRegions as Array<{
+				id: string;
+				startMs: number;
+			}>
+		).find((r) => r.startMs === 20_000)?.id;
+		const speedBlocked = executeAgentTool(
+			document,
+			"setSpeed",
+			JSON.stringify({ speedId, startSec: 23, endSec: 25 }),
+		);
+		expect(speedBlocked.ok).toBe(false);
+		expect(speedBlocked.resultJson).toMatch(/cannot overlap/);
 	});
 
 	it("snapshot exposes clips/trims/effects as virtual-time groups with a time-base note", () => {
@@ -730,10 +1127,7 @@ describe("executeAgentTool", () => {
 			JSON.stringify({ startSec: 9, endSec: 5 }),
 		);
 		expect(added.ok).toBe(true);
-		const legacy = added.document?.legacyEditor as Record<string, unknown>;
-		const region = (
-			legacy.cameraFullscreenRegions as Array<{ id: string; startMs: number; endMs: number }>
-		).at(-1);
+		const region = added.document?.layoutRegions?.find((r) => r.preset === "camera-only");
 		// bounds normalised (start ≤ end).
 		expect(region).toMatchObject({ startMs: 5000, endMs: 9000 });
 		expect(() => documentSchema.parse(added.document)).not.toThrow();
@@ -741,7 +1135,9 @@ describe("executeAgentTool", () => {
 		const snapshot = JSON.parse(
 			executeAgentTool(added.document as AxcutDocument, "getCurrentDocument", "").resultJson,
 		);
-		expect(snapshot.cameraFullscreenRegions[0]).toMatchObject({ startSec: 5, endSec: 9 });
+		expect(
+			snapshot.layoutSegments.find((r: { preset: string }) => r.preset === "camera-only"),
+		).toMatchObject({ startSec: 5, endSec: 9 });
 		expect(snapshot.timeBaseNote).toMatch(/cameraFullscreen/i);
 
 		const moved = executeAgentTool(
@@ -750,12 +1146,7 @@ describe("executeAgentTool", () => {
 			JSON.stringify({ cameraFullscreenId: region?.id, startSec: 1, endSec: 2 }),
 		);
 		expect(moved.ok).toBe(true);
-		const movedRegion = (
-			(moved.document?.legacyEditor as Record<string, unknown>).cameraFullscreenRegions as Array<{
-				startMs: number;
-				endMs: number;
-			}>
-		)[0];
+		const movedRegion = moved.document?.layoutRegions?.find((r) => r.preset === "camera-only");
 		expect(movedRegion).toMatchObject({ startMs: 1000, endMs: 2000 });
 		expect(
 			executeAgentTool(
@@ -1161,8 +1552,9 @@ describe("a full-camera region needs a camera", () => {
 			JSON.stringify({ startSec: 0, endSec: 5 }),
 		);
 		expect(result.ok).toBe(true);
-		const legacy = result.document?.legacyEditor as Record<string, unknown>;
-		expect(legacy.cameraFullscreenRegions).toHaveLength(1);
+		expect(result.document?.layoutRegions?.filter((r) => r.preset === "camera-only")).toHaveLength(
+			1,
+		);
 	});
 
 	it("refuses to MOVE a region onto footage with no webcam", () => {
@@ -1194,11 +1586,7 @@ describe("a full-camera region needs a camera", () => {
 			JSON.stringify({ startSec: 0, endSec: 5 }),
 		);
 		expect(added.ok).toBe(true);
-		const regionId = (
-			(added.document?.legacyEditor as Record<string, unknown>).cameraFullscreenRegions as Array<{
-				id: string;
-			}>
-		)[0].id;
+		const regionId = added.document?.layoutRegions?.find((r) => r.preset === "camera-only")?.id;
 		const moved = executeAgentTool(
 			added.document as AxcutDocument,
 			"setCameraFullscreen",
@@ -1520,7 +1908,7 @@ describe("moveClip — the tool the prompt used to promise", () => {
 
 // ── D-CONSENT ───────────────────────────────────────────────────────────────
 //
-// Settings offers "Project edits — when off, the agent must ask before changing
+// Settings offers "Agent edits — when off, the agent must ask before changing
 // the timeline". `chat-service.ts` computed `editsAllowed` and then did
 // `void editsAllowed;`. The flag reached nothing: not the tools, not the prompt.
 describe("allowAgentEdits=false refuses every write", () => {
@@ -1684,6 +2072,29 @@ describe("getCursorTrack", () => {
 			true,
 		);
 		expect(result.resultJson).not.toContain('virtualSec":');
+	});
+
+	it("reports a hidden click and the return to visibility through the tool payload", () => {
+		const samples = [
+			{ timeMs: 0, cx: 0.5, cy: 0.5, visible: true, interactionType: "move" },
+			{ timeMs: 50, cx: 0.5, cy: 0.5, visible: false, interactionType: "click" },
+			{ timeMs: 100, cx: 0.5, cy: 0.5, visible: true, interactionType: "move" },
+			{ timeMs: 1000, cx: 0.5, cy: 0.5, visible: true, interactionType: "move" },
+		];
+		const result = executeAgentTool(fixtureDocument(), "getCursorTrack", "{}", {
+			cursorTelemetry: { load: { status: "ok", assetId: "asset_1", samples } },
+		});
+		const payload = JSON.parse(result.resultJson);
+
+		expect(result.ok).toBe(true);
+		expect(payload.points).toContainEqual({
+			atSec: 0.05,
+			cx: 0.5,
+			cy: 0.5,
+			kind: "click",
+			visible: false,
+		});
+		expect(payload.points).toContainEqual({ atSec: 0.1, cx: 0.5, cy: 0.5 });
 	});
 
 	it("says 'no-sidecar' when the asset was checked and has none", () => {
@@ -2217,7 +2628,7 @@ describe("addAudio / setAudio", () => {
 	it("refuses a video asset, pointing at the tool that does place footage", () => {
 		const result = place(withAudioAsset(), { assetId: "asset_1", startSec: 0, endSec: 4 });
 		expect(result.ok).toBe(false);
-		expect(result.resultJson).toContain("replaceTimeline");
+		expect(result.resultJson).toContain("insertClip");
 	});
 
 	it("setAudio re-levels and re-lanes the track it names", () => {
@@ -2233,6 +2644,34 @@ describe("addAudio / setAudio", () => {
 			gainDb: -6,
 			kind: "voiceover",
 		});
+	});
+
+	it("fades a track in and out, reads the fades back, and refuses one past the inspector's cap", () => {
+		const placed = place(withAudioAsset(), {
+			assetId: "audio_1",
+			startSec: 2,
+			endSec: 6,
+			fadeInMs: 800,
+		});
+		expect(placed.document?.audioTracks[0]).toMatchObject({ fadeInMs: 800, fadeOutMs: 0 });
+		const id = JSON.parse(placed.resultJson).audioId;
+		const faded = executeAgentTool(
+			placed.document as AxcutDocument,
+			"setAudio",
+			JSON.stringify({ audioId: id, fadeOutMs: 1500 }),
+		);
+		expect(JSON.parse(faded.resultJson)).toMatchObject({ fadeInMs: 800, fadeOutMs: 1500 });
+		const snapshot = JSON.parse(
+			executeAgentTool(faded.document as AxcutDocument, "getCurrentDocument", "").resultJson,
+		);
+		expect(snapshot.audioTracks[0]).toMatchObject({ fadeInMs: 800, fadeOutMs: 1500 });
+		expect(
+			executeAgentTool(
+				placed.document as AxcutDocument,
+				"setAudio",
+				JSON.stringify({ audioId: id, fadeInMs: 5001 }),
+			).ok,
+		).toBe(false);
 	});
 
 	it("setAudio applies the same offset guard as addAudio", () => {
@@ -2358,6 +2797,227 @@ describe("getTranscriptWords", () => {
 		const result = run({ ...fixtureDocument(), transcripts: [] }, "getTranscriptWords", {});
 		expect(result.ok).toBe(false);
 		expect(result.resultJson).toContain("No transcript");
+	});
+});
+
+describe("removeWords", () => {
+	function repeatedWordDocument(): AxcutDocument {
+		const base = fixtureDocument();
+		return {
+			...base,
+			transcripts: [
+				{
+					...base.transcripts[0],
+					words: [
+						{ id: "filler", segmentId: "seg_1", startSec: 1, endSec: 1.2, text: "like" },
+						{ id: "meaningful", segmentId: "seg_1", startSec: 3, endSec: 3.2, text: "like" },
+					],
+				},
+			],
+		};
+	}
+
+	it("cuts only the selected occurrence and reports the trim actually stored", () => {
+		const before = repeatedWordDocument();
+		const read = run(before, "getTranscriptWords", {});
+		expect(JSON.parse(read.resultJson).words.map((word: { id: string }) => word.id)).toEqual([
+			"filler",
+			"meaningful",
+		]);
+		const result = run(before, "removeWords", { wordIds: ["filler"] });
+		expect(result.ok).toBe(true);
+		const next = result.document as AxcutDocument;
+		const trim = next.timeline.trimRanges.at(-1);
+		expect(trim).toMatchObject({ assetId: "asset_1", clipId: "clip_1", origin: "agent" });
+		expect(trim?.endSec).toBeLessThan(3); // the second "like" still plays
+		expect(next.transcripts).toEqual(before.transcripts);
+		expect(next.timeline.clips).toEqual(before.timeline.clips);
+		const payload = JSON.parse(result.resultJson);
+		expect(payload).toMatchObject({
+			requested: 1,
+			removedCount: 1,
+			removed: [
+				{
+					wordId: "filler",
+					text: "like",
+					assetId: "asset_1",
+					clipId: "clip_1",
+					wordStartSec: 1,
+					wordEndSec: 1.2,
+					trimRangeId: trim?.id,
+					startSec: trim?.startSec,
+					endSec: trim?.endSec,
+				},
+			],
+		});
+		expect(next.timeline.trimRanges).toHaveLength(before.timeline.trimRanges.length + 1);
+	});
+
+	it("cuts consecutive words as one span, gaps included, and the others apart", () => {
+		const base = fixtureDocument();
+		const before: AxcutDocument = {
+			...base,
+			transcripts: [
+				{
+					...base.transcripts[0],
+					words: [
+						{ id: "word_1", segmentId: "seg_1", startSec: 1, endSec: 1.2, text: "so" },
+						{ id: "word_2", segmentId: "seg_1", startSec: 1.4, endSec: 1.5, text: "I" },
+						{ id: "word_3", segmentId: "seg_1", startSec: 1.6, endSec: 1.9, text: "mean" },
+						{ id: "word_4", segmentId: "seg_1", startSec: 2.2, endSec: 2.4, text: "the" },
+						{ id: "word_5", segmentId: "seg_1", startSec: 3, endSec: 3.2, text: "um" },
+					],
+				},
+			],
+		};
+		const result = run(before, "removeWords", { wordIds: ["word_3", "word_5", "word_2"] });
+		expect(result.ok).toBe(true);
+		const added = result.document?.timeline.trimRanges.slice(before.timeline.trimRanges.length);
+		expect(added?.map(({ startSec, endSec }) => [startSec, endSec])).toEqual([
+			[1.4, 1.9],
+			[3, 3.2],
+		]);
+		const removed = JSON.parse(result.resultJson).removed;
+		expect(removed.map((word: { wordId: string }) => word.wordId)).toEqual([
+			"word_2",
+			"word_3",
+			"word_5",
+		]);
+		expect(removed[1].trimRangeId).toBe(removed[0].trimRangeId);
+		expect(removed[2].trimRangeId).not.toBe(removed[0].trimRangeId);
+	});
+
+	it("refuses a duplicated or already-cut word without cutting anything", () => {
+		const before = repeatedWordDocument();
+		const duplicated = run(before, "removeWords", { wordIds: ["filler", "filler"] });
+		expect(duplicated.ok).toBe(false);
+		expect(duplicated.document).toBeUndefined();
+		const cut = run(before, "removeWords", { wordIds: ["filler"] }).document as AxcutDocument;
+		const again = run(cut, "removeWords", { wordIds: ["meaningful", "filler"] });
+		expect(again.ok).toBe(false);
+		expect(again.document).toBeUndefined();
+		expect(again.resultJson).toContain("already cut");
+	});
+
+	it("preserves addTrim warnings when removing a filler cuts a zoom transition", () => {
+		const before = repeatedWordDocument();
+		before.timeline.trimRanges = [];
+		const zoomed = run(before, "addZoom", { startSec: 2, endSec: 3, depth: 3 }).document;
+		expect(zoomed).toBeDefined();
+		if (!zoomed) throw new Error("Zoom fixture failed");
+		const directTrim = run(zoomed, "addTrim", {
+			assetId: "asset_1",
+			clipId: "clip_1",
+			startSec: 1,
+			endSec: 1.2,
+		});
+		const expected = JSON.parse(directTrim.resultJson).cutTransitions;
+		expect(expected.length).toBeGreaterThan(0);
+		const removed = run(zoomed, "removeWords", { assetId: "asset_1", wordIds: ["filler"] });
+		expect(removed.ok).toBe(true);
+		expect(JSON.parse(removed.resultJson).cutTransitions).toEqual(expected);
+	});
+
+	it("refuses an invalid ID atomically, including when another ID is valid", () => {
+		const before = repeatedWordDocument();
+		const result = run(before, "removeWords", { wordIds: ["filler", "missing"] });
+		expect(result.ok).toBe(false);
+		expect(result.document).toBeUndefined();
+		expect(result.resultJson).toContain("Unknown transcript word ID: missing");
+		expect(before.timeline.trimRanges).toHaveLength(1);
+	});
+
+	it("resolves a word ID to its own asset and clip, not the primary asset", () => {
+		const before = repeatedWordDocument();
+		before.assets.push({ ...before.assets[0], id: "asset_2" });
+		before.timeline.clips.push({
+			...before.timeline.clips[0],
+			id: "clip_3",
+			assetId: "asset_2",
+		});
+		before.transcripts.push({
+			...before.transcripts[0],
+			assetId: "asset_2",
+			words: [{ id: "other_filler", segmentId: "seg_1", startSec: 4, endSec: 4.2, text: "um" }],
+		});
+		const result = run(before, "removeWords", { wordIds: ["other_filler"] });
+		expect(result.ok).toBe(true);
+		expect(result.document?.timeline.trimRanges.at(-1)).toMatchObject({
+			assetId: "asset_2",
+			clipId: "clip_3",
+		});
+		expect(JSON.parse(result.resultJson).removed[0]).toMatchObject({
+			assetId: "asset_2",
+			clipId: "clip_3",
+		});
+	});
+
+	it("qualifies normally numbered word IDs by the asset read from the transcript", () => {
+		const before = repeatedWordDocument();
+		before.transcripts[0].words[0].id = "word_1";
+		before.assets.push({ ...before.assets[0], id: "asset_2" });
+		before.timeline.clips.push({ ...before.timeline.clips[0], id: "clip_3", assetId: "asset_2" });
+		before.transcripts.push({
+			...before.transcripts[0],
+			assetId: "asset_2",
+			words: [{ id: "word_1", segmentId: "seg_1", startSec: 4, endSec: 4.2, text: "um" }],
+		});
+		const read = JSON.parse(run(before, "getTranscriptWords", { assetId: "asset_2" }).resultJson);
+		expect(read.words[0].id).toBe("word_1");
+		const result = run(before, "removeWords", {
+			assetId: "asset_2",
+			wordIds: [read.words[0].id],
+		});
+		expect(result.ok).toBe(true);
+		expect(result.document?.timeline.trimRanges.at(-1)).toMatchObject({
+			assetId: "asset_2",
+			clipId: "clip_3",
+		});
+		expect(
+			result.document?.timeline.trimRanges.filter((trim) => trim.assetId === "asset_1"),
+		).toEqual(before.timeline.trimRanges);
+		expect(result.document?.transcripts).toEqual(before.transcripts);
+		const ambiguous = run(before, "removeWords", { wordIds: ["word_1"] });
+		expect(ambiguous.ok).toBe(false);
+		expect(ambiguous.document).toBeUndefined();
+		const unknownAsset = run(before, "removeWords", {
+			assetId: "missing_asset",
+			wordIds: ["word_1"],
+		});
+		expect(unknownAsset.ok).toBe(false);
+		expect(unknownAsset.document).toBeUndefined();
+	});
+
+	it("refuses invalid timestamps without guessing a span", () => {
+		const before = repeatedWordDocument();
+		before.transcripts[0].words[0].endSec = Number.NaN;
+		const result = run(before, "removeWords", { wordIds: ["filler"] });
+		expect(result.ok).toBe(false);
+		expect(result.document).toBeUndefined();
+		expect(result.resultJson).toContain("invalid source timestamps");
+	});
+
+	it("refuses a word covered by two clips", () => {
+		const before = repeatedWordDocument();
+		before.timeline.clips.push({
+			...before.timeline.clips[0],
+			id: "duplicate_clip",
+		});
+		const result = run(before, "removeWords", { wordIds: ["filler"] });
+		expect(result.ok).toBe(false);
+		expect(result.document).toBeUndefined();
+		expect(result.resultJson).toContain("exactly one clip; found 2");
+	});
+
+	it("honours project edit consent", () => {
+		const result = executeAgentTool(
+			repeatedWordDocument(),
+			"removeWords",
+			JSON.stringify({ wordIds: ["filler"] }),
+			{ editsAllowed: false },
+		);
+		expect(result.document).toBeUndefined();
+		expect(JSON.parse(result.resultJson).code).toBe("consent_required");
 	});
 });
 
@@ -2503,5 +3163,1411 @@ describe("addTrim shapes the cut like the transcript pane", () => {
 		);
 		expect(lastTrim(result.document)?.startSec).toBe(12);
 		expect(lastTrim(result.document)?.endSec).toBe(15);
+	});
+});
+
+describe("zoom transitions are reported, not hidden (#1028)", () => {
+	// 1.8× (depth 3): each move lasts 0.6 + 0.55·ln 1.8 ≈ 0.923 s of screen time.
+	const MOVE_SEC = 0.923;
+
+	function run(document: AxcutDocument, name: string, args: unknown) {
+		const result = executeAgentTool(document, name, JSON.stringify(args));
+		expect(result.ok).toBe(true);
+		return { document: result.document ?? document, payload: JSON.parse(result.resultJson) };
+	}
+
+	function zoomedAt10to12() {
+		return run(shortSingleClip(), "addZoom", { startSec: 10, endSec: 12, depth: 3 });
+	}
+
+	function snapshotZoom(document: AxcutDocument) {
+		return run(document, "getCurrentDocument", {}).payload.zoomRanges[0];
+	}
+
+	it("gives each zoom its move windows on the timeline", () => {
+		const added = zoomedAt10to12();
+		expect(added.payload.cutTransitions).toBeUndefined();
+		const zoom = snapshotZoom(added.document);
+		expect(zoom.transitionSec).toBe(MOVE_SEC);
+		expect(zoom.zoomInFromSec).toBe(10 - MOVE_SEC);
+		expect(zoom.zoomOutUntilSec).toBe(12 + MOVE_SEC);
+		expect(zoom.cutByTrim).toBeUndefined();
+	});
+
+	it("warns when a trim at the zoom's end cuts its whole zoom-out (the issue's repro)", () => {
+		const trimmed = run(zoomedAt10to12().document, "addTrim", { startSec: 12, endSec: 14 });
+		const zoomId = snapshotZoom(trimmed.document).id;
+		expect(trimmed.payload.cutTransitions).toEqual([
+			{ zoomId, side: "out", cutSec: MOVE_SEC, by: "trim" },
+		]);
+		expect(snapshotZoom(trimmed.document).cutByTrim).toBe("out");
+	});
+
+	it("flags a zoom on the second clip of an asset that a trim without clipId cuts", () => {
+		// Two clips over one recording, and a pre-v7 trim (no clipId): playback cuts it from
+		// both clips, while the ruler maps it through the first one only.
+		const base = shortSingleClip();
+		const clip = base.timeline.clips[0];
+		const length = (clip.sourceEndSec ?? 0) - clip.sourceStartSec;
+		const twoClips: AxcutDocument = {
+			...base,
+			timeline: {
+				...base.timeline,
+				clips: [
+					clip,
+					{
+						...clip,
+						id: "clip_2",
+						timelineStartSec: length,
+						timelineEndSec: 2 * length,
+					},
+				],
+				trimRanges: [
+					{
+						id: "trim_legacy",
+						assetId: clip.assetId,
+						startSec: 12,
+						endSec: 14,
+						reason: "",
+						origin: "user",
+					},
+				],
+			},
+		};
+		const added = run(twoClips, "addZoom", {
+			startSec: length + 10,
+			endSec: length + 12,
+			depth: 3,
+		});
+		expect(added.payload.cutTransitions).toEqual([
+			{ zoomId: added.payload.zoomId, side: "out", cutSec: MOVE_SEC, by: "trim" },
+		]);
+	});
+
+	it("stays quiet about a trim clear of both windows", () => {
+		const trimmed = run(zoomedAt10to12().document, "addTrim", { startSec: 14, endSec: 15 });
+		expect(trimmed.payload.cutTransitions).toBeUndefined();
+	});
+
+	it("warns the zoom write too, when it lands next to an existing cut", () => {
+		const trimmed = run(shortSingleClip(), "addTrim", { startSec: 8, endSec: 9.5 });
+		const added = run(trimmed.document, "addZoom", { startSec: 10, endSec: 12, depth: 3 });
+		expect(added.payload.cutTransitions).toEqual([
+			{ zoomId: added.payload.zoomId, side: "in", cutSec: 0.423, by: "trim" },
+		]);
+		expect(snapshotZoom(added.document).cutByTrim).toBe("in");
+	});
+
+	it("repeats the warning when setZoom moves a zoom that is still cut", () => {
+		const trimmed = run(zoomedAt10to12().document, "addTrim", { startSec: 12, endSec: 14 });
+		const zoomId = snapshotZoom(trimmed.document).id;
+		const moved = run(trimmed.document, "setZoom", { zoomId, startSec: 9 });
+		expect(moved.payload.cutTransitions).toEqual([
+			{ zoomId: moved.payload.zoomId, side: "out", cutSec: MOVE_SEC, by: "trim" },
+		]);
+	});
+
+	it("reports two zooms closer than 1.5 s as one pan, not a zoom-out and back in", () => {
+		const chained = run(zoomedAt10to12().document, "addZoom", {
+			startSec: 12.5,
+			endSec: 14,
+			depth: 3,
+		});
+		const [first, second] = run(chained.document, "getCurrentDocument", {}).payload.zoomRanges;
+		expect(first).toMatchObject({ panToZoomId: second.id, panUntilSec: 13 });
+		expect(first.zoomOutUntilSec).toBeUndefined();
+		expect(first.zoomInFromSec).toBe(10 - MOVE_SEC);
+		expect(second.panFromZoomId).toBe(first.id);
+		expect(second.zoomInFromSec).toBeUndefined();
+		expect(second.zoomOutUntilSec).toBe(14 + MOVE_SEC);
+	});
+
+	it("warns of both moves when a trim between two chained zooms breaks the chain", () => {
+		const chained = run(zoomedAt10to12().document, "addZoom", {
+			startSec: 12.5,
+			endSec: 14,
+			depth: 3,
+		});
+		const trimmed = run(chained.document, "addTrim", { startSec: 12, endSec: 12.5 });
+		const [first, second] = run(trimmed.document, "getCurrentDocument", {}).payload.zoomRanges;
+		expect(first.panToZoomId).toBeUndefined();
+		expect(trimmed.payload.cutTransitions).toEqual([
+			{ zoomId: first.id, side: "out", cutSec: MOVE_SEC, by: "trim" },
+			{ zoomId: second.id, side: "in", cutSec: MOVE_SEC, by: "trim" },
+		]);
+	});
+
+	it("does not chain zooms across a clip junction", () => {
+		const base = shortSingleClip();
+		const clip = base.timeline.clips[0];
+		const twoClips: AxcutDocument = {
+			...base,
+			timeline: {
+				...base.timeline,
+				clips: [
+					{ ...clip, sourceEndSec: 12, timelineEndSec: 12 },
+					{ ...clip, id: "clip_2", sourceStartSec: 12, timelineStartSec: 12 },
+				],
+			},
+		};
+		const first = run(twoClips, "addZoom", { startSec: 10, endSec: 12, depth: 3 });
+		const both = run(first.document, "addZoom", { startSec: 12.5, endSec: 14, depth: 3 });
+		const zooms = run(both.document, "getCurrentDocument", {}).payload.zoomRanges;
+		expect(zooms[0].panToZoomId).toBeUndefined();
+		expect(zooms[0].zoomOutUntilSec).toBe(12 + MOVE_SEC);
+
+		// Each clip renders on its own: the junction cuts the first zoom's whole zoom-out and
+		// the start of the second one's zoom-in, and says it is a junction, not a trim.
+		expect(first.payload.cutTransitions).toEqual([
+			{ zoomId: first.payload.zoomId, side: "out", cutSec: MOVE_SEC, by: "junction" },
+		]);
+		expect(both.payload.cutTransitions).toEqual([
+			{ zoomId: both.payload.zoomId, side: "in", cutSec: 0.423, by: "junction" },
+		]);
+		expect(zooms[0]).toMatchObject({ cutByJunction: "out" });
+		expect(zooms[1]).toMatchObject({ cutByJunction: "in" });
+		expect(zooms[0].cutByTrim).toBeUndefined();
+		expect(zooms[1].cutByTrim).toBeUndefined();
+	});
+
+	it("names a trim and a junction apart on the same zoom", () => {
+		const base = shortSingleClip();
+		const clip = base.timeline.clips[0];
+		const twoClips: AxcutDocument = {
+			...base,
+			timeline: {
+				...base.timeline,
+				clips: [
+					{ ...clip, sourceEndSec: 12.5, timelineEndSec: 12.5 },
+					{ ...clip, id: "clip_2", sourceStartSec: 12.5, timelineStartSec: 12.5 },
+				],
+			},
+		};
+		const zoomed = run(twoClips, "addZoom", { startSec: 10, endSec: 12, depth: 3 });
+		const trimmed = run(zoomed.document, "addTrim", { startSec: 9, endSec: 9.5 });
+		expect(snapshotZoom(trimmed.document)).toMatchObject({ cutByTrim: "in", cutByJunction: "out" });
+	});
+
+	it("does not call the end of the timeline a junction", () => {
+		const base = shortSingleClip();
+		const end = base.timeline.clips[0].timelineEndSec;
+		const added = run(base, "addZoom", { startSec: end - 2, endSec: end - 0.5, depth: 3 });
+		expect(added.payload.cutTransitions).toBeUndefined();
+		expect(snapshotZoom(added.document).cutByJunction).toBeUndefined();
+	});
+
+	it("stretches the zoom-out across a speed region, and catches a trim placed there", () => {
+		const sped = run(zoomedAt10to12().document, "addSpeed", { startSec: 12, endSec: 20, speed: 3 });
+		expect(snapshotZoom(sped.document).zoomOutUntilSec).toBe(14.77);
+		const trimmed = run(sped.document, "addTrims", { ranges: [{ startSec: 14, endSec: 15 }] });
+		expect(trimmed.payload.applied[0].cutTransitions).toEqual([
+			{ zoomId: snapshotZoom(trimmed.document).id, side: "out", cutSec: 0.77, by: "trim" },
+		]);
+	});
+});
+
+// #1180 batch C: what the inspector sets on a zoom or an annotation, the agent sets and reads back.
+describe("region tools reach the inspector's settings (#1180)", () => {
+	const run = (doc: AxcutDocument, name: string, args: Record<string, unknown>) => {
+		const result = executeAgentTool(doc, name, JSON.stringify(args));
+		return { ...result, payload: JSON.parse(result.resultJson) };
+	};
+	const snapshot = (doc: AxcutDocument | undefined) =>
+		JSON.parse(executeAgentTool(doc as AxcutDocument, "getCurrentDocument", "").resultJson);
+
+	it("sets a zoom's focus mode, hidden cursor and free level, and reads them back", () => {
+		const added = run(fixtureDocument(), "addZoom", {
+			startSec: 2,
+			endSec: 4,
+			focusMode: "auto",
+			hideCursor: true,
+			customScale: 1.6,
+		});
+		expect(added.ok).toBe(true);
+		expect(added.document?.zoomRanges[0]).toMatchObject({
+			focusMode: "auto",
+			hideCursor: true,
+			customScale: 1.6,
+		});
+		expect(added.payload).toMatchObject({
+			focusMode: "auto",
+			hideCursor: true,
+			renderedScale: 1.6,
+		});
+		expect(() => documentSchema.parse(added.document)).not.toThrow();
+		expect(snapshot(added.document).zoomRanges[0]).toMatchObject({
+			focusMode: "auto",
+			hideCursor: true,
+			customScale: 1.6,
+			renderedScale: 1.6,
+		});
+
+		const id = added.payload.zoomId;
+		const shown = run(added.document as AxcutDocument, "setZoom", {
+			zoomId: id,
+			hideCursor: false,
+			focusMode: "manual",
+		});
+		expect(shown.document?.zoomRanges[0]).not.toHaveProperty("hideCursor");
+		expect(shown.document?.zoomRanges[0]).toMatchObject({ focusMode: "manual", customScale: 1.6 });
+		expect(snapshot(shown.document).zoomRanges[0]).not.toHaveProperty("hideCursor");
+	});
+
+	it("writes a level the depth table has as that depth, as the inspector does", () => {
+		const added = run(fixtureDocument(), "addZoom", { startSec: 2, endSec: 4, customScale: 2.2 });
+		expect(added.document?.zoomRanges[0]).toMatchObject({ depth: 4 });
+		expect(added.document?.zoomRanges[0]).not.toHaveProperty("customScale");
+
+		const custom = run(added.document as AxcutDocument, "setZoom", {
+			zoomId: added.payload.zoomId,
+			customScale: 1.333,
+		});
+		// To the hundredth, like a typed level.
+		expect(custom.document?.zoomRanges[0]).toMatchObject({ depth: 4, customScale: 1.33 });
+		const preset = run(custom.document as AxcutDocument, "setZoom", {
+			zoomId: added.payload.zoomId,
+			customScale: 1.5,
+		});
+		expect(preset.document?.zoomRanges[0]).toMatchObject({ depth: 2 });
+		expect(preset.document?.zoomRanges[0]).not.toHaveProperty("customScale");
+	});
+
+	it("refuses a level past the clip's own limit, naming it, and depth with customScale", () => {
+		const added = run(fixtureDocument(), "addZoom", { startSec: 2, endSec: 4 });
+		const limit = zoomScaleLimit(added.document as AxcutDocument, added.payload.zoomId);
+		// The fixture's 1080p take at the default padding blurs before the renderer's own 5×.
+		expect(limit).toBeLessThan(5);
+		const past = run(added.document as AxcutDocument, "setZoom", {
+			zoomId: added.payload.zoomId,
+			customScale: limit + 0.1,
+		});
+		expect(past.ok).toBe(false);
+		expect(past.payload.error).toContain(`${limit}×`);
+		expect(past.document).toBeUndefined();
+		expect(
+			run(fixtureDocument(), "addZoom", { startSec: 2, endSec: 4, customScale: limit + 0.1 }).ok,
+		).toBe(false);
+		expect(
+			run(added.document as AxcutDocument, "setZoom", {
+				zoomId: added.payload.zoomId,
+				customScale: limit,
+			}).ok,
+		).toBe(true);
+		const both = run(fixtureDocument(), "addZoom", {
+			startSec: 2,
+			endSec: 4,
+			depth: 3,
+			customScale: 2,
+		});
+		expect(both.ok).toBe(false);
+	});
+
+	it("takes customScale alone wherever the arguments were parsed first", () => {
+		// The MCP server and the in-app agent hand the tool its arguments through the same schema,
+		// and addZooms hands each region to addZoom parsed. A default depth filled in there read as
+		// "depth and customScale both passed", so a free level could never be set in one call.
+		const zoomOnly = { startSec: 2, endSec: 4, customScale: 1.6 };
+		const parsed = run(fixtureDocument(), "addZoom", addZoomArgs.parse(zoomOnly));
+		expect(parsed.ok).toBe(true);
+		expect(parsed.document?.zoomRanges[0]).toMatchObject({ customScale: 1.6 });
+		const batch = run(fixtureDocument(), "addZooms", { regions: [zoomOnly] });
+		expect(batch.ok).toBe(true);
+		expect(batch.document?.zoomRanges[0]).toMatchObject({ customScale: 1.6 });
+		// Neither level given: the default depth still applies.
+		const plain = run(fixtureDocument(), "addZoom", addZoomArgs.parse({ startSec: 2, endSec: 4 }));
+		expect(plain.document?.zoomRanges[0]).toMatchObject({ depth: 3 });
+		expect(plain.document?.zoomRanges[0]).not.toHaveProperty("customScale");
+	});
+
+	it("reads an annotation back in the terms its writes take", () => {
+		const added = run(fixtureDocument(), "addAnnotation", {
+			startSec: 1,
+			endSec: 3,
+			text: "Hi",
+			x: 30,
+			y: 70,
+			fontSize: 48,
+			background: "none",
+			animation: "pop",
+		});
+		const [ann] = snapshot(added.document).annotations;
+		expect(ann).toMatchObject({
+			type: "text",
+			text: "Hi",
+			box: "frame",
+			x: expect.closeTo(30, 1),
+			y: expect.closeTo(70, 1),
+			fontSize: 48,
+			color: "#ffffff",
+			background: "none",
+			bold: true,
+			animation: "pop",
+		});
+		expect(ann.width).toBeGreaterThan(0);
+		expect(added.payload).toMatchObject({ type: "text", fontSize: 48 });
+	});
+
+	it("sets a text's font family from the shipped list, refits its box, and refuses another", () => {
+		const added = run(fixtureDocument(), "addAnnotation", {
+			startSec: 1,
+			endSec: 3,
+			text: "Shipped fonts",
+			fontFamily: "Oswald",
+		});
+		expect(added.ok).toBe(true);
+		expect(added.document?.annotations[0].style.fontFamily).toBe("Oswald");
+		expect(added.payload).toMatchObject({ fontFamily: "Oswald" });
+		expect(snapshot(added.document).annotations[0]).toMatchObject({ fontFamily: "Oswald" });
+
+		// The box is the size of its words, measured in the face it is drawn in: a new face
+		// refits it.
+		vi.stubEnv("OPENSCREEN_FONTS_DIR", path.resolve(__dirname, "../../public/fonts"));
+		try {
+			const inShippedFonts = run(fixtureDocument(), "addAnnotation", {
+				startSec: 1,
+				endSec: 3,
+				text: "Shipped fonts",
+				fontFamily: "Oswald",
+			});
+			const mono = run(inShippedFonts.document as AxcutDocument, "setAnnotation", {
+				annotationId: inShippedFonts.payload.annotationId,
+				fontFamily: "IBM Plex Mono",
+			});
+			expect(mono.ok).toBe(true);
+			const stored = mono.document?.annotations[0];
+			expect(stored?.style.fontFamily).toBe("IBM Plex Mono");
+			expect(stored?.size.width).toBeGreaterThan(
+				inShippedFonts.document?.annotations[0].size.width ?? Number.POSITIVE_INFINITY,
+			);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+
+		// The default text reads back the family the renderer draws it in.
+		const plain = run(fixtureDocument(), "addAnnotation", { startSec: 1, endSec: 3, text: "Hi" });
+		expect(plain.payload).toMatchObject({ fontFamily: "Inter" });
+
+		const comic = run(fixtureDocument(), "addAnnotation", {
+			startSec: 1,
+			endSec: 3,
+			text: "Hi",
+			fontFamily: "Comic Sans MS",
+		});
+		expect(comic.ok).toBe(false);
+		expect(comic.document).toBeUndefined();
+	});
+
+	it("adds a privacy blur on the recording's picture, sized and placed as asked", () => {
+		const added = run(fixtureDocument(), "addAnnotation", {
+			startSec: 1,
+			endSec: 3,
+			type: "blur",
+			x: 20,
+			y: 10,
+			width: 30,
+			height: 6,
+			blurData: { type: "blur", intensity: 20 },
+		});
+		expect(added.ok).toBe(true);
+		const stored = added.document?.annotations[0];
+		expect(stored).toMatchObject({
+			type: "blur",
+			content: "",
+			position: { x: 5, y: 7 },
+			size: { width: 30, height: 6 },
+			blurData: { type: "blur", shape: "rectangle", intensity: 20 },
+		});
+		// A blur stays on what it hides: measured on the footage, never on the frame.
+		expect(stored?.space).toBeUndefined();
+		expect(() => documentSchema.parse(added.document)).not.toThrow();
+		expect(snapshot(added.document).annotations[0]).toMatchObject({
+			type: "blur",
+			box: "footage",
+			x: 20,
+			y: 10,
+			width: 30,
+			height: 6,
+			blurData: { type: "blur", shape: "rectangle", color: "white", intensity: 20, blockSize: 12 },
+		});
+		expect(snapshot(added.document).annotations[0]).not.toHaveProperty("text");
+
+		// A patch of blurData changes what it names and keeps the rest.
+		const oval = run(added.document as AxcutDocument, "setAnnotation", {
+			annotationId: added.payload.annotationId,
+			blurData: { shape: "oval" },
+		});
+		expect(oval.document?.annotations[0].blurData).toMatchObject({
+			type: "blur",
+			shape: "oval",
+			intensity: 20,
+		});
+	});
+
+	it("adds an arrow on the frame with its figureData", () => {
+		const added = run(fixtureDocument(), "addAnnotation", {
+			startSec: 1,
+			endSec: 3,
+			type: "figure",
+			figureData: { arrowDirection: "down-left", color: "#ff0000" },
+		});
+		expect(added.ok).toBe(true);
+		expect(added.document?.annotations[0]).toMatchObject({
+			type: "figure",
+			space: "frame",
+			size: { width: 30, height: 20 },
+			figureData: { arrowDirection: "down-left", color: "#ff0000", strokeWidth: 4 },
+		});
+		expect(() => documentSchema.parse(added.document)).not.toThrow();
+		expect(snapshot(added.document).annotations[0]).toMatchObject({
+			type: "figure",
+			box: "frame",
+			x: 50,
+			y: 50,
+			figureData: { arrowDirection: "down-left" },
+		});
+	});
+
+	it("switches an annotation's type as the inspector does, keeping the text to come back to", () => {
+		const added = run(fixtureDocument(), "addAnnotation", {
+			startSec: 1,
+			endSec: 3,
+			text: "secret@example.com",
+		});
+		const id = added.payload.annotationId;
+		const blurred = run(added.document as AxcutDocument, "setAnnotation", {
+			annotationId: id,
+			type: "blur",
+		});
+		expect(blurred.ok).toBe(true);
+		const blur = blurred.document?.annotations[0];
+		expect(blur).toMatchObject({ type: "blur", content: "", textContent: "secret@example.com" });
+		expect(blur?.space).toBeUndefined();
+		expect(() => documentSchema.parse(blurred.document)).not.toThrow();
+
+		const back = run(blurred.document as AxcutDocument, "setAnnotation", {
+			annotationId: id,
+			type: "text",
+		});
+		expect(back.document?.annotations[0]).toMatchObject({
+			type: "text",
+			content: "secret@example.com",
+			space: "frame",
+		});
+	});
+
+	it("refuses arguments that mean nothing for the annotation's kind", () => {
+		const text = run(fixtureDocument(), "addAnnotation", { startSec: 1, endSec: 3, text: "Hi" });
+		const id = text.payload.annotationId;
+		const doc = text.document as AxcutDocument;
+		expect(run(doc, "setAnnotation", { annotationId: id, width: 40 }).ok).toBe(false);
+		expect(run(doc, "setAnnotation", { annotationId: id, blurData: { type: "blur" } }).ok).toBe(
+			false,
+		);
+		expect(
+			run(doc, "setAnnotation", { annotationId: id, type: "blur", blurData: { type: "blur" } }).ok,
+		).toBe(true);
+		expect(
+			run(fixtureDocument(), "addAnnotation", {
+				startSec: 1,
+				endSec: 3,
+				type: "blur",
+				blurData: { shape: "freehand" },
+			}).ok,
+		).toBe(false);
+		expect(
+			run(fixtureDocument(), "addAnnotation", { startSec: 1, endSec: 3, type: "image" }).ok,
+		).toBe(false);
+	});
+});
+
+describe("clip structure (#1180)", () => {
+	/** Two recordings, one not probed yet, and a music file; one clip of the first, cut once. */
+	function twoTakes(): AxcutDocument {
+		const base = createEmptyDocument({
+			title: "Takes",
+			projectId: "proj_takes",
+			createdAt: FIXTURE_CREATED_AT,
+		});
+		return documentSchema.parse({
+			...base,
+			project: { ...base.project, primaryAssetId: "asset_1" },
+			assets: [
+				{
+					id: "asset_1",
+					kind: "video",
+					label: "Take 1",
+					originalPath: "C:/v/1.mp4",
+					durationSec: 20,
+				},
+				{
+					id: "asset_2",
+					kind: "video",
+					label: "Take 2",
+					originalPath: "C:/v/2.mp4",
+					durationSec: 8,
+				},
+				{ id: "asset_3", kind: "video", label: "Unprobed", originalPath: "C:/v/3.mp4" },
+				{
+					id: "audio_1",
+					kind: "audio",
+					label: "Music",
+					originalPath: "C:/v/m.mp3",
+					durationSec: 30,
+				},
+			],
+			timeline: {
+				...base.timeline,
+				clips: [
+					{
+						id: "clip_1",
+						assetId: "asset_1",
+						sourceStartSec: 0,
+						sourceEndSec: 10,
+						timelineStartSec: 0,
+						timelineEndSec: 10,
+						wordRefs: [],
+						origin: "user",
+						reason: "",
+					},
+				],
+				trimRanges: [
+					{
+						id: "trim_1",
+						assetId: "asset_1",
+						clipId: "clip_1",
+						startSec: 2,
+						endSec: 3,
+						reason: "",
+						origin: "user",
+					},
+				],
+			},
+		});
+	}
+
+	const run = (document: AxcutDocument, name: string, args: unknown) =>
+		executeAgentTool(document, name, JSON.stringify(args));
+
+	it("insertClip places another asset's footage before the clip it names", () => {
+		const result = run(twoTakes(), "insertClip", { assetId: "asset_2", beforeClipId: "clip_1" });
+		expect(result.ok).toBe(true);
+		const clips = (result.document as AxcutDocument).timeline.clips;
+		const { clipId } = JSON.parse(result.resultJson);
+		expect(clips.map((c) => c.id)).toEqual([clipId, "clip_1"]);
+		expect(clips[0]).toMatchObject({ assetId: "asset_2", sourceStartSec: 0, sourceEndSec: 8 });
+		// Back to back: the clip after it moved along the ruler.
+		expect(clips[1]).toMatchObject({ timelineStartSec: 8, timelineEndSec: 18 });
+	});
+
+	it("insertClip folds footage that continues the clip before it into that clip", () => {
+		const result = run(twoTakes(), "insertClip", {
+			assetId: "asset_1",
+			sourceStartSec: 10,
+			sourceEndSec: 15,
+		});
+		expect(JSON.parse(result.resultJson)).toMatchObject({
+			clipId: null,
+			joinedIntoNeighbour: true,
+		});
+		expect((result.document as AxcutDocument).timeline.clips).toMatchObject([
+			{ id: "clip_1", sourceStartSec: 0, sourceEndSec: 15 },
+		]);
+	});
+
+	it("insertClip refuses what is not footage, and says what to use", () => {
+		expect(run(twoTakes(), "insertClip", { assetId: "audio_1" }).resultJson).toContain("addAudio");
+		const unknown = run(twoTakes(), "insertClip", { assetId: "nope" });
+		expect(unknown.ok).toBe(false);
+		expect(unknown.resultJson).toContain("asset_2 (Take 2)");
+		const nowhere = run(twoTakes(), "insertClip", { assetId: "asset_2", beforeClipId: "clip_x" });
+		expect(nowhere.ok).toBe(false);
+	});
+
+	it("insertClip asks for an end when the asset's length is unknown, and clamps to a known one", () => {
+		const unprobed = run(twoTakes(), "insertClip", { assetId: "asset_3" });
+		expect(unprobed.ok).toBe(false);
+		expect(unprobed.resultJson).toContain("sourceEndSec");
+		expect(run(twoTakes(), "insertClip", { assetId: "asset_3", sourceEndSec: 4 }).ok).toBe(true);
+		const clamped = run(twoTakes(), "insertClip", { assetId: "asset_2", sourceEndSec: 99 });
+		expect(JSON.parse(clamped.resultJson).sourceEndSec).toBe(8);
+		expect(run(twoTakes(), "insertClip", { assetId: "asset_2", sourceStartSec: 9 }).ok).toBe(false);
+	});
+
+	/** An imported image: a video asset whose file is the hold generated from it. */
+	function withStill(): AxcutDocument {
+		const document = twoTakes();
+		return {
+			...document,
+			assets: [
+				...document.assets,
+				{
+					id: "still_1",
+					kind: "video",
+					label: "logo.png",
+					originalPath: "C:/rec/stills/logo_1a2b3c4d_5000.still.mp4",
+					durationSec: 5,
+					video: { codec: "h264", width: 802, height: 602, fps: 30 },
+				} as AxcutDocument["assets"][number],
+			],
+		};
+	}
+
+	it("insertClip shows a still for its whole hold by default", () => {
+		const result = run(withStill(), "insertClip", { assetId: "still_1" });
+		expect(result.ok).toBe(true);
+		expect((result.document as AxcutDocument).timeline.clips.at(-1)).toMatchObject({
+			assetId: "still_1",
+			sourceStartSec: 0,
+			sourceEndSec: 5,
+		});
+	});
+
+	it("setClipRange shortens a still and never takes it past its hold", () => {
+		const placed = run(withStill(), "insertClip", { assetId: "still_1" });
+		const { clipId } = JSON.parse(placed.resultJson);
+		const document = placed.document as AxcutDocument;
+		const shorter = run(document, "setClipRange", { clipId, sourceEndSec: 2 });
+		expect(
+			(shorter.document as AxcutDocument).timeline.clips.find((c) => c.id === clipId),
+		).toMatchObject({ sourceStartSec: 0, sourceEndSec: 2 });
+		// Clamped to the hold, as any video of known length is.
+		const longer = run(shorter.document as AxcutDocument, "setClipRange", {
+			clipId,
+			sourceEndSec: 9,
+		});
+		expect(JSON.parse(longer.resultJson).sourceEndSec).toBe(5);
+		const past = run(document, "setClipRange", { clipId, sourceStartSec: 6, sourceEndSec: 8 });
+		expect(past.ok).toBe(false);
+	});
+
+	it("duplicateClip puts the copy right after the original, with its own copy of the cuts", () => {
+		const result = run(twoTakes(), "duplicateClip", { clipId: "clip_1" });
+		const payload = JSON.parse(result.resultJson);
+		const document = result.document as AxcutDocument;
+		expect(document.timeline.clips.map((c) => c.id)).toEqual(["clip_1", payload.clipId]);
+		expect(payload.copiedTrimIds).toHaveLength(1);
+		expect(document.timeline.trimRanges.map((t) => t.clipId)).toEqual(["clip_1", payload.clipId]);
+		expect(run(twoTakes(), "duplicateClip", { clipId: "clip_x" }).ok).toBe(false);
+	});
+
+	it("duplicateClip names the copy even when the clips before it fold together", () => {
+		// clip_1 and clip_2 already meet, so the pass after the copy makes them one clip and
+		// the copy is no longer at the original's index + 1.
+		const result = run(fixtureDocument(), "duplicateClip", { clipId: "clip_2" });
+		const { clipId } = JSON.parse(result.resultJson);
+		expect(result.ok).toBe(true);
+		expect((result.document as AxcutDocument).timeline.clips.map((c) => c.id)).toEqual([
+			"clip_1",
+			clipId,
+		]);
+	});
+
+	it("setClipRange crops a clip without touching its range, and the snapshot reads it back", () => {
+		const crop = { x: 0.1, y: 0.2, width: 0.5, height: 0.6 };
+		const result = run(twoTakes(), "setClipRange", { clipId: "clip_1", cropRegion: crop });
+		const document = result.document as AxcutDocument;
+		expect(document.timeline.clips[0]).toMatchObject({
+			sourceStartSec: 0,
+			sourceEndSec: 10,
+			cropRegion: crop,
+		});
+		const snapshot = JSON.parse(run(document, "getCurrentDocument", {}).resultJson);
+		expect(snapshot.clips[0].cropRegion).toEqual(crop);
+		// Absent, not null, on a clip that shows the whole frame.
+		const plain = JSON.parse(run(twoTakes(), "getCurrentDocument", {}).resultJson);
+		expect(plain.clips[0]).not.toHaveProperty("cropRegion");
+	});
+
+	it("setClipRange clears a crop with null or with the whole frame", () => {
+		const cropped = run(twoTakes(), "setClipRange", {
+			clipId: "clip_1",
+			cropRegion: { x: 0, y: 0, width: 0.5, height: 0.5 },
+		}).document as AxcutDocument;
+		for (const cropRegion of [null, { x: 0, y: 0, width: 1, height: 1 }]) {
+			const cleared = run(cropped, "setClipRange", { clipId: "clip_1", cropRegion });
+			expect((cleared.document as AxcutDocument).timeline.clips[0].cropRegion).toBeUndefined();
+		}
+	});
+
+	it("setClipRange refuses a crop outside the frame, and a call that changes nothing", () => {
+		const outside = run(twoTakes(), "setClipRange", {
+			clipId: "clip_1",
+			cropRegion: { x: 0.6, y: 0, width: 0.6, height: 1 },
+		});
+		expect(outside.ok).toBe(false);
+		expect(outside.resultJson).toContain("inside the frame");
+		expect(run(twoTakes(), "setClipRange", { clipId: "clip_1" }).ok).toBe(false);
+	});
+
+	it("setClipRange weighs a new range and a new crop together", () => {
+		// clip_2 is moved to meet clip_1 in the media AND given its own crop in one call: the
+		// crop keeps them apart, so neither edit is lost to a fold.
+		const placed = run(twoTakes(), "insertClip", {
+			assetId: "asset_1",
+			sourceStartSec: 12,
+			sourceEndSec: 16,
+		});
+		const { clipId } = JSON.parse(placed.resultJson);
+		const crop = { x: 0, y: 0, width: 0.5, height: 0.5 };
+		const result = run(placed.document as AxcutDocument, "setClipRange", {
+			clipId,
+			sourceStartSec: 10,
+			sourceEndSec: 16,
+			cropRegion: crop,
+		});
+		expect((result.document as AxcutDocument).timeline.clips).toMatchObject([
+			{ id: "clip_1", sourceEndSec: 10 },
+			{ id: clipId, sourceStartSec: 10, sourceEndSec: 16, cropRegion: crop },
+		]);
+	});
+
+	it("setClipRange turns a clip upside down and back, and the snapshot reads it back", () => {
+		const crop = { x: 0.1, y: 0.2, width: 0.5, height: 0.6 };
+		const cropped = run(twoTakes(), "setClipRange", { clipId: "clip_1", cropRegion: crop })
+			.document as AxcutDocument;
+		const turned = run(cropped, "setClipRange", { clipId: "clip_1", rotation: 180 });
+		expect(turned.ok).toBe(true);
+		const document = turned.document as AxcutDocument;
+		// The range, the crop (in the recording's own coordinates) and the cut stay as they were.
+		expect(document.timeline.clips[0]).toMatchObject({
+			sourceStartSec: 0,
+			sourceEndSec: 10,
+			cropRegion: crop,
+			rotation: 180,
+		});
+		expect(document.timeline.trimRanges).toHaveLength(1);
+		expect(JSON.parse(turned.resultJson)).toMatchObject({ rotation: 180, cropRegion: crop });
+		expect(() => documentSchema.parse(document)).not.toThrow();
+		const snapshot = JSON.parse(run(document, "getCurrentDocument", {}).resultJson);
+		expect(snapshot.clips[0].rotation).toBe(180);
+
+		const upright = run(document, "setClipRange", { clipId: "clip_1", rotation: 0 });
+		expect((upright.document as AxcutDocument).timeline.clips[0]).not.toHaveProperty("rotation");
+		const plain = JSON.parse(
+			run(upright.document as AxcutDocument, "getCurrentDocument", {}).resultJson,
+		);
+		expect(plain.clips[0]).not.toHaveProperty("rotation");
+	});
+
+	it("setClipRange turns the clip's zoom focus with its picture", () => {
+		const zoomed = run(twoTakes(), "addZoom", {
+			startSec: 5,
+			endSec: 7,
+			focus: { cx: 0.2, cy: 0.3 },
+		});
+		const turned = run(zoomed.document as AxcutDocument, "setClipRange", {
+			clipId: "clip_1",
+			rotation: 180,
+		});
+		expect((turned.document as AxcutDocument).zoomRanges[0].focus).toEqual({
+			cx: 0.8,
+			cy: 0.7,
+		});
+	});
+
+	it("setClipRange says how the clip ended when turning it folds it into its neighbour", () => {
+		// clip_1 is upside down. A second clip continues its media upright, so the two stay apart
+		// until the second is turned too: then they are one clip again, and it is gone.
+		const turned = run(twoTakes(), "setClipRange", { clipId: "clip_1", rotation: 180 })
+			.document as AxcutDocument;
+		const placed = run(turned, "insertClip", {
+			assetId: "asset_1",
+			sourceStartSec: 10,
+			sourceEndSec: 16,
+		});
+		const { clipId } = JSON.parse(placed.resultJson);
+		expect((placed.document as AxcutDocument).timeline.clips.map((c) => c.id)).toContain(clipId);
+
+		const folded = run(placed.document as AxcutDocument, "setClipRange", { clipId, rotation: 180 });
+		expect(folded.ok).toBe(true);
+		expect((folded.document as AxcutDocument).timeline.clips.map((c) => c.id)).not.toContain(
+			clipId,
+		);
+		expect(JSON.parse(folded.resultJson)).toMatchObject({
+			joinedIntoNeighbour: true,
+			rotation: 180,
+		});
+	});
+
+	it("setClipRange reports the crop a clip folded into its neighbour ended with", () => {
+		const crop = { x: 0.1, y: 0.1, width: 0.5, height: 0.5 };
+		// Both clips framed alike, the first upside down: turning the second joins them.
+		const framed = run(twoTakes(), "setClipRange", {
+			clipId: "clip_1",
+			cropRegion: crop,
+			rotation: 180,
+		}).document as AxcutDocument;
+		const placed = run(framed, "insertClip", {
+			assetId: "asset_1",
+			sourceStartSec: 10,
+			sourceEndSec: 16,
+		});
+		const { clipId } = JSON.parse(placed.resultJson);
+		const cropped = run(placed.document as AxcutDocument, "setClipRange", {
+			clipId,
+			cropRegion: crop,
+		}).document as AxcutDocument;
+		const folded = run(cropped, "setClipRange", { clipId, rotation: 180 });
+		expect(JSON.parse(folded.resultJson)).toMatchObject({
+			joinedIntoNeighbour: true,
+			cropRegion: crop,
+			rotation: 180,
+		});
+	});
+
+	it("setClipRange accepts only the rotations the Edit clip dialog offers", () => {
+		const sideways = run(twoTakes(), "setClipRange", { clipId: "clip_1", rotation: 90 });
+		expect(sideways.ok).toBe(false);
+		expect(sideways.document).toBeUndefined();
+	});
+
+	it("setClipRange moves one edge and keeps the other", () => {
+		const result = run(twoTakes(), "setClipRange", { clipId: "clip_1", sourceEndSec: 6 });
+		expect((result.document as AxcutDocument).timeline.clips[0]).toMatchObject({
+			sourceStartSec: 0,
+			sourceEndSec: 6,
+		});
+	});
+
+	describe("addAutoZooms", () => {
+		const suggestion = {
+			span: { start: 3500, end: 5500 },
+			focus: { cx: 0.4, cy: 0.6 },
+			depth: 3 as const,
+		};
+		const withPlan = (autoZooms: AgentToolOptions["autoZooms"]) =>
+			executeAgentTool(twoTakes(), "addAutoZooms", "{}", { autoZooms });
+
+		it("adds the planned zooms, as the wand does", () => {
+			const result = withPlan({ suggestions: [suggestion], telemetry: { asset_1: "ok" } });
+			expect(result.ok).toBe(true);
+			expect(JSON.parse(result.resultJson)).toMatchObject({
+				added: 1,
+				zooms: [{ startSec: 3.5, endSec: 5.5, focus: { cx: 0.4, cy: 0.6 } }],
+				telemetry: { asset_1: "ok" },
+			});
+			expect((result.document as AxcutDocument).zoomRanges).toMatchObject([
+				{ focusMode: "auto", depth: 3, clipId: "clip_1" },
+			]);
+		});
+
+		it("answers added 0 without writing when no click calls for a zoom", () => {
+			const result = withPlan({ suggestions: [], telemetry: { asset_1: "no-sidecar" } });
+			expect(result.ok).toBe(true);
+			expect(result.document).toBeUndefined();
+			expect(JSON.parse(result.resultJson)).toMatchObject({
+				added: 0,
+				telemetry: { asset_1: "no-sidecar" },
+			});
+		});
+
+		it("refuses, as a limit of its own, when the clicks could not be read", () => {
+			for (const plan of [
+				undefined,
+				{ suggestions: [], telemetry: { asset_1: "unavailable" as const } },
+			]) {
+				const result = withPlan(plan);
+				expect(result.ok).toBe(false);
+				expect(result.resultJson).toContain("could not be read");
+			}
+		});
+	});
+});
+
+describe("shader effects", () => {
+	const CODE = "fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv) * params.level; }";
+	const params = [
+		{ type: "number", name: "level", label: "Level", default: 1, min: 0, max: 2 },
+		{ type: "color", name: "tint", label: "Tint", default: "#000000" },
+	];
+	// Stands in for the compositor's check: refuses `nope`, prices every effect at 4 reads.
+	const checkShaderEffect = (code: string) =>
+		code.includes("nope")
+			? { error: "error: no definition in scope for identifier: `nope`" }
+			: { tier: "light" as const, frameReads: 4, iterations: 0 };
+	const options = { checkShaderEffect };
+	const run = (document: AxcutDocument, name: string, args: unknown) =>
+		executeAgentTool(document, name, JSON.stringify(args), options);
+	const add = (document: AxcutDocument, args: Record<string, unknown> = {}) =>
+		run(document, "addEffect", {
+			startSec: 2,
+			endSec: 6,
+			effect: { name: "Dim", description: "Dims the picture.", code: CODE, params },
+			...args,
+		});
+
+	it("writes the effect and poses it, anchored, with only the values that differ", () => {
+		const added = add(fixtureDocument(), { values: { level: 0.5, tint: "#000000" } });
+		expect(added.ok).toBe(true);
+		const doc = added.document as AxcutDocument;
+		const [effect] = doc.shaderEffects ?? [];
+		const [range] = doc.shaderEffectRanges ?? [];
+		expect(effect).toMatchObject({
+			name: "Dim",
+			contract: 1,
+			origin: "agent",
+			cost: { tier: "light", frameReads: 4 },
+		});
+		expect(range).toMatchObject({
+			effectId: effect.id,
+			startMs: 2000,
+			endMs: 6000,
+			clipId: "clip_1",
+			values: { level: 0.5 },
+			target: "image",
+		});
+		expect(JSON.parse(added.resultJson)).toMatchObject({
+			effectRegionId: range.id,
+			effectId: effect.id,
+			validated: true,
+			cost: { tier: "light", frameReads: 4 },
+		});
+		expect(() => documentSchema.parse(doc)).not.toThrow();
+	});
+
+	it("refuses code that does not compile, with the compiler's error, and changes nothing", () => {
+		const refused = add(fixtureDocument(), {
+			effect: {
+				name: "Broken",
+				description: "",
+				code: "fn effect(uv: vec2<f32>) -> vec4<f32> { return nope; }",
+			},
+		});
+		expect(refused.ok).toBe(false);
+		expect(refused.document).toBeUndefined();
+		expect(JSON.parse(refused.resultJson).error).toMatch(/does not compile[\s\S]*nope/);
+	});
+
+	it("takes either a new effect or one of the project's, not both or neither", () => {
+		const doc = add(fixtureDocument()).document as AxcutDocument;
+		const effectId = doc.shaderEffects?.[0].id;
+		expect(run(doc, "addEffect", { startSec: 8, endSec: 9 }).ok).toBe(false);
+		const reused = run(doc, "addEffect", { startSec: 8, endSec: 9, effectId });
+		expect(reused.ok).toBe(true);
+		expect(reused.document?.shaderEffects).toHaveLength(1);
+		expect(reused.document?.shaderEffectRanges).toHaveLength(2);
+	});
+
+	it("runs one effect at a time, and says to combine looks in one shader", () => {
+		const doc = add(fixtureDocument()).document as AxcutDocument;
+		const blocked = add(doc, { startSec: 4, endSec: 8, target: "text" });
+		expect(blocked.ok).toBe(false);
+		expect(JSON.parse(blocked.resultJson).error).toMatch(
+			/one effect runs at a time[\s\S]*one shader/,
+		);
+		expect(add(doc, { startSec: 6, endSec: 8 }).ok).toBe(true);
+	});
+
+	it("recommends a lighter tier when a heavy effect runs long, and never refuses it", () => {
+		const heavy = {
+			...options,
+			checkShaderEffect: () => ({ tier: "heavy" as const, frameReads: 100 }),
+		};
+		const added = executeAgentTool(
+			fixtureDocument(),
+			"addEffect",
+			JSON.stringify({
+				startSec: 0,
+				endSec: 40,
+				effect: { name: "Blur", description: "", code: CODE, params },
+			}),
+			heavy,
+		);
+		expect(added.ok).toBe(true);
+		expect(JSON.parse(added.resultJson).cost.advice).toMatch(/heavy over 40\.0 s/);
+	});
+
+	it("re-tunes, retargets and moves a region; a value back at its default is dropped", () => {
+		const doc = add(fixtureDocument(), { values: { level: 0.5 } }).document as AxcutDocument;
+		const regionId = doc.shaderEffectRanges?.[0].id;
+		const tuned = run(doc, "setEffect", {
+			effectRegionId: regionId,
+			values: { level: 1, tint: "#ff0000" },
+			target: "both",
+			startSec: 10,
+			endSec: 12,
+		});
+		expect(tuned.ok).toBe(true);
+		expect(tuned.document?.shaderEffectRanges?.[0]).toMatchObject({
+			startMs: 10000,
+			endMs: 12000,
+			target: "both",
+			values: { tint: "#ff0000" },
+		});
+	});
+
+	it("moves only its own pill when a re-tune makes it match the neighbour it touches", () => {
+		const first = add(fixtureDocument(), { values: { level: 0.5 } }).document as AxcutDocument;
+		const effectId = first.shaderEffects?.[0].id;
+		const doc = run(first, "addEffect", { startSec: 6, endSec: 8, effectId })
+			.document as AxcutDocument;
+		const regionId = doc.shaderEffectRanges?.find((r) => r.startMs === 2000)?.id;
+		const moved = run(doc, "setEffect", {
+			effectRegionId: regionId,
+			values: { level: 1 },
+			endSec: 5,
+		});
+		expect(moved.ok).toBe(true);
+		expect(
+			[...(moved.document?.shaderEffectRanges ?? [])]
+				.sort((a, b) => a.startMs - b.startMs)
+				.map((r) => [r.startMs, r.endMs, r.values]),
+		).toEqual([
+			[2000, 5000, {}],
+			[6000, 8000, {}],
+		]);
+	});
+
+	it("refuses to move an effect onto another one", () => {
+		const first = add(fixtureDocument()).document as AxcutDocument;
+		const doc = add(first, { startSec: 8, endSec: 9 }).document as AxcutDocument;
+		const second = doc.shaderEffectRanges?.find((r) => r.startMs === 8000);
+		const moved = run(doc, "setEffect", { effectRegionId: second?.id, startSec: 4 });
+		expect(moved.ok).toBe(false);
+		expect(JSON.parse(moved.resultJson).error).toMatch(/one effect runs at a time/);
+	});
+
+	it("changes the definition for every region, recompiles, and drops a removed parameter's values", () => {
+		const doc = add(fixtureDocument(), { values: { tint: "#ff0000" } }).document as AxcutDocument;
+		const effectId = doc.shaderEffects?.[0].id;
+		const refused = run(doc, "setEffectDefinition", {
+			effectId,
+			code: "fn effect(uv: vec2<f32>) -> vec4<f32> { return nope; }",
+		});
+		expect(refused.ok).toBe(false);
+		const changed = run(doc, "setEffectDefinition", { effectId, params: [params[0]] });
+		expect(changed.ok).toBe(true);
+		expect(changed.document?.shaderEffectRanges?.[0].values).toEqual({});
+		expect(JSON.parse(changed.resultJson)).toMatchObject({ regions: 1, validated: true });
+	});
+
+	it("reads an effect's code by getEffect, and lists effects without it in the snapshot", () => {
+		const doc = add(fixtureDocument()).document as AxcutDocument;
+		const effectId = doc.shaderEffects?.[0].id;
+		const read = JSON.parse(run(doc, "getEffect", { effectId }).resultJson);
+		expect(read).toMatchObject({
+			code: CODE,
+			regions: [{ startSec: 2, endSec: 6, target: "image" }],
+		});
+		const snapshot = JSON.parse(run(doc, "getCurrentDocument", {}).resultJson);
+		expect(snapshot.effects).toEqual([
+			expect.objectContaining({ effectId, name: "Dim", startSec: 2, endSec: 6 }),
+		]);
+		expect(snapshot.effectDefinitions[0]).toMatchObject({ effectId, lines: 1, regions: 1 });
+		expect(snapshot.effectDefinitions[0].code).toBeUndefined();
+		expect(snapshot.timeBaseNote).toMatch(/effects/);
+	});
+
+	it("removes a region by removeModifier, and its definition with the last one", () => {
+		const doc = add(fixtureDocument()).document as AxcutDocument;
+		const removed = run(doc, "removeModifier", { id: doc.shaderEffectRanges?.[0].id });
+		expect(removed.ok).toBe(true);
+		expect(JSON.parse(removed.resultJson).kind).toBe("shaderEffect");
+		expect(removed.document?.shaderEffectRanges).toEqual([]);
+		expect(removed.document?.shaderEffects).toEqual([]);
+	});
+
+	it("says when nothing could check the code", () => {
+		const added = executeAgentTool(
+			fixtureDocument(),
+			"addEffect",
+			JSON.stringify({
+				startSec: 1,
+				endSec: 2,
+				effect: { name: "Dim", description: "", code: CODE, params },
+			}),
+		);
+		expect(JSON.parse(added.resultJson)).toMatchObject({ validated: false, cost: null });
+	});
+
+	describe("animate", () => {
+		const fadeIn = [
+			{ atSec: 1, value: 3 },
+			{ atSec: 0, value: 0, ease: "ease-out" },
+		];
+
+		it("poses keyframes sorted and clamped, and shows them in the snapshot and getEffect", () => {
+			const added = add(fixtureDocument(), { animate: { level: fadeIn } });
+			expect(added.ok).toBe(true);
+			const doc = added.document as AxcutDocument;
+			const stored = [
+				{ atSec: 0, value: 0, ease: "ease-out" },
+				{ atSec: 1, value: 2 },
+			];
+			expect(doc.shaderEffectRanges?.[0].animate).toEqual({ level: stored });
+			expect(() => documentSchema.parse(doc)).not.toThrow();
+			const snapshot = JSON.parse(run(doc, "getCurrentDocument", {}).resultJson);
+			expect(snapshot.effects[0].animate).toEqual({ level: stored });
+			const effectId = doc.shaderEffects?.[0].id;
+			const read = JSON.parse(run(doc, "getEffect", { effectId }).resultJson);
+			expect(read.regions[0].animate).toEqual({ level: stored });
+		});
+
+		it("adds no animate key to a region without keyframes", () => {
+			const doc = add(fixtureDocument(), { animate: { level: [] } }).document as AxcutDocument;
+			expect("animate" in (doc.shaderEffectRanges?.[0] ?? {})).toBe(false);
+			const snapshot = JSON.parse(run(doc, "getCurrentDocument", {}).resultJson);
+			expect("animate" in snapshot.effects[0]).toBe(false);
+		});
+
+		it("refuses an unknown parameter, listing the declared ones, and changes nothing", () => {
+			const refused = add(fixtureDocument(), { animate: { strength: fadeIn } });
+			expect(refused.ok).toBe(false);
+			expect(refused.document).toBeUndefined();
+			expect(JSON.parse(refused.resultJson).error).toMatch(/"strength"[\s\S]*level, tint/);
+		});
+
+		it("refuses a keyframe value of the wrong type, naming the keyframe and the type", () => {
+			const refused = add(fixtureDocument(), {
+				animate: {
+					tint: [
+						{ atSec: 0, value: "#ff0000" },
+						{ atSec: 1, value: 0.5 },
+					],
+				},
+			});
+			expect(refused.ok).toBe(false);
+			expect(JSON.parse(refused.resultJson).error).toMatch(/animate\.tint\[1\][\s\S]*color/);
+		});
+
+		it("replaces a parameter's whole list in setEffect, removes it with an empty one", () => {
+			const doc = add(fixtureDocument(), { animate: { level: fadeIn } }).document as AxcutDocument;
+			const effectRegionId = doc.shaderEffectRanges?.[0].id;
+			const tinted = run(doc, "setEffect", {
+				effectRegionId,
+				animate: { tint: [{ atSec: 0.5, value: "#ffffff", ease: "hold" }] },
+			});
+			expect(tinted.ok).toBe(true);
+			expect(Object.keys(tinted.document?.shaderEffectRanges?.[0].animate ?? {})).toEqual([
+				"level",
+				"tint",
+			]);
+			const replaced = run(tinted.document as AxcutDocument, "setEffect", {
+				effectRegionId,
+				animate: { level: [{ atSec: 2, value: 1 }] },
+			});
+			expect(replaced.document?.shaderEffectRanges?.[0].animate?.level).toEqual([
+				{ atSec: 2, value: 1 },
+			]);
+			const cleared = run(replaced.document as AxcutDocument, "setEffect", {
+				effectRegionId,
+				animate: { level: [], tint: [] },
+			});
+			expect(cleared.ok).toBe(true);
+			expect("animate" in (cleared.document?.shaderEffectRanges?.[0] ?? {})).toBe(false);
+			// A re-tune that does not pass animate keeps the keyframes.
+			const retuned = run(tinted.document as AxcutDocument, "setEffect", {
+				effectRegionId,
+				target: "both",
+			});
+			expect(retuned.document?.shaderEffectRanges?.[0].animate).toEqual(
+				tinted.document?.shaderEffectRanges?.[0].animate,
+			);
+		});
+
+		it("refuses an unknown parameter in setEffect", () => {
+			const doc = add(fixtureDocument()).document as AxcutDocument;
+			const refused = run(doc, "setEffect", {
+				effectRegionId: doc.shaderEffectRanges?.[0].id,
+				animate: { nope: [{ atSec: 0, value: 1 }] },
+			});
+			expect(refused.ok).toBe(false);
+			expect(JSON.parse(refused.resultJson).error).toMatch(/"nope"[\s\S]*level, tint/);
+		});
+
+		it("drops the keyframes of a parameter setEffectDefinition removes or re-types", () => {
+			const doc = add(fixtureDocument(), {
+				animate: {
+					level: [{ atSec: 0, value: 1.5 }],
+					tint: [{ atSec: 0, value: "#ff0000" }],
+				},
+			}).document as AxcutDocument;
+			const effectId = doc.shaderEffects?.[0].id;
+			const changed = run(doc, "setEffectDefinition", {
+				effectId,
+				params: [
+					{ type: "number", name: "level", label: "Level", default: 0.5, min: 0, max: 1 },
+					{ type: "number", name: "tint", label: "Tint", default: 0, min: 0, max: 1 },
+				],
+			});
+			expect(changed.ok).toBe(true);
+			expect(changed.document?.shaderEffectRanges?.[0].animate).toEqual({
+				level: [{ atSec: 0, value: 1 }],
+			});
+			const removed = run(changed.document as AxcutDocument, "setEffectDefinition", {
+				effectId,
+				params: [{ type: "number", name: "tint", label: "Tint", default: 0, min: 0, max: 1 }],
+			});
+			expect("animate" in (removed.document?.shaderEffectRanges?.[0] ?? {})).toBe(false);
+		});
+	});
+});
+
+describe("the executor's view of a check asked beforehand", () => {
+	const source = {
+		code: "fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv); }",
+		params: [{ name: "level", type: "number" as const }],
+		image: false,
+	};
+	const check = { tier: "light" as const, frameReads: 1, iterations: 0 };
+
+	it("is the answer for the same code and layout, and nothing for any other", () => {
+		const lookup = shaderEffectCheckLookup(source, check);
+		expect(lookup(source.code, [{ name: "level", type: "number" }], false)).toBe(check);
+		expect(lookup(`${source.code}\n`, source.params, false)).toBeNull();
+		expect(lookup(source.code, [{ name: "level", type: "color" }], false)).toBeNull();
+		expect(lookup(source.code, [], false)).toBeNull();
+		// With an image the module is another one: `image()` exists only then.
+		expect(lookup(source.code, source.params, true)).toBeNull();
+	});
+
+	it("is asked only by the two tools that compile", () => {
+		const document = fixtureDocument();
+		expect(
+			shaderEffectToCheck(document, "addEffect", { startSec: 0, endSec: 1, effectId: "fx_1" }),
+		).toBeNull();
+		expect(shaderEffectToCheck(document, "addTrim", { startSec: 0, endSec: 1 })).toBeNull();
+		expect(
+			shaderEffectToCheck(document, "addEffect", {
+				startSec: 0,
+				endSec: 1,
+				effect: { name: "A", description: "", code: source.code },
+			}),
+		).toEqual({ code: source.code, params: [], image: false });
+		expect(
+			shaderEffectToCheck(document, "setEffectDefinition", { effectId: "fx_missing", code: "x" }),
+		).toBeNull();
+	});
+});
+
+describe("an effect's image", () => {
+	const LOGO =
+		"fn effect(uv: vec2<f32>) -> vec4<f32> { let i = image(uv); return vec4<f32>(mix(frame(uv).rgb, i.rgb, i.a), 1.0); }";
+	const PLAIN = "fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv); }";
+	const stored = (source: string, name = "0123456789abcdef") => ({
+		source,
+		image: { path: `/recordings/effect-images/${name}.png`, width: 400, height: 100 },
+	});
+	/** The compositor's word, asked for a module with or without `image()`. */
+	const checkedAs = (image: boolean, calls: boolean[] = []) => ({
+		calls,
+		lookup: (_code: string, _params: unknown, withImage: boolean) => {
+			calls.push(withImage);
+			return withImage === image ? { tier: "light" as const, frameReads: 2, iterations: 0 } : null;
+		},
+	});
+	const add = (document: AxcutDocument, effect: Record<string, unknown>, options = {}) =>
+		executeAgentTool(
+			document,
+			"addEffect",
+			JSON.stringify({
+				startSec: 1,
+				endSec: 3,
+				effect: { name: "Logo", description: "", ...effect },
+			}),
+			{ editsAllowed: true, ...options },
+		);
+
+	it("is stored on the definition, checked as a module that has image(), and read back", () => {
+		const check = checkedAs(true);
+		const added = add(
+			fixtureDocument(),
+			{ code: LOGO, image: "/home/me/logo.png" },
+			{ effectImage: stored("/home/me/logo.png"), checkShaderEffect: check.lookup },
+		);
+		expect(added.ok).toBe(true);
+		expect(check.calls).toEqual([true]);
+		const { effectId } = JSON.parse(added.resultJson);
+		const definition = added.document?.shaderEffects?.[0];
+		expect(definition?.image).toEqual(stored("x").image);
+		// The scene the compositor gets names the copy OpenScreen keeps, never the user's file.
+		expect(JSON.stringify(added.document)).not.toContain("/home/me/logo.png");
+
+		const read = executeAgentTool(
+			added.document as AxcutDocument,
+			"getEffect",
+			JSON.stringify({ effectId }),
+		);
+		expect(JSON.parse(read.resultJson).image).toEqual(stored("x").image);
+		const listed = documentSnapshotForModel(added.document as AxcutDocument)
+			.effectDefinitions as Array<{ image?: unknown }>;
+		expect(listed[0].image).toEqual({ width: 400, height: 100 });
+	});
+
+	it("refuses the effect when the file is no image, and where nothing can keep one", () => {
+		const document = fixtureDocument();
+		const noImage = add(
+			document,
+			{ code: LOGO, image: "/home/me/notes.txt" },
+			{
+				effectImage: {
+					source: "/home/me/notes.txt",
+					error: '"/home/me/notes.txt" is not a PNG or a JPEG.',
+				},
+			},
+		);
+		expect(noImage.ok).toBe(false);
+		expect(noImage.resultJson).toContain("NOT placed");
+		expect(noImage.resultJson).toContain("is not a PNG or a JPEG");
+		expect(noImage.document).toBeUndefined();
+
+		const nowhere = add(document, { code: LOGO, image: "/home/me/logo.png" });
+		expect(nowhere.ok).toBe(false);
+		expect(nowhere.resultJson).toContain("cannot give an effect an image");
+		// The answer for another file is not this call's.
+		const other = add(
+			document,
+			{ code: LOGO, image: "/home/me/logo.png" },
+			{ effectImage: stored("/home/me/other.png") },
+		);
+		expect(other.ok).toBe(false);
+	});
+
+	it("is replaced, kept or taken away by setEffectDefinition, and recompiles when it changes", () => {
+		const base = add(
+			fixtureDocument(),
+			{ code: LOGO, image: "/home/me/logo.png" },
+			{ effectImage: stored("/home/me/logo.png") },
+		).document as AxcutDocument;
+		const effectId = base.shaderEffects?.[0].id as string;
+		const set = (args: Record<string, unknown>, options = {}) =>
+			executeAgentTool(base, "setEffectDefinition", JSON.stringify({ effectId, ...args }), {
+				editsAllowed: true,
+				...options,
+			});
+
+		// Nothing said of the image: it stays, and nothing recompiles.
+		const renamed = set({ name: "Brand" });
+		expect(renamed.document?.shaderEffects?.[0].image).toEqual(stored("x").image);
+		expect(JSON.parse(renamed.resultJson)).not.toHaveProperty("validated");
+
+		const swapped = set(
+			{ image: "/home/me/new.png" },
+			{ effectImage: stored("/home/me/new.png", "fedcba9876543210") },
+		);
+		expect(swapped.document?.shaderEffects?.[0].image?.path).toContain("fedcba9876543210");
+		expect(JSON.parse(swapped.resultJson)).toHaveProperty("validated");
+
+		// Taken away with the code that read it: the module without image() is asked about.
+		const without = checkedAs(false);
+		const removed = set({ image: null, code: PLAIN }, { checkShaderEffect: without.lookup });
+		expect(removed.ok).toBe(true);
+		expect(without.calls).toEqual([false]);
+		expect(removed.document?.shaderEffects?.[0].image).toBeUndefined();
+		expect(JSON.stringify(removed.document)).not.toContain("effect-images");
+	});
+
+	it("tells the async wrapper which file to keep, and which module to compile", () => {
+		const document = fixtureDocument();
+		const addArgs = { startSec: 0, endSec: 1, effect: { name: "A", description: "", code: LOGO } };
+		expect(effectImageToStore("addEffect", addArgs)).toBeNull();
+		const withImage = { ...addArgs, effect: { ...addArgs.effect, image: "/a/logo.png" } };
+		expect(effectImageToStore("addEffect", withImage)).toBe("/a/logo.png");
+		expect(shaderEffectToCheck(document, "addEffect", withImage)?.image).toBe(true);
+		expect(effectImageToStore("setEffectDefinition", { effectId: "fx", image: "/a/b.jpg" })).toBe(
+			"/a/b.jpg",
+		);
+		expect(effectImageToStore("setEffectDefinition", { effectId: "fx", image: null })).toBeNull();
+		expect(effectImageToStore("addTrim", { startSec: 0, endSec: 1 })).toBeNull();
 	});
 });

@@ -6,7 +6,17 @@ import {
 	CAPTION_WORDS_PER_LINE_MAX,
 	CAPTION_WORDS_PER_LINE_MIN,
 } from "../../src/lib/ai-edition/captions/wordsPerLine";
-import type { CliExportRequest, CliRecordRequest, CliRequest } from "../../src/lib/cliContracts";
+import {
+	type CliExportRequest,
+	type CliRecordRequest,
+	type CliRequest,
+	isAudioExportFormat,
+} from "../../src/lib/cliContracts";
+import {
+	GIF_SIZE_PRESETS,
+	type GifSizePreset,
+	MP4_FRAME_RATES,
+} from "../../src/lib/exporter/types";
 
 export interface CliInfoCommand {
 	kind: "info";
@@ -22,10 +32,16 @@ export interface CliErrorCommand {
 	message: string;
 }
 
+/** Serve the MCP tools on stdin/stdout, to the agent that started this process. */
+export interface CliMcpCommand {
+	kind: "mcp";
+}
+
 export type CliCommand = (
 	| CliRequest
 	| CliInfoCommand
 	| CliPackCommand
+	| CliMcpCommand
 	| CliHelpCommand
 	| CliErrorCommand
 ) & {
@@ -60,6 +76,7 @@ const SUBCOMMANDS = new Set([
 	"pack",
 	"captions",
 	"info",
+	"mcp",
 	"help",
 	"--help",
 	"-h",
@@ -68,25 +85,31 @@ const SUBCOMMANDS = new Set([
 export const CLI_USAGE = `OpenScreen CLI
 
 Usage:
-  openscreen export <project.openscreen> [options]   Render a project to MP4/GIF
+  openscreen export <project.openscreen> [options]   Render a project to MP4/GIF, or its audio to WAV/M4A
   openscreen record [options]                        Record the screen headlessly
-  openscreen sources [--json] [-o <file>]            List displays, windows and microphones
+  openscreen sources [--json] [-o <file>]            List displays, windows, microphones and cameras
   openscreen pack <project.openscreen> --out <dir>   Copy project + media into one portable folder
-  openscreen captions <project.openscreen>           Add auto-captions (on-device Whisper) to a project
+  openscreen captions <project.openscreen>           Transcribe (on-device Whisper) and turn captions on
                      [--min-words <1-12>] [--max-words <1-12>]
   openscreen info <project.openscreen> [--json]      Inspect a project file
+  openscreen mcp                                     Serve the agent tools over MCP on stdio
   openscreen help                                    Show this help
 
 Export options:
-  -o, --out <path>          Output file (.mp4 or .gif). Default: next to the project file
-  --format <mp4|gif>        Override the format stored in the project
+  -o, --out <path>          Output file (.mp4, .gif, .wav or .m4a). Default: next to the project file
+  --format <mp4|gif|wav|m4a>
+                            Override the format stored in the project. wav and m4a write
+                            the project's audio only, as the MP4 export mixes it
+  --track <audioId>         WAV/M4A only: write this imported audio track alone
   --quality <medium|good|source>
                             MP4 quality (default: from project)
   --codec <h264|hevc>       MP4 video format (default: app setting; h265 is accepted as an
                             alias of hevc). HEVC never falls back to H.264.
+  --fps <24|30|60>          MP4 frame rate (default 60)
   --gif-fps <15|20|25|30>   GIF frame rate (default: from project)
-  --gif-size <medium|large|original>
+  --gif-size <small|medium|large|original>
                             GIF size preset (default: from project)
+  --gif-loop, --no-gif-loop GIF loops forever, or plays once (default: from project)
   --auto-zoom               Add automatic zooms from cursor telemetry (editor's magic wand)
   --audio <file>            Mix a voiceover audio file into the MP4 (mp3/wav/m4a)
   --audio-mode <mix|replace>
@@ -100,6 +123,8 @@ Record options (recording is saved into the app's recordings directory):
   --mic                     Capture the default microphone
   --mic-device <name>       Microphone device name (implies --mic)
   --system-audio            Capture system audio
+  --camera                  Record the default webcam beside the screen
+  --camera-device <name>    Camera device name (implies --camera)
   --cursor <editable-overlay|system>
                             Cursor capture mode (default editable-overlay)
   --duration <seconds>      Stop automatically after this long
@@ -167,6 +192,10 @@ export function parseCliArgs(
 		if (sub === "sources") return parseSources(args.slice(1), cwd);
 		if (sub === "pack") return parsePack(args.slice(1), cwd);
 		if (sub === "captions") return parseCaptions(args.slice(1), cwd);
+		if (sub === "mcp") {
+			if (args.length > 1) throw new Error(`Unexpected argument for mcp: ${args[1]}`);
+			return { kind: "mcp" };
+		}
 		return parseInfo(args.slice(1), cwd);
 	} catch (error) {
 		return { kind: "error", message: error instanceof Error ? error.message : String(error) };
@@ -181,8 +210,10 @@ function parseExport(args: string[], cwd: string): CliCommand {
 		format: null,
 		quality: null,
 		codec: null,
+		mp4FrameRate: 60,
 		gifFrameRate: null,
 		gifSizePreset: null,
+		gifLoop: null,
 		autoZoom: false,
 		audioPath: null,
 		audioMode: "mix",
@@ -201,8 +232,8 @@ function parseExport(args: string[], cwd: string): CliCommand {
 			}
 			case "--format": {
 				const [value, next] = takeValue(args, i, arg);
-				if (value !== "mp4" && value !== "gif") {
-					throw new Error(`--format must be mp4 or gif, got "${value}"`);
+				if (value !== "mp4" && value !== "gif" && !isAudioExportFormat(value)) {
+					throw new Error(`--format must be mp4, gif, wav or m4a, got "${value}"`);
 				}
 				request.format = value;
 				i = next;
@@ -227,6 +258,16 @@ function parseExport(args: string[], cwd: string): CliCommand {
 				i = next;
 				break;
 			}
+			case "--fps": {
+				const [value, next] = takeValue(args, i, arg);
+				const fps = MP4_FRAME_RATES.find((rate) => rate === Number(value));
+				if (fps === undefined) {
+					throw new Error(`--fps must be ${MP4_FRAME_RATES.join(", ")}, got "${value}"`);
+				}
+				request.mp4FrameRate = fps;
+				i = next;
+				break;
+			}
 			case "--gif-fps": {
 				const [value, next] = takeValue(args, i, arg);
 				const fps = Number(value);
@@ -239,10 +280,21 @@ function parseExport(args: string[], cwd: string): CliCommand {
 			}
 			case "--gif-size": {
 				const [value, next] = takeValue(args, i, arg);
-				if (value !== "medium" && value !== "large" && value !== "original") {
-					throw new Error(`--gif-size must be medium, large or original, got "${value}"`);
+				const size = (Object.keys(GIF_SIZE_PRESETS) as GifSizePreset[]).find((s) => s === value);
+				if (size === undefined) {
+					throw new Error(`--gif-size must be small, medium, large or original, got "${value}"`);
 				}
-				request.gifSizePreset = value;
+				request.gifSizePreset = size;
+				i = next;
+				break;
+			}
+			case "--gif-loop":
+			case "--no-gif-loop":
+				request.gifLoop = arg === "--gif-loop";
+				break;
+			case "--track": {
+				const [value, next] = takeValue(args, i, arg);
+				request.audioTrackId = value;
 				i = next;
 				break;
 			}
@@ -289,10 +341,10 @@ function parseExport(args: string[], cwd: string): CliCommand {
 	if (!request.projectPath) throw new Error("export requires a <project.openscreen> path");
 	if (request.outPath) {
 		const ext = path.extname(request.outPath).toLowerCase();
-		if (ext !== ".mp4" && ext !== ".gif") {
-			throw new Error(`--out must end in .mp4 or .gif, got "${request.outPath}"`);
+		const extFormat = ext.slice(1);
+		if (extFormat !== "mp4" && extFormat !== "gif" && !isAudioExportFormat(extFormat)) {
+			throw new Error(`--out must end in .mp4, .gif, .wav or .m4a, got "${request.outPath}"`);
 		}
-		const extFormat = ext === ".gif" ? "gif" : "mp4";
 		if (request.format && request.format !== extFormat) {
 			throw new Error(`--format ${request.format} conflicts with --out extension ${ext}`);
 		}
@@ -304,8 +356,25 @@ function parseExport(args: string[], cwd: string): CliCommand {
 		throw new Error("--codec is only supported for MP4 exports");
 	}
 	// After --out resolves the format, so `--audio … -o out.gif` is caught too.
-	if (request.audioPath && request.format === "gif") {
+	if (request.audioPath && (request.format === "gif" || isAudioExportFormat(request.format))) {
 		throw new Error("--audio is only supported for MP4 exports");
+	}
+	if (request.audioTrackId && !isAudioExportFormat(request.format)) {
+		throw new Error("--track is only supported for audio exports (.wav or .m4a)");
+	}
+	// The MP4 options: a GIF is sized from the source and has its own frame rate.
+	if (request.format !== "mp4" && request.format !== null && request.quality) {
+		throw new Error("--quality is only supported for MP4 exports");
+	}
+	if (request.format === "gif" && args.includes("--fps")) {
+		throw new Error("--fps is only supported for MP4 exports (use --gif-fps)");
+	}
+	// And the GIF options, on an MP4 they would not change.
+	const gifFlag = ["--gif-fps", "--gif-size", "--gif-loop", "--no-gif-loop"].find((flag) =>
+		args.includes(flag),
+	);
+	if (request.format !== "gif" && request.format !== null && gifFlag) {
+		throw new Error(`${gifFlag} is only supported for GIF exports`);
 	}
 	return request;
 }
@@ -318,6 +387,8 @@ function parseRecord(args: string[], cwd: string): CliCommand {
 		mic: false,
 		micDevice: null,
 		systemAudio: false,
+		camera: false,
+		cameraDevice: null,
 		cursorMode: "editable-overlay",
 		durationMs: null,
 		projectOut: null,
@@ -355,6 +426,16 @@ function parseRecord(args: string[], cwd: string): CliCommand {
 			case "--system-audio":
 				request.systemAudio = true;
 				break;
+			case "--camera":
+				request.camera = true;
+				break;
+			case "--camera-device": {
+				const [value, next] = takeValue(args, i, arg);
+				request.camera = true;
+				request.cameraDevice = value;
+				i = next;
+				break;
+			}
 			case "--cursor": {
 				const [value, next] = takeValue(args, i, arg);
 				if (value !== "editable-overlay" && value !== "system") {

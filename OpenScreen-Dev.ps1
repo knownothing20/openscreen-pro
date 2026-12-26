@@ -17,7 +17,8 @@
 param(
     [switch]$Force,
     [switch]$Check,
-    [switch]$BuildOnly
+    [switch]$BuildOnly,
+    [switch]$PreviewProfile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -139,6 +140,10 @@ Write-Host 'Launching...' -ForegroundColor Cyan
 # Same working directory and flags as the desktop shortcut: `electron .` resolves main from
 # package.json, and the GPU flags keep the software path the pixel measurements were taken on.
 $electronArgs = @('.', '--disable-gpu-sandbox', '--disable-gpu-compositing')
+if ($PreviewProfile) {
+    $profilePath = Join-Path $env:LOCALAPPDATA 'OpenScreen-2.5-Preview'
+    $electronArgs += ('"--user-data-dir={0}"' -f $profilePath)
+}
 $previousNodeMode = $env:ELECTRON_RUN_AS_NODE
 try {
     $env:ELECTRON_RUN_AS_NODE = $null

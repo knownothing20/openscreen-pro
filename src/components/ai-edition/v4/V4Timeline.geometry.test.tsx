@@ -2,7 +2,7 @@
 import "@testing-library/jest-dom";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Profiler, type ProfilerOnRenderCallback } from "react";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The regression under test is geometric, so the environment has to have a size:
 // jsdom reports 0 for every box, which would leave `pxPerSec` at 0 (the
@@ -35,9 +35,13 @@ const measureText = vi.fn((text: string) => ({ width: text.length * 6 }));
 import { ShortcutsProvider } from "@/contexts/ShortcutsContext";
 import type { I18nNamespace } from "@/i18n/config";
 import { getAvailableLocales, translate } from "@/i18n/loader";
+import { useProjectStore } from "@/lib/ai-edition/store/projectStore";
 import type { useTimeline } from "@/lib/ai-edition/store/useTimeline";
 import { DEFAULT_SHORTCUTS, formatBinding } from "@/lib/shortcuts";
+import { zoomTransitionMs } from "@/lib/zoomMath/constants";
 import { V4Timeline } from "./V4Timeline";
+
+beforeEach(() => useProjectStore.setState({ currentTimeSec: 0 }));
 
 beforeAll(() => {
 	globalThis.ResizeObserver = class {
@@ -92,10 +96,9 @@ function clip(startSec: number, endSec: number) {
 	};
 }
 
-/** The asset every clip above points at. No `cameraTrack`: this recording has no webcam,
- *  which is what the Full Camera button is gated on. */
+/** The asset every clip above points at. With no camera, only screen-only is available. */
 const NO_CAMERA_ASSET = { id: "a1", label: "rec", durationSec: TOTAL_SEC };
-/** The same recording, with a camera track: the Full Camera button is offered. */
+/** The same recording with a camera track: camera layout presets become available. */
 const CAMERA_ASSET = {
 	...NO_CAMERA_ASSET,
 	cameraTrack: { sourcePath: "/tmp/cam.webm", startMs: 0, offsetMs: 0, visible: true },
@@ -109,6 +112,8 @@ function renderTimeline(
 	assets: Array<Record<string, unknown>> = [NO_CAMERA_ASSET],
 	onRender?: ProfilerOnRenderCallback,
 	overrides: Record<string, unknown> = {},
+	canSeek?: () => boolean,
+	seekEpochRef?: { current: number },
 ) {
 	const tl = {
 		clips,
@@ -119,6 +124,10 @@ function renderTimeline(
 		annotationRegions: [annotation],
 		speedRegions: [],
 		cameraFullscreenRegions: [],
+		shaderEffectRanges: [],
+		shaderEffects: [],
+		layoutSegments: [],
+		hasDoc: true,
 		zoomRegions: [],
 		trimRanges: [],
 		hasEditRegions: true,
@@ -146,36 +155,44 @@ function renderTimeline(
 		clearTimeline: vi.fn(async () => {
 			/* the toolbar only awaits it */
 		}),
+		...overrides,
 	};
 	const setCurrentTime = vi.fn();
-	const timeline = (
+	const onAnnotationRowCountChange = vi.fn();
+	const timeline = (variant: "edit" | "media" = "edit") => (
 		<ShortcutsProvider>
 			<V4Timeline
+				variant={variant}
 				// Only the members the lanes and the clip row read are mocked; the prop
 				// stays typed as the real API rather than widened to `any` (AGENTS.md).
 				tl={tl as unknown as ReturnType<typeof useTimeline>}
 				setCurrentTime={setCurrentTime}
+				canSeek={canSeek}
+				seekEpochRef={seekEpochRef}
 				playing={false}
 				onTogglePlay={vi.fn()}
 				onEditClip={vi.fn()}
 				onAddVoiceover={vi.fn()}
+				onAnnotationRowCountChange={onAnnotationRowCountChange}
 			/>
 		</ShortcutsProvider>
 	);
-	render(
+	const view = render(
 		onRender ? (
 			<Profiler id="timeline" onRender={onRender}>
-				{timeline}
+				{timeline()}
 			</Profiler>
 		) : (
-			timeline
+			timeline()
 		),
 	);
 	return {
+		rerenderVariant: (variant: "edit" | "media") => view.rerender(timeline(variant)),
+		onAnnotationRowCountChange,
 		// A getter: a test that empties `annotationRegions` renders no such pill, and an eager
 		// lookup would throw before its own assertions ran.
 		get pill() {
-			return screen.getByTitle("toolbar.newAnnotation");
+			return screen.getByTitle(/^toolbar\.newAnnotation/);
 		},
 		clipEls: Array.from(document.querySelectorAll<HTMLElement>("[data-clip-id]")),
 		tl,
@@ -207,7 +224,210 @@ function zoomIn(notches: number) {
 	wheelZoomOn(document.querySelector("[class*=tlTracks]") as HTMLElement, notches);
 }
 
+describe("timeline tracks", () => {
+	afterEach(cleanup);
+
+	it("keeps editable key cards in a separate lane alongside ordinary text", () => {
+		const { tl } = renderTimeline(undefined, undefined, undefined, undefined, {
+			annotationRegions: [
+				{
+					id: "key",
+					keyHint: true,
+					startMs: 100,
+					endMs: 1500,
+					type: "text",
+					content: "Ctrl+S",
+					zIndex: 900,
+				},
+				{ id: "caption", startMs: 100, endMs: 1500, type: "text", content: "Save", zIndex: 1 },
+			],
+		});
+		const card = document.querySelector<HTMLElement>(
+			'[data-track-kind="keys"] [data-region-id="key"]',
+		);
+		expect(card).toBeTruthy();
+		expect(
+			document.querySelector('[data-track-kind="annotation"] [data-region-id="caption"]'),
+		).toBeTruthy();
+		if (card) fireEvent.keyDown(card, { key: "Enter" });
+		expect(tl.selectRegion).toHaveBeenCalledWith("annotation", "key", { additive: false });
+	});
+
+	it("shows identical nested annotations on separate rows and selects each independently", () => {
+		const { tl } = renderTimeline(undefined, undefined, undefined, undefined, {
+			annotationRegions: [
+				{ id: "main", startMs: 0, endMs: 67000, type: "text", content: "Same", zIndex: 1 },
+				{ id: "second", startMs: 35000, endMs: 40000, type: "text", content: "Same", zIndex: 1 },
+			],
+		});
+		const pills = [...document.querySelectorAll<HTMLElement>("[data-region-id]")];
+		expect(pills).toHaveLength(2);
+		expect(new Set(pills.map((p) => p.style.top)).size).toBe(2);
+		for (const pill of pills) {
+			fireEvent.keyDown(pill, { key: "Enter" });
+			expect(tl.selectRegion).toHaveBeenLastCalledWith("annotation", pill.dataset.regionId, {
+				additive: false,
+			});
+		}
+	});
+
+	it("reuses a single row for back-to-back annotations and keeps the empty lane free of drag hints", () => {
+		renderTimeline(undefined, undefined, undefined, undefined, {
+			annotationRegions: Array.from({ length: 10 }, (_, i) => ({
+				id: `ann-${i}`,
+				startMs: i * 1000,
+				endMs: (i + 1) * 1000,
+				zIndex: i + 1,
+			})),
+		});
+		const lane = document.querySelector<HTMLElement>(
+			'[data-track-kind="annotation"]',
+		) as HTMLElement;
+		expect(lane.style.height).toBe("24px");
+		expect(lane.title).toBe("");
+		expect(
+			new Set([...lane.querySelectorAll<HTMLElement>("[data-region-id]")].map((p) => p.style.top))
+				.size,
+		).toBe(1);
+		expect(lane.querySelector<HTMLElement>("[data-region-id]")?.title).toContain("tracks.dragHint");
+		cleanup();
+		renderTimeline(undefined, undefined, undefined, undefined, { annotationRegions: [] });
+		expect(document.querySelector<HTMLElement>('[data-track-kind="annotation"]')?.title).toBe("");
+	});
+
+	it("creates a separate live row when a horizontal drag moves into an existing annotation", () => {
+		const { tl, onAnnotationRowCountChange } = renderTimeline(
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				annotationRegions: [
+					{ id: "main", startMs: 0, endMs: 100000, zIndex: 1 },
+					{ id: "second", startMs: 200000, endMs: 300000, zIndex: 1 },
+				],
+			},
+		);
+		expect(onAnnotationRowCountChange).toHaveBeenLastCalledWith(1);
+		const second = document.querySelector<HTMLElement>('[data-region-id="second"]') as HTMLElement;
+		const main = document.querySelector<HTMLElement>('[data-region-id="main"]') as HTMLElement;
+		fireEvent.pointerDown(second, { clientX: 100, clientY: 10 });
+		act(() => {
+			window.dispatchEvent(new MouseEvent("pointermove", { clientX: 10, clientY: 10 }));
+		});
+		expect(onAnnotationRowCountChange).toHaveBeenLastCalledWith(2);
+		expect(second.style.top).not.toBe(main.style.top);
+		expect(
+			document.querySelector<HTMLElement>('[data-track-kind="annotation"]')?.style.height,
+		).toBe("51px");
+		act(() => {
+			window.dispatchEvent(new MouseEvent("pointerup"));
+		});
+		expect(tl.updateAnnotationSpan).toHaveBeenCalledWith("second", 20000, 120000);
+	});
+
+	it("moves annotations vertically between existing layers and creates layers above and below", () => {
+		const { tl } = renderTimeline(undefined, undefined, undefined, undefined, {
+			annotationRegions: [
+				{ id: "low", startMs: 0, endMs: 100000, zIndex: 0 },
+				{ id: "high", startMs: 0, endMs: 100000, zIndex: 4 },
+			],
+		});
+		const low = document.querySelector<HTMLElement>('[data-region-id="low"]') as HTMLElement;
+		expect(low.dataset.trackRow).toBe("1");
+		for (const dy of [-27, -54, 27]) {
+			fireEvent.pointerDown(low, { clientX: 10, clientY: 100 });
+			act(() => {
+				window.dispatchEvent(new MouseEvent("pointermove", { clientX: 10, clientY: 100 + dy }));
+			});
+			act(() => {
+				window.dispatchEvent(new MouseEvent("pointerup"));
+			});
+			expect(tl.updateAnnotationSpan).toHaveBeenLastCalledWith("low", 0, 100000, {
+				row: 1 + dy / 27,
+				direction: dy < 0 ? "up" : "down",
+			});
+		}
+	});
+
+	it("keeps speed regions in a single lane", () => {
+		renderTimeline(undefined, undefined, undefined, undefined, {
+			annotationRegions: [],
+			speedRegions: [
+				{ id: "a", startMs: 0, endMs: 67000, speed: 2 },
+				{ id: "b", startMs: 35000, endMs: 40000, speed: 3 },
+			],
+		});
+		const pills = [
+			...document.querySelectorAll<HTMLElement>('[data-track-kind="speed"] [data-region-id]'),
+		];
+		expect(pills).toHaveLength(2);
+		expect(pills[0].style.top).toBe(pills[1].style.top);
+	});
+});
+
 describe("V4Timeline scrubbing", () => {
+	it("discards a queued scrub after a pause and resume during the drag", () => {
+		const frames = new Map<number, FrameRequestCallback>();
+		let nextFrameId = 1;
+		vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+			const frameId = nextFrameId++;
+			frames.set(frameId, callback);
+			return frameId;
+		});
+		vi.stubGlobal("cancelAnimationFrame", (frameId: number) => frames.delete(frameId));
+		const seekEpochRef = { current: 0 };
+		const { setCurrentTime } = renderTimeline(
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{},
+			undefined,
+			seekEpochRef,
+		);
+		const ruler = document.querySelector<HTMLElement>("[class*=tlRulerRow]");
+		expect(ruler).not.toBeNull();
+		fireEvent.pointerDown(ruler as HTMLElement, { button: 0, clientX: 90 });
+		setCurrentTime.mockClear();
+		fireEvent.pointerMove(window, { clientX: 540 });
+		seekEpochRef.current++;
+		const [[frameId, frame]] = frames;
+		frames.delete(frameId);
+		act(() => frame(0));
+		fireEvent.pointerUp(window);
+		expect(setCurrentTime).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		"tlRulerRow",
+		"tlTracks",
+	])("keeps the playhead fixed on %s while seeking is blocked", (targetClass) => {
+		let allowed = false;
+		const { setCurrentTime, tl } = renderTimeline(
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{},
+			() => allowed,
+		);
+		const target = document.querySelector(`[class*=${targetClass}]`) as HTMLElement;
+		const playhead = document.querySelector<HTMLElement>("[class*=tlPlayhead][style]");
+		expect(playhead).not.toBeNull();
+		const before = playhead?.style.left;
+		fireEvent.pointerDown(target, { button: 0, clientX: 450 });
+		fireEvent.pointerMove(window, { clientX: 540 });
+		fireEvent.pointerUp(window);
+		expect(setCurrentTime).not.toHaveBeenCalled();
+		expect(tl.clearSelection).not.toHaveBeenCalled();
+		expect(playhead?.style.left).toBe(before);
+		allowed = true;
+		fireEvent.pointerDown(target, { button: 0, clientX: 450 });
+		fireEvent.pointerUp(window);
+		expect(setCurrentTime).toHaveBeenCalledWith(900);
+	});
+
 	it("publishes at most one React scrub-state update per animation frame", () => {
 		const frames = new Map<number, FrameRequestCallback>();
 		let nextFrameId = 1;
@@ -320,6 +540,68 @@ describe("V4Timeline lane pills", () => {
 		// was nowhere near, the more so the longer the recording.
 		dragHandle(right, 885.5);
 		expect(tl.updateAnnotationSpan).toHaveBeenLastCalledWith("ann1", 10_000, 1_782_000);
+	});
+
+	// Two regions with nothing to tell them apart, 100–130 s and 130–160 s: one pill over
+	// 50–80 px. An edit must reach the one the user pointed at, or the pill never splits.
+	const MERGED = {
+		annotationRegions: [
+			{ id: "ann1", startMs: 100_000, endMs: 130_000 },
+			{ id: "ann2", startMs: 130_000, endMs: 160_000 },
+		],
+	};
+
+	it("selects the region under the pointer on a pill merged from two (#1017)", () => {
+		const { pill, tl } = renderTimeline(undefined, undefined, undefined, undefined, MERGED);
+		for (const [clientX, id] of [
+			[75, "ann2"],
+			[55, "ann1"],
+		] as const) {
+			fireEvent.pointerDown(pill, { clientX });
+			window.dispatchEvent(new MouseEvent("pointerup", { clientX }));
+			expect(tl.selectRegion).toHaveBeenLastCalledWith("annotation", id, { additive: false });
+		}
+	});
+
+	it("moves a merged pill by the region it was grabbed by, which keeps the selection alive", () => {
+		const { pill, tl } = renderTimeline(undefined, undefined, undefined, undefined, MERGED);
+		fireEvent.pointerDown(pill, { clientX: 75 });
+		window.dispatchEvent(new MouseEvent("pointermove", { clientX: 165 }));
+		window.dispatchEvent(new MouseEvent("pointerup", { clientX: 165 }));
+		expect(tl.updateAnnotationSpan).toHaveBeenCalledWith(
+			"ann2",
+			expect.any(Number),
+			expect.any(Number),
+		);
+	});
+
+	it("draws a merged pill selected whichever of its regions is", () => {
+		const { pill } = renderTimeline(undefined, undefined, undefined, undefined, {
+			...MERGED,
+			selection: { kind: "annotation", id: "ann2" },
+		});
+		expect(pill.className).toContain("lanePillSel");
+	});
+});
+
+describe("V4Timeline effects lane", () => {
+	// CSS modules hash the class to `_tlLane_<hash>` under Vitest.
+	const lanes = () =>
+		Array.from(document.querySelectorAll("div")).filter((el) =>
+			Array.from(el.classList).some((c) => /^_tlLane_/.test(c)),
+		).length;
+
+	it("shows only while the project has an effect, and names the pill after it", () => {
+		renderTimeline();
+		const without = lanes();
+		cleanup();
+
+		renderTimeline(undefined, undefined, undefined, undefined, {
+			shaderEffects: [{ id: "fx_1", name: "Dim" }],
+			shaderEffectRanges: [{ id: "fxr_1", startMs: 20_000, endMs: 21_000, effectId: "fx_1" }],
+		});
+		expect(lanes()).toBe(without + 1);
+		expect(screen.getByTitle("Dim").className).toContain("laneShaderEffect");
 	});
 });
 
@@ -544,7 +826,7 @@ describe("V4Timeline create-from-toolbar", () => {
 		expect(tl.clearTimeline).toHaveBeenCalledTimes(1);
 	});
 
-	it("puts Clear timeline last, behind a divider, after the Add Full Camera button", () => {
+	it("puts Clear timeline last, behind a divider, after the layout button", () => {
 		renderTimeline(undefined, undefined, [CAMERA_ASSET]);
 		const toolbar = toolbarOf();
 		const buttons = Array.from(toolbar.querySelectorAll("button"));
@@ -553,25 +835,86 @@ describe("V4Timeline create-from-toolbar", () => {
 
 		const divider = clear.previousElementSibling;
 		expect(divider?.className).toContain("tlToolSep");
-		expect(divider?.previousElementSibling).toBe(
-			screen.getByLabelText("buttons.addCameraFullscreen"),
-		);
+		expect(divider?.previousElementSibling).toBe(screen.getByLabelText("layouts.changeHere"));
 		expect(dividersIn(toolbar)).toHaveLength(2);
 	});
 
-	// #353. A camera-fullscreen region grows the webcam overlay, so with no webcam on the
-	// timeline it renders nothing in the preview and nothing in the export — the region is
-	// stored and forgotten. `addCameraFullscreen` now refuses to write one; the button says
-	// so before it is clicked instead of looking like it worked. Absent, not greyed out: an
-	// inoperative control is hidden, and a greyed one with no reason is a puzzle.
-	it("shows no Add Full Camera button when no clip on the timeline has a camera", () => {
-		renderTimeline();
-		expect(screen.queryByLabelText("buttons.addCameraFullscreen")).not.toBeInTheDocument();
+	it.each([
+		"media",
+		"no-document",
+		"empty-timeline",
+	] as const)("closes the layout picker and ignores shortcuts while %s, without reopening on return", (condition) => {
+		const { tl, rerenderVariant } = renderTimeline();
+		const clips = tl.clips;
+		const openPicker = () => act(() => window.dispatchEvent(new Event("openscreen:change-layout")));
+		openPicker();
+		expect(screen.getByRole("group", { name: "layouts.title" })).toBeInTheDocument();
+		if (condition === "no-document") tl.hasDoc = false;
+		if (condition === "empty-timeline") tl.clips = [];
+		rerenderVariant(condition === "media" ? "media" : "edit");
+		expect(screen.queryByRole("group", { name: "layouts.title" })).not.toBeInTheDocument();
+		openPicker();
+		tl.hasDoc = true;
+		tl.clips = clips;
+		rerenderVariant("edit");
+		expect(screen.queryByRole("group", { name: "layouts.title" })).not.toBeInTheDocument();
+		openPicker();
+		expect(screen.getByRole("group", { name: "layouts.title" })).toBeInTheDocument();
 	});
 
-	it("shows Add Full Camera as soon as a clip's asset carries one", () => {
-		renderTimeline(undefined, undefined, [CAMERA_ASSET]);
-		expect(screen.getByLabelText("buttons.addCameraFullscreen")).toBeEnabled();
+	it("keeps layout changes available for screen-only footage", () => {
+		renderTimeline();
+		const button = screen.getByRole("button", { name: "layouts.changeHere" });
+		expect(button).toBeEnabled();
+		expect(button).toHaveTextContent("");
+	});
+
+	it("only offers a layout change inside footage and closes its menu at gaps and the final end", () => {
+		renderTimeline([clip(2, 4), clip(8, 12)]);
+		const button = screen.getByRole("button", { name: "layouts.changeHere" });
+		const seek = (currentTimeSec: number) =>
+			act(() => useProjectStore.setState({ currentTimeSec }));
+		const open = () => act(() => window.dispatchEvent(new Event("openscreen:change-layout")));
+		const menu = () => screen.queryByRole("group", { name: "layouts.title" });
+		expect(button).toBeDisabled();
+		open();
+		expect(menu()).not.toBeInTheDocument();
+		seek(2);
+		expect(button).toBeEnabled();
+		fireEvent.click(button);
+		expect(menu()).toBeInTheDocument();
+		seek(3.999);
+		expect(button).toBeEnabled();
+		expect(menu()).toBeInTheDocument();
+		seek(4);
+		expect(button).toBeDisabled();
+		expect(menu()).not.toBeInTheDocument();
+		open();
+		expect(menu()).not.toBeInTheDocument();
+		seek(6);
+		expect(button).toBeDisabled();
+		seek(8);
+		expect(button).toBeEnabled();
+		expect(menu()).not.toBeInTheDocument();
+		open();
+		expect(menu()).toBeInTheDocument();
+		seek(12);
+		expect(button).toBeDisabled();
+		expect(menu()).not.toBeInTheDocument();
+		open();
+		expect(menu()).not.toBeInTheDocument();
+		seek(13);
+		expect(button).toBeDisabled();
+	});
+
+	it("enables layout changes as soon as a clip's asset carries one", () => {
+		renderTimeline(undefined, undefined, [
+			{
+				...NO_CAMERA_ASSET,
+				cameraTrack: { sourcePath: "/tmp/cam.webm", startMs: 0, offsetMs: 0, visible: true },
+			},
+		]);
+		expect(screen.getByRole("button", { name: "layouts.changeHere" })).toBeEnabled();
 	});
 
 	// The disabled button is only half the promise: an empty lane advertises the shortcut
@@ -580,7 +923,7 @@ describe("V4Timeline create-from-toolbar", () => {
 	// instead, so the two surfaces agree about the same project.
 	it("does not advertise the C shortcut on a lane that cannot be filled", () => {
 		renderTimeline();
-		expect(screen.getByText("layout.noWebcam")).toBeInTheDocument();
+		expect(screen.queryByTestId("layout-lane")).not.toBeInTheDocument();
 		expect(screen.queryByText("hints.pressCameraFullscreen")).not.toBeInTheDocument();
 	});
 
@@ -591,12 +934,26 @@ describe("V4Timeline create-from-toolbar", () => {
 				cameraTrack: { sourcePath: "/tmp/cam.webm", startMs: 0, offsetMs: 0, visible: true },
 			},
 		]);
-		expect(screen.getByText("hints.pressCameraFullscreen")).toBeInTheDocument();
+		expect(screen.queryByTestId("layout-lane")).not.toBeInTheDocument();
 		expect(screen.queryByText("layout.noWebcam")).not.toBeInTheDocument();
 	});
 });
 
 describe("V4Timeline clip row", () => {
+	it.each([
+		{ type: "application/x-axcut-asset", accepted: true },
+		{ type: "Files", accepted: false },
+	])("only accepts internal asset drags on an occupied clip ($type)", ({ type, accepted }) => {
+		const { clipEls } = renderTimeline();
+		const enter = Object.assign(new Event("dragenter", { bubbles: true, cancelable: true }), {
+			dataTransfer: { types: [type] },
+		});
+
+		fireEvent(clipEls[0], enter);
+
+		expect(enter.defaultPrevented).toBe(accepted);
+	});
+
 	// Three clips = two junctions. As a flex row with `gap: 6px`, each junction
 	// added 6px while every clip shrank proportionally to pay for it, so a clip's
 	// left edge missed its true start: measured in a browser on this very fixture,
@@ -623,6 +980,21 @@ describe("V4Timeline clip row", () => {
 		zoomIn(40);
 		expect(clipEls.map((el) => el.style.left)).toEqual([startsAt(0), startsAt(600), startsAt(900)]);
 		expect(pill.style.left).toBe(clipEls[1].style.left);
+	});
+
+	it.each([
+		"start",
+		"end",
+	] as const)("keeps narrow clip controls inside the viewport at its %s", (edge) => {
+		const clips =
+			edge === "end"
+				? [clip(0, TOTAL_SEC - 0.1), clip(TOTAL_SEC - 0.1, TOTAL_SEC)]
+				: [clip(0, 0.1), clip(0.1, TOTAL_SEC)];
+		const selected = clips[edge === "end" ? 1 : 0];
+		renderTimeline(clips, undefined, undefined, undefined, { clipSelection: selected.id });
+		const card = document.querySelector(`[data-clip-id="${selected.id}"]`);
+		expect(card).toHaveAttribute("data-controls-side", edge === "end" ? "left" : "right");
+		expect(screen.getByRole("button", { name: "toolbar.deleteClip" })).toBeInTheDocument();
 	});
 
 	it("shows each clip's edited duration on the card", () => {
@@ -722,6 +1094,7 @@ describe("V4Timeline audio lane drag", () => {
 		loop: false,
 		fadeInMs: 0,
 		fadeOutMs: 0,
+		endOverflowMs: undefined as number | undefined,
 		muted: false,
 		label: "vo",
 		origin: "user" as const,
@@ -737,7 +1110,15 @@ describe("V4Timeline audio lane drag", () => {
 		tracks?: Array<ReturnType<typeof makeTrack>>,
 	) {
 		const placeAudioTrack = vi.fn(
-			async (_id: string, _span: { startMs: number; endMs: number; offsetMs?: number }) => {
+			async (
+				_id: string,
+				_span: {
+					startMs: number;
+					endMs: number;
+					offsetMs?: number;
+					mode?: "move" | "resize" | "resize-start" | "slip";
+				},
+			) => {
 				/* the drag only awaits it */
 			},
 		);
@@ -748,6 +1129,10 @@ describe("V4Timeline audio lane drag", () => {
 			annotationRegions: [],
 			speedRegions: [],
 			cameraFullscreenRegions: [],
+			layoutSegments: [],
+			hasDoc: true,
+			shaderEffectRanges: [],
+			shaderEffects: [],
 			zoomRegions: [],
 			trimRanges: [],
 			selection: null,
@@ -874,6 +1259,7 @@ describe("V4Timeline audio lane drag", () => {
 		expect(placeAudioTrack).toHaveBeenCalledTimes(1);
 		const [id, placement] = placeAudioTrack.mock.calls[0];
 		expect(id).toBe("trk1");
+		expect(placement.mode).toBe("move");
 		// The span slides whole: head moves, length is unchanged.
 		expect(placement.startMs / 1000).toBeCloseTo(100 + secForPx(90), 3);
 		expect((placement.endMs - placement.startMs) / 1000).toBeCloseTo(60, 3);
@@ -892,6 +1278,7 @@ describe("V4Timeline audio lane drag", () => {
 		expect(placeAudioTrack).toHaveBeenCalledTimes(1);
 		const [, placement] = placeAudioTrack.mock.calls[0];
 		const movedSec = placement.startMs / 1000 - 100;
+		expect(placement.mode).toBe("resize-start");
 		expect(movedSec).toBeGreaterThan(0);
 		// The head moved and the source in-point advanced by the same amount.
 		expect((placement.offsetMs ?? 0) / 1000).toBeCloseTo(movedSec, 3);
@@ -906,6 +1293,20 @@ describe("V4Timeline audio lane drag", () => {
 		window.dispatchEvent(new MouseEvent("pointerup", { clientX: 90 }));
 		const [, placement] = placeAudioTrack.mock.calls[0];
 		expect(placement.offsetMs).toBe(0);
+	});
+
+	it("bounds a slip by the whole music window, including its clipped tail", () => {
+		const { pill, placeAudioTrack } = renderAudio({ endMs: 110_000, endOverflowMs: 10_000 });
+		fireEvent.pointerDown(pill, { clientX: 0, altKey: true });
+		window.dispatchEvent(new MouseEvent("pointermove", { clientX: 400 }));
+		window.dispatchEvent(new MouseEvent("pointerup", { clientX: 400 }));
+		const [, placement] = placeAudioTrack.mock.calls[0];
+		expect(placement).toMatchObject({
+			mode: "slip",
+			startMs: 100_000,
+			endMs: 110_000,
+			offsetMs: 40_000,
+		});
 	});
 
 	it("caps the out-point at the source length when the track does not loop", () => {
@@ -968,7 +1369,9 @@ describe("V4Timeline empty-lane hints", () => {
 		expect(screen.getByText("Press Z to add zoom")).toBeInTheDocument();
 		expect(screen.getByText("Press T to add trim")).toBeInTheDocument();
 		expect(screen.getByText("Press S to add speed")).toBeInTheDocument();
-		expect(screen.getByText("Press C to add a Full Camera segment")).toBeInTheDocument();
+		expect(
+			screen.getByLabelText(translate("en", "timeline", "layouts.changeHere")),
+		).toBeInTheDocument();
 		expect(screen.getByText("Press M to add audio, V to record a voiceover")).toBeInTheDocument();
 	});
 
@@ -997,7 +1400,9 @@ describe("V4Timeline empty-lane hints", () => {
 		expect(screen.getByText("Press Ctrl + Shift + T to add trim")).toBeInTheDocument();
 		expect(screen.getByText("Press N to add annotation")).toBeInTheDocument();
 		expect(screen.getByText("Press J to add speed")).toBeInTheDocument();
-		expect(screen.getByText("Press K to add a Full Camera segment")).toBeInTheDocument();
+		expect(
+			screen.getByLabelText(translate("en", "timeline", "layouts.changeHere")),
+		).toBeInTheDocument();
 		expect(
 			screen.getByText("Press U to add audio, Alt + R to record a voiceover"),
 		).toBeInTheDocument();
@@ -1037,6 +1442,8 @@ describe("V4Timeline toolbar tooltips", () => {
 	 *  returns the text and the chip of the visible copy. */
 	async function tooltipOn(name: string) {
 		const control = screen.getByLabelText(name);
+		// A keyboard focus: one the mouse gave opens no tooltip.
+		fireEvent.keyDown(window, { key: "Tab" });
 		act(() => control.focus());
 		await screen.findByRole("tooltip");
 		const visible = document.querySelector('[data-slot="tooltip-content"]');
@@ -1056,7 +1463,10 @@ describe("V4Timeline toolbar tooltips", () => {
 			"buttons.addTrim",
 			"buttons.addSpeed",
 			"buttons.addAnnotation",
+			"layouts.changeHere",
 			"buttons.addCameraFullscreen",
+			// Its menu also records a voiceover, but the key, like the lane's "Press M", adds audio.
+			"toolbar.addAudioTooltip",
 		]) {
 			chips[name] = (await tooltipOn(name)).chip;
 			// The name is the string alone: a "(Z)" in it would be a second, stale copy of the key.
@@ -1068,14 +1478,17 @@ describe("V4Timeline toolbar tooltips", () => {
 			"buttons.addSpeed": "S",
 			"buttons.addAnnotation": "A",
 			"buttons.addCameraFullscreen": "C",
+			"layouts.changeHere": null,
+			"toolbar.addAudioTooltip": "M",
 		});
 	});
 
-	// The five creators are remappable, so the chip must follow the saved binding, not the default.
+	// The creators are remappable, so the chip must follow the saved binding, not the default.
 	it("shows the key the user remapped, not the default", async () => {
 		const getShortcuts = vi.fn(async () => ({
 			addZoom: { key: "q" },
 			addTrim: { key: "t", ctrl: true, shift: true },
+			addAudio: { key: "b" },
 		}));
 		(window as unknown as { electronAPI?: unknown }).electronAPI = { getShortcuts };
 		renderTimeline();
@@ -1083,6 +1496,7 @@ describe("V4Timeline toolbar tooltips", () => {
 		await act(() => Promise.resolve());
 		expect((await tooltipOn("buttons.addZoom")).chip).toBe("Q");
 		expect((await tooltipOn("buttons.addTrim")).chip).toBe("Ctrl + Shift + T");
+		expect((await tooltipOn("toolbar.addAudioTooltip")).chip).toBe("B");
 		// Unset actions keep their default.
 		expect((await tooltipOn("buttons.addSpeed")).chip).toBe("S");
 	});
@@ -1115,18 +1529,99 @@ describe("V4Timeline toolbar tooltips", () => {
 		for (const button of buttons) expect(button).not.toHaveAttribute("title");
 	});
 
-	it("names a pill on hover only when it cannot draw its own label", () => {
+	it("shows the annotation drag hint on pills of any width", () => {
 		// A hairline pill draws nothing, so the title is the only place its name is.
 		renderTimeline();
-		const hairline = screen.getByTitle("toolbar.newAnnotation");
+		const hairline = screen.getByTitle(/^toolbar\.newAnnotation/);
 		expect(hairline.textContent).toBe("");
 
-		// One that fills the timeline draws its label, and a title would repeat it.
+		// A wide annotation still teaches vertical dragging on hover.
 		cleanup();
 		renderTimeline(undefined, { id: "ann1", startMs: 0, endMs: TOTAL_SEC * 1000 });
 		const wide = document.querySelector("[class*=lanePill]") as HTMLElement;
 		expect(wide).toHaveTextContent("toolbar.newAnnotation");
-		expect(wide).not.toHaveAttribute("title");
+		expect(wide.title).toContain("tracks.dragHint");
+	});
+});
+
+// A zoom pill shows the hold; its camera moves run outside it (#1028).
+describe("V4Timeline zoom trails", () => {
+	afterEach(() => {
+		i18n.translate = null;
+	});
+
+	const W_SEC = zoomTransitionMs(1.8) / 1000; // ≈ 0.92 s at the default depth
+	const ZOOM = { id: "z1", startMs: 10_000, endMs: 12_000, depth: 3 };
+	const pct = (sec: number) => (sec / TOTAL_SEC) * 100;
+	const trail = (side: "in" | "out" | "pan") =>
+		document.querySelector<HTMLElement>(`[data-zoom-trail="${side}"]`) as HTMLElement;
+
+	function renderZoom(overrides: Record<string, unknown>, clips?: ReturnType<typeof clip>[]) {
+		i18n.translate = (namespace, key, vars) =>
+			translate("en", namespace as I18nNamespace, key, vars);
+		renderTimeline(clips, undefined, [NO_CAMERA_ASSET], undefined, {
+			zoomRegions: [ZOOM],
+			...overrides,
+		});
+	}
+
+	it("hatches the zoom-out a trim at the pill's end removes (issue #1028 repro)", () => {
+		renderZoom({
+			trimRanges: [
+				{ id: "t1", assetId: "a1", clipId: "c@0", startSec: 12, endSec: 14, origin: "user" },
+			],
+		});
+		expect(trail("in")).toHaveAccessibleName("Zoom-in: the view moves in until the zoom starts");
+		expect(trail("in").querySelector("[data-zoom-trail-cut]")).toBeNull();
+		expect(Number.parseFloat(trail("in").style.left)).toBeCloseTo(pct(10 - W_SEC), 6);
+
+		expect(trail("out")).toHaveAccessibleName(
+			`A trim removes ${W_SEC.toFixed(2)} s of the zoom-out. The export jumps at the cut.`,
+		);
+		expect(Number.parseFloat(trail("out").style.left)).toBeCloseTo(pct(12), 6);
+		const cut = trail("out").querySelector<HTMLElement>("[data-zoom-trail-cut]");
+		expect(Number.parseFloat(cut?.style.left ?? "")).toBeCloseTo(0, 6);
+		expect(Number.parseFloat(cut?.style.width ?? "")).toBeCloseTo(100, 6);
+	});
+
+	it("hatches the part of a zoom-out past a clip junction, naming the junction", () => {
+		renderZoom({}, [clip(0, 12.5), clip(12.5, TOTAL_SEC)]);
+		const lost = 12 + W_SEC - 12.5;
+		expect(trail("out")).toHaveAccessibleName(
+			`A clip junction removes ${lost.toFixed(2)} s of the zoom-out. The export jumps at the junction.`,
+		);
+		const cut = trail("out").querySelector<HTMLElement>("[data-zoom-trail-cut]");
+		expect(Number.parseFloat(cut?.style.left ?? "")).toBeCloseTo((0.5 / W_SEC) * 100, 6);
+		expect(Number.parseFloat(cut?.style.width ?? "")).toBeCloseTo((lost / W_SEC) * 100, 6);
+		expect(trail("in").querySelector("[data-zoom-trail-cut]")).toBeNull();
+	});
+
+	it("does not call the end of the timeline a junction", () => {
+		const end = TOTAL_SEC * 1000;
+		renderZoom({ zoomRegions: [{ ...ZOOM, startMs: end - 2000, endMs: end - 500 }] });
+		expect(trail("out")).toHaveAccessibleName(
+			"Zoom-out: the view moves back out after the zoom ends",
+		);
+	});
+
+	it("draws one pan between chained zooms instead of a zoom-out and a zoom-in", () => {
+		renderZoom({ zoomRegions: [ZOOM, { id: "z2", startMs: 12_500, endMs: 14_000, depth: 3 }] });
+		const trails = [...document.querySelectorAll<HTMLElement>("[data-zoom-trail]")];
+		expect(trails.map((el) => el.dataset.zoomTrail)).toEqual(["in", "pan", "out"]);
+		const pan = trail("pan");
+		expect(pan).toHaveAccessibleName("Pan: the view moves straight to the next zoom");
+		expect(Number.parseFloat(pan.style.left)).toBeCloseTo(pct(12), 6);
+		expect(Number.parseFloat(pan.style.width)).toBeCloseTo(pct(1), 6);
+	});
+
+	it("stretches the zoom-out across a speed region, uncut", () => {
+		renderZoom({ speedRegions: [{ id: "s1", startMs: 12_000, endMs: 20_000, speed: 3 }] });
+		expect(Number.parseFloat(trail("out").style.width)).toBeCloseTo(pct(3 * W_SEC), 6);
+		expect(Number.parseFloat(trail("in").style.width)).toBeCloseTo(pct(W_SEC), 6);
+		expect(trail("out")).toHaveAccessibleName(
+			"Zoom-out: the view moves back out after the zoom ends",
+		);
+		expect(trail("out").querySelector("[data-zoom-trail-cut]")).toBeNull();
 	});
 });
 

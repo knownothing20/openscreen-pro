@@ -17,7 +17,7 @@ import {
 	removeClip,
 	setClipSourceRange,
 } from "@/lib/ai-edition/document/timeline";
-import { type AxcutClip, documentSchema } from "@/lib/ai-edition/schema";
+import { type AxcutClip, axcutSchemaVersion, documentSchema } from "@/lib/ai-edition/schema";
 import { anchoredToRawSpanSec } from "@/lib/ai-edition/timeline/timelineMap";
 
 const CAM_TARGET = {
@@ -41,7 +41,7 @@ const TIMING = { leadInSec: 0.5, returnSec: 0.5, easing: "linear" };
 /** clip_a covers timeline 0–10s, clip_b covers 10–20s. */
 function makeDoc(overrides: Record<string, unknown> = {}) {
 	return {
-		schemaVersion: 8,
+		schemaVersion: axcutSchemaVersion,
 		project: {
 			id: "proj",
 			title: "t",

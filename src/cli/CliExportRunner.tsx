@@ -6,32 +6,35 @@
 // builds the clip list + scene JSON and relays progress.
 
 import { useEffect, useRef, useState } from "react";
-import {
-	type EditorProjectData,
-	normalizeProjectEditor,
-	resolveProjectMedia,
-	toFileUrl,
-	validateProjectData,
-} from "@/components/video-editor/projectPersistence";
-import { migrateProjectDataToAxcutDocument } from "@/lib/ai-edition/document/migrate";
+import { toFileUrl } from "@/components/video-editor/projectPersistence";
+import { prepareClickSound } from "@/lib/ai-edition/clickSound";
 import {
 	collectEffectiveClipDims,
 	pickExtremeDims,
 	resolveAspectRatioValue,
 } from "@/lib/ai-edition/document/outputFormat";
-import { applyProbedDuration } from "@/lib/ai-edition/document/timeline";
-import { type AxcutDocument, isAxcutDocumentFile } from "@/lib/ai-edition/schema";
 import { getEditorSettings } from "@/lib/ai-edition/store/editorSettings";
 import {
 	appendAutoZoomSuggestions,
 	collectAutoZoomSuggestionsForDocument,
 } from "@/lib/ai-edition/timeline/apply-auto-zooms";
-import { assetCameraSource } from "@/lib/ai-edition/timeline/camera";
-import { resolveClipSourceEndSec } from "@/lib/ai-edition/timeline/clipDuration";
 import { withShortcutOverlay } from "@/lib/ai-edition/timeline/shortcutOverlayScene";
-import type { CliDoneResult, CliExportRequest } from "@/lib/cliContracts";
+import {
+	audioRenderPath,
+	type CliDoneResult,
+	type CliExportRequest,
+	defaultExportPath,
+	isAudioExportFormat,
+} from "@/lib/cliContracts";
 import { resolveEncoderDevice } from "@/lib/encoderDevices";
 import { GIF_SIZE_PRESETS, type GifSizePreset } from "@/lib/exporter";
+import {
+	AUDIO_RENDER_VIDEO_BITRATE,
+	exportIsSilent,
+	extractAudio,
+	isolateAudioTrack,
+	removeAudioStream,
+} from "@/lib/exporter/audioExport";
 import { calculateMp4ExportSettings } from "@/lib/exporter/mp4ExportSettings";
 import { outputFrameCount } from "@/lib/exporter/outputFrameCount";
 import {
@@ -41,221 +44,67 @@ import {
 	listGpusNative,
 	nativeBridgeClient,
 } from "@/native";
-import type { CompositorClipInput } from "@/native/contracts";
-import { buildSceneDescription, resolveVisibleClips } from "@/native/sceneDescription";
+import { buildNativeClipList, buildSceneDescription } from "@/native/sceneDescription";
+import { exportFileSource, writeExportOutput } from "./exportFiles";
 import { type ExportProject, exportedInputPaths, loadDocumentProject } from "./exportProject";
 import { runTransactionalExport } from "./exportTransaction";
+import { loadCliProject, probeVideoDimensions } from "./loadCliProject";
 
-const MP4_EXPORT_FPS = 60;
-
-function probeVideoDimensions(
-	url: string,
-): Promise<{ width: number; height: number; durationMs: number }> {
-	return new Promise((resolve, reject) => {
-		const video = document.createElement("video");
-		video.preload = "metadata";
-		video.muted = true;
-		const cleanup = () => {
-			clearTimeout(timer);
-			video.removeAttribute("src");
-			video.load();
-		};
-		// A stalled load fires neither event; without a deadline the CLI hangs.
-		const timer = setTimeout(() => {
-			cleanup();
-			reject(new Error(`Timed out reading video metadata: ${url}`));
-		}, 30_000);
-		video.onloadedmetadata = () => {
-			const width = video.videoWidth;
-			const height = video.videoHeight;
-			const durationMs = Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : 0;
-			cleanup();
-			resolve({ width, height, durationMs });
-		};
-		video.onerror = () => {
-			cleanup();
-			reject(new Error(`Failed to load video metadata: ${url}`));
-		};
-		video.src = url;
-	});
-}
-
-function replaceExtension(filePath: string, newExtension: string): string {
-	return filePath.replace(/\.(openscreen|json)$/i, "") + newExtension;
-}
-
-/** Mirrors ExportDialog.buildNativeClipList: trim-narrowed visible clips mapped
- * onto the native multiclip contract. Kept in lock-step with
- * buildSceneDescription so export and scene agree on the clip stream. */
-function buildNativeClipList(axcutDocument: AxcutDocument): CompositorClipInput[] {
-	const assetById = new Map(axcutDocument.assets.map((asset) => [asset.id, asset]));
-	return resolveVisibleClips(axcutDocument).flatMap((clip) => {
-		const asset = assetById.get(clip.assetId);
-		if (!asset?.originalPath) {
-			return [];
-		}
-		const camera = assetCameraSource(asset);
-		const sourceEndSec = resolveClipSourceEndSec(clip, asset);
-		return [
-			{
-				screenPath: asset.originalPath,
-				webcamPath: camera.path,
-				sourceStartSec: clip.sourceStartSec,
-				sourceEndSec,
-				webcamOffsetSec: camera.offsetSec,
-				hasAudio: true,
-			},
-		];
-	});
-}
-
-/** Mirrors ExportDialog.gifOutputDims: cap height at the preset, keep even. */
+/** Mirrors ExportDialog.gifOutputDims: from the "Source" size, cap height at the preset, keep even. */
 function gifOutputDims(
 	preset: GifSizePreset,
-	tierDims: { width: number; height: number } | null,
+	sourceDims: { width: number; height: number } | null,
 ): { width?: number; height?: number } {
-	if (!tierDims) return {};
+	if (!sourceDims) return {};
 	const maxHeight = GIF_SIZE_PRESETS[preset].maxHeight;
-	if (!Number.isFinite(maxHeight) || tierDims.height <= maxHeight) {
-		return { width: tierDims.width, height: tierDims.height };
+	if (!Number.isFinite(maxHeight) || sourceDims.height <= maxHeight) {
+		return { width: sourceDims.width, height: sourceDims.height };
 	}
-	const scale = maxHeight / tierDims.height;
+	const scale = maxHeight / sourceDims.height;
 	const even = (n: number) => Math.max(2, Math.round(n * scale) & ~1);
-	return { width: even(tierDims.width), height: even(tierDims.height) };
+	return { width: even(sourceDims.width), height: even(sourceDims.height) };
 }
 
-/**
- * A legacy v2 project (`{ version, media, editor }`), as written before the editor saved the
- * document itself: migrated to an AxcutDocument, with what the migration cannot know probed.
- */
-async function loadLegacyProject(project: EditorProjectData): Promise<ExportProject> {
-	const media = resolveProjectMedia(project);
-	if (!media) {
-		throw new Error("Project file does not reference any recorded media");
-	}
-	// Prefer the main process's approved session paths: they carry the
-	// packed-project sibling fallback when the stored absolute paths are stale.
-	try {
-		const sessionResult = await window.electronAPI.getCurrentRecordingSession();
-		const session = sessionResult?.session;
-		if (session?.screenVideoPath) {
-			media.screenVideoPath = session.screenVideoPath;
-			if (media.webcamVideoPath && session.webcamVideoPath) {
-				media.webcamVideoPath = session.webcamVideoPath;
-			}
+/** The project to export: by id when the MCP server names one, else the file at its path. */
+async function loadExportProject(request: CliExportRequest): Promise<ExportProject> {
+	if (request.projectId) {
+		const stored = await nativeBridgeClient.aiEdition.get(request.projectId);
+		if (!stored.success || !stored.document) {
+			throw new Error(stored.error ?? `No project has the id "${request.projectId}"`);
 		}
-	} catch {
-		// Fall back to the paths stored in the project file.
+		return loadDocumentProject(stored.document, (videoPath) =>
+			probeVideoDimensions(toFileUrl(videoPath)),
+		);
 	}
-	const editor = normalizeProjectEditor(project.editor ?? {});
-
-	const probed = await probeVideoDimensions(toFileUrl(media.screenVideoPath));
-
-	// Migrate the .openscreen project onto the AxcutDocument the native
-	// compositor consumes. The migration is pure and carries zooms, annotations,
-	// trims and the legacy editor settings; the clip's duration is unknown until
-	// probed, so applyProbedDuration must run or the export is a single frame.
-	let axcutDocument = migrateProjectDataToAxcutDocument({
-		...project,
-		media,
-		editor,
-	});
-	const primaryAssetId = axcutDocument.project.primaryAssetId ?? axcutDocument.assets[0]?.id;
-	if (!primaryAssetId) {
-		throw new Error("Project migration produced no media asset");
-	}
-	if (probed.durationMs > 0) {
-		axcutDocument = applyProbedDuration(axcutDocument, primaryAssetId, probed.durationMs / 1000);
-	}
-	// The screen's dimensions, for the same reason as the camera's below: the pure migration
-	// cannot know them, and the scene's screen box, the output frame and Auto all read them off
-	// `asset.video`. Without them the CLI laid every recording out as 1920x1080 while sizing the
-	// export from the probe, two answers to one question.
-	if (probed.width > 0 && probed.height > 0) {
-		axcutDocument = {
-			...axcutDocument,
-			assets: axcutDocument.assets.map((asset) =>
-				asset.id === primaryAssetId
-					? {
-							...asset,
-							video: {
-								codec: "unknown",
-								fps: 0,
-								...asset.video,
-								width: probed.width,
-								height: probed.height,
-							},
-						}
-					: asset,
-			),
-		};
-	}
-
-	// The camera's dimensions decide the PiP's layout box, and this is the one caller the
-	// document cannot answer for: there is no editor session here to have probed and saved
-	// them, so without this the CLI lays the box out from a hardcoded 4:3 and a 16:9 camera
-	// exports framed differently from the same project opened in the app.
-	//
-	// Failure-tolerant on purpose, unlike the screen probe above which is allowed to reject:
-	// a camera file that has gone missing should cost the export its camera, not the export.
-	if (media.webcamVideoPath) {
-		const camera = await probeVideoDimensions(toFileUrl(media.webcamVideoPath)).catch(() => null);
-		if (camera) {
-			axcutDocument = {
-				...axcutDocument,
-				assets: axcutDocument.assets.map((asset) =>
-					asset.cameraTrack
-						? {
-								...asset,
-								cameraTrack: {
-									...asset.cameraTrack,
-									width: camera.width,
-									height: camera.height,
-								},
-							}
-						: asset,
-				),
-			};
-		}
-	}
-	return {
-		document: axcutDocument,
-		editor,
-		screenVideoPath: media.screenVideoPath,
-		durationMs: probed.durationMs,
-		sourceDims: { width: probed.width, height: probed.height },
-	};
+	return loadCliProject(request.projectPath);
 }
 
 async function runExport(request: CliExportRequest): Promise<CliDoneResult> {
-	const loaded = await nativeBridgeClient.project.loadProjectFileFromPath(request.projectPath);
-	if (!loaded.success || loaded.project === undefined) {
-		throw new Error(loaded.error ?? loaded.message ?? "Failed to load project file");
-	}
-	let project: ExportProject;
-	if (isAxcutDocumentFile(loaded.project)) {
-		project = await loadDocumentProject(loaded.project, (videoPath) =>
-			probeVideoDimensions(toFileUrl(videoPath)),
-		);
-	} else if (validateProjectData(loaded.project)) {
-		project = await loadLegacyProject(loaded.project);
-	} else {
-		throw new Error("Project file is not a valid .openscreen project");
-	}
+	const project = await loadExportProject(request);
 	const { editor } = project;
 	let axcutDocument = project.document;
 
 	const format = request.format ?? editor.exportFormat;
-	if (request.audioPath && format === "gif") {
+	const audioFormat = isAudioExportFormat(format) ? format : null;
+	if (request.audioPath && format !== "mp4") {
 		throw new Error(
-			"--audio is only supported for MP4 exports (this project's stored format is gif; pass --format mp4)",
+			`--audio is only supported for MP4 exports (this export's format is ${format}; pass --format mp4)`,
+		);
+	}
+	if (request.audioTrackId && !audioFormat) {
+		throw new Error("--track is only supported for audio exports (.wav or .m4a)");
+	}
+	if (request.quality && format === "gif") {
+		throw new Error(
+			"--quality is only supported for MP4 exports (this project's stored format is gif; a GIF is sized with --gif-size)",
 		);
 	}
 	const quality = request.quality ?? editor.exportQuality;
 	const gifFrameRate = request.gifFrameRate ?? editor.gifFrameRate;
 	const gifSizePreset = request.gifSizePreset ?? editor.gifSizePreset;
-	const outPath =
-		request.outPath ?? replaceExtension(request.projectPath, format === "gif" ? ".gif" : ".mp4");
+	const gifLoop = request.gifLoop ?? editor.gifLoop;
+	const mp4FrameRate = request.mp4FrameRate;
+	const outPath = request.outPath ?? defaultExportPath(request.projectPath, format);
 	// Use the same per-clip auto-zoom suggestions as the editor, including its default span and
 	// anchoring behavior.
 	if (request.autoZoom) {
@@ -277,30 +126,43 @@ async function runExport(request: CliExportRequest): Promise<CliDoneResult> {
 		axcutDocument,
 		getEditorSettings(axcutDocument).aspectRatio,
 	);
-	const outDims = calculateMp4ExportSettings({
-		quality,
-		sourceWidth: smallestSource.width,
-		sourceHeight: smallestSource.height,
-		aspectRatioValue,
-		frameRate: MP4_EXPORT_FPS,
-	});
+	const dimsFor = (tier: typeof quality) =>
+		calculateMp4ExportSettings({
+			quality: tier,
+			sourceWidth: smallestSource.width,
+			sourceHeight: smallestSource.height,
+			aspectRatioValue,
+			frameRate: mp4FrameRate,
+		});
+	const outDims = dimsFor(quality);
+
+	// One track alone: the export of a project whose only sound is that track.
+	const soloTrack = Boolean(request.audioTrackId);
+	if (request.audioTrackId) axcutDocument = isolateAudioTrack(axcutDocument, request.audioTrackId);
 
 	const builtClips = buildNativeClipList(axcutDocument);
 	if (builtClips.length === 0) {
 		throw new Error("The project's timeline has no visible clips to export");
 	}
-	// Same overlay as the preview, from the same function: a card that shows in the editor and
-	// not in the file (or the reverse) is the bug this indirection exists to prevent.
-	const sceneDesc = await withShortcutOverlay(buildSceneDescription(axcutDocument), axcutDocument);
+	// The scene carries the click hits, whose cues and staged samples are read out of caches a
+	// scene build cannot await — without this a cold CLI export builds its scene from empty
+	// caches and comes out silent. Clicks that will not load must not cost the export.
+	if (!soloTrack) await prepareClickSound(axcutDocument).catch(() => undefined);
+	const built = await withShortcutOverlay(buildSceneDescription(axcutDocument), axcutDocument);
+	// A track alone is heard without the take's sound and the clicks.
+	const sceneDesc = soloTrack ? { ...built, clickSound: undefined } : built;
+	if (soloTrack && sceneDesc.audioTracks.length === 0) {
+		throw new Error(`The audio track "${request.audioTrackId}" plays nowhere in the export`);
+	}
 
 	// The webcam background effect is applied by the compositor from the scene, so the clip
 	// list needs no pre-rendering pass.
-	const clips = builtClips;
+	const clips = soloTrack ? builtClips.map((clip) => ({ ...clip, hasAudio: false })) : builtClips;
 	const sceneJson = JSON.stringify(sceneDesc);
 
 	// Progress: native pushes raw encoded-frame counts; totals and pacing are
 	// computed here, mirroring the ExportDialog.
-	const outFps = format === "gif" ? gifFrameRate : MP4_EXPORT_FPS;
+	const outFps = format === "gif" ? gifFrameRate : mp4FrameRate;
 	// Speed-adjusted, not source seconds — see `outputFrameCount`. Counting raw duration
 	// is what made a 1.25x timeline stop the bar at 80% (OpenScreen#371).
 	const totalFrames = outputFrameCount(clips, sceneDesc.speedRegions, outFps);
@@ -318,11 +180,12 @@ async function runExport(request: CliExportRequest): Promise<CliDoneResult> {
 
 	try {
 		if (format === "gif") {
-			const dims = gifOutputDims(gifSizePreset, outDims);
+			// From the "Source" size as the dialog does, never the MP4 quality tier.
+			const dims = gifOutputDims(gifSizePreset, dimsFor("source"));
 			await exportGifNative(clips, outPath, sceneJson, {
 				...dims,
 				fps: gifFrameRate,
-				loopCount: editor.gifLoop ? 0 : 1,
+				loopCount: gifLoop ? 0 : 1,
 			});
 			return {
 				success: true,
@@ -331,6 +194,31 @@ async function runExport(request: CliExportRequest): Promise<CliDoneResult> {
 				width: dims.width,
 				height: dims.height,
 			};
+		}
+
+		if (audioFormat) {
+			// The audio of the MP4 this project exports to, its picture at a token bitrate: the
+			// picture is thrown away, the frame rate stays the one the audio is laid out on.
+			const renderPath = audioRenderPath(outPath);
+			const dims = dimsFor("medium");
+			await exportMultiNative(
+				clips,
+				renderPath,
+				sceneJson,
+				{
+					width: dims.width,
+					height: dims.height,
+					fps: mp4FrameRate,
+					codec: "h264",
+					bitrate: AUDIO_RENDER_VIDEO_BITRATE,
+				},
+				exportedInputPaths(request, clips),
+			);
+			window.electronAPI.cliProgress({ percentage: 100, phase: "extracting-audio" });
+			await writeExportOutput((target) =>
+				extractAudio(exportFileSource("render"), target, audioFormat),
+			);
+			return { success: true, outputPath: outPath, format };
 		}
 
 		// Everything this run reads, so the native pass can refuse a destination that would
@@ -379,13 +267,15 @@ async function runExport(request: CliExportRequest): Promise<CliDoneResult> {
 						{
 							width: outDims.width,
 							height: outDims.height,
-							fps: MP4_EXPORT_FPS,
+							fps: mp4FrameRate,
 							codec: codec === "hevc" ? "h265" : "h264",
 							bitrate: outDims.bitrate,
 							encoderDevice: choice.device,
 						},
 						[...protectedPaths],
 					);
+					if (!request.audioPath && exportIsSilent(axcutDocument, sceneDesc))
+						await removeAudioStream(stage);
 				},
 				verifyVideo: async (stage, label = "rendered video") => {
 					// Main walks the box tree; the file stays where it is. This replaced a

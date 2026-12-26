@@ -6,6 +6,7 @@ import { installBrowserShims } from "./native/browserShim";
 installBrowserShims();
 
 import { CountdownOverlay } from "./components/launch/CountdownOverlay.tsx";
+import { FloatingCameraPreview } from "./components/launch/FloatingCameraPreview";
 import { LaunchWindow } from "./components/launch/LaunchWindow";
 import { NotesWindow } from "./components/launch/NotesWindow.tsx";
 import { RegionSelector } from "./components/launch/RegionSelector";
@@ -73,7 +74,7 @@ export default function App() {
 
 		// HUD is a fixed-size BrowserWindow; pin the document shell and hide overflow
 		// so the renderer can't introduce scrollbars (see issue #305).
-		if (type === "hud-overlay") {
+		if (type === "hud-overlay" || type === "camera-preview") {
 			document.documentElement.style.height = "100%";
 			document.documentElement.style.overflow = "hidden";
 			document.body.style.height = "100%";
@@ -97,7 +98,13 @@ export default function App() {
 	const content = (() => {
 		switch (windowType) {
 			case "hud-overlay":
-				return <LaunchWindow />;
+				return (
+					<LaunchWindow
+						isCompactHud={new URLSearchParams(window.location.search).get("hudWayland") === "1"}
+					/>
+				);
+			case "camera-preview":
+				return <FloatingCameraPreview />;
 			case "source-selector":
 				return <SourceSelector />;
 			case "region-selector":

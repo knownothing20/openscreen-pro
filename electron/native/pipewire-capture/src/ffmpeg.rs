@@ -10,9 +10,21 @@
 //! Every value here is therefore derived, with the derivation shown, and pinned
 //! by a test at the bottom of the file rather than trusted.
 
-#![allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code)]
+#![allow(
+    non_upper_case_globals,
+    non_camel_case_types,
+    non_snake_case,
+    dead_code,
+    unnecessary_transmutes
+)]
 
 include!(concat!(env!("OUT_DIR"), "/ffmpeg_sys.rs"));
+
+extern "C" {
+    pub fn osc_avformat_pb(context: *mut AVFormatContext) -> *mut *mut AVIOContext;
+    pub fn osc_avformat_stream(context: *mut AVFormatContext, index: u32) -> *mut AVStream;
+    pub fn osc_avformat_nb_streams(context: *mut AVFormatContext) -> u32;
+}
 
 /// `MKTAG(a,b,c,d)` — a FourCC packed little-endian, as libavutil defines it.
 const fn mktag(a: u8, b: u8, c: u8, d: u8) -> i32 {

@@ -5,12 +5,14 @@
 // and verify every derivation branch listed in the spec (background / clips / zoomRegions /
 // crop / settings mapping / output dims).
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+	type CursorTelemetryPoint,
 	DEFAULT_CROP_REGION,
 	getZoomScale,
 	ZOOM_DEPTH_SCALES,
 } from "@/components/video-editor/types";
+import { prepareClickSound } from "@/lib/ai-edition/clickSound";
 import { defaultOpeningSequence } from "@/lib/ai-edition/opening/opening";
 import type {
 	AxcutAsset,
@@ -22,8 +24,10 @@ import { axcutSchemaVersion } from "@/lib/ai-edition/schema";
 import { CURSOR_KIND_IDS, DEFAULT_CURSOR_THEME_ID } from "@/lib/cursor/cursorThemes";
 import { DEVICE_FRAMES } from "@/lib/projectDefaults";
 import { getFocusBoundsForScale } from "@/lib/zoomMath/focusUtils";
+import { nativeBridgeClient } from "./client";
 import {
 	annotationFootageRect,
+	buildNativeClipList,
 	buildSceneDescription,
 	documentHasOpeningSticker,
 	wallpaperAcceptsMotion,
@@ -107,11 +111,54 @@ function makeDoc(
 		cameraMotionRegions: [],
 		screenMotionRegions: [],
 		opening: defaultOpeningSequence(),
+		...(overrides.shaderEffects ? { shaderEffects: overrides.shaderEffects } : {}),
+		...(overrides.shaderEffectRanges ? { shaderEffectRanges: overrides.shaderEffectRanges } : {}),
 		legacyEditor: overrides.legacyEditor ?? null,
 	};
 }
 
+describe("recordingMuted (#1104)", () => {
+	const asset = makeAsset({ id: "a", originalPath: "/a.mp4" });
+	const clip = makeClip({
+		id: "c1",
+		assetId: "a",
+		sourceStartSec: 0,
+		sourceEndSec: 5,
+		timelineStartSec: 0,
+		timelineEndSec: 5,
+	});
+
+	it("leaves the recording's own sound out of the scene and the clip list", () => {
+		const muted = makeDoc({
+			assets: [asset],
+			clips: [clip],
+			legacyEditor: { recordingMuted: true },
+		});
+		expect(buildSceneDescription(muted).clips.map((c) => c.hasAudio)).toEqual([false]);
+		expect(buildNativeClipList(muted).map((c) => c.hasAudio)).toEqual([false]);
+	});
+
+	it("keeps it by default", () => {
+		const doc = makeDoc({ assets: [asset], clips: [clip] });
+		expect(buildSceneDescription(doc).clips.map((c) => c.hasAudio)).toEqual([true]);
+		expect(buildNativeClipList(doc).map((c) => c.hasAudio)).toEqual([true]);
+	});
+});
+
 // --- background ------------------------------------------------------------
+
+describe("camera shadow scene contract", () => {
+	it("serializes independent camera shadow strength for preview and export", () => {
+		for (const strength of [0, 0.3, 0.6, 0.9]) {
+			const scene = buildSceneDescription(
+				makeDoc({ legacyEditor: { webcamShadowIntensity: strength, shadowIntensity: 0.3 } }),
+			);
+			expect(scene.effects.webcamShadow).toBe(strength);
+			expect(scene.effects.shadow).toBe(0.3);
+		}
+		expect(buildSceneDescription(makeDoc()).effects.webcamShadow).toBe(0.6);
+	});
+});
 
 describe("buildSceneDescription.background", () => {
 	it('"#123456" → color', () => {
@@ -329,6 +376,20 @@ describe("buildSceneDescription.webcamEffect", () => {
 			blurIntensity: 0.85,
 			background: { kind: "image", path: "/wallpapers/wallpaper11.jpg" },
 		});
+	});
+
+	it("keeps old webcam defaults and bounds tone independently of background effects", () => {
+		expect(buildSceneDescription(makeDoc({}))).not.toHaveProperty("webcamTone");
+		const scene = buildSceneDescription(
+			makeDoc({
+				legacyEditor: {
+					webcamTone: { fill: 0.4, soften: 5, warmth: -2, saturation: NaN },
+					webcamBackgroundMode: "blur",
+				},
+			}),
+		);
+		expect(scene.webcamTone).toEqual([0.4, 1, -1, 0]);
+		expect(scene.webcamEffect?.mode).toBe("blur");
 	});
 
 	it("parses the custom background the same way the scene wallpaper is parsed", () => {
@@ -955,8 +1016,38 @@ describe("buildSceneDescription.cameraFullscreenRegions", () => {
 		});
 		const { cameraFullscreenRegions } = buildSceneDescription(doc);
 		expect(cameraFullscreenRegions).toEqual([
-			{ startSec: 103, endSec: 105, clipIndex: 0 },
-			{ startSec: 200, endSec: 202, clipIndex: 1 },
+			{ startSec: 103, endSec: 105, clipIndex: 0, continuesAfter: true },
+			{ startSec: 200, endSec: 202, clipIndex: 1, continuesBefore: true },
+		]);
+	});
+
+	it("marks the cut edges of a region a trim splits, so it stays full across the cut", () => {
+		// Region raw [2, 8] over src [0, 10], trim removes [4, 6]. Each piece ramps only at the
+		// region's own edge: lead-in on the first, lead-out on the second, none at the cut.
+		const doc = makeDoc({
+			assets: [makeAsset({ id: "a", originalPath: "/a.mp4" })],
+			clips: [
+				makeClip({
+					id: "c1",
+					assetId: "a",
+					sourceStartSec: 0,
+					sourceEndSec: 10,
+					timelineStartSec: 0,
+					timelineEndSec: 10,
+				}),
+			],
+			timeline: {
+				trimRanges: [
+					{ id: "t1", assetId: "a", startSec: 4, endSec: 6, reason: "", origin: "user" },
+				],
+			},
+			legacyEditor: {
+				cameraFullscreenRegions: [{ id: "cf1", startMs: 2000, endMs: 8000 }],
+			},
+		});
+		expect(buildSceneDescription(doc).cameraFullscreenRegions).toEqual([
+			{ startSec: 2, endSec: 4, clipIndex: 0, continuesAfter: true },
+			{ startSec: 6, endSec: 8, clipIndex: 1, continuesBefore: true },
 		]);
 	});
 
@@ -1295,6 +1386,48 @@ describe("buildSceneDescription.settings mapping", () => {
 		// Omitted, not `false`: scene payloads without the option stay byte-identical.
 		const off = buildSceneDescription(makeDoc({ legacyEditor: {} })).cursor;
 		expect("clickImpact" in off).toBe(false);
+	});
+
+	it("sounds the recorded clicks only while the cursor is shown", async () => {
+		const take = makeAsset({ id: "a1", originalPath: "/rec.mp4", durationSec: 10 });
+		const clips = [
+			makeClip({
+				id: "c1",
+				assetId: "a1",
+				sourceStartSec: 0,
+				timelineStartSec: 0,
+				timelineEndSec: 10,
+			}),
+		];
+		const doc = (cursorShow: boolean) =>
+			makeDoc({ assets: [take], clips, legacyEditor: { cursorShow, cursorClickSound: true } });
+		const click: CursorTelemetryPoint = {
+			timeMs: 2000,
+			cx: 0.5,
+			cy: 0.5,
+			interactionType: "click",
+		};
+		const telemetry = vi
+			.spyOn(nativeBridgeClient.cursor, "getTelemetry")
+			.mockResolvedValue([click]);
+		// The main process stages the two samples; any path stands in for it here.
+		vi.stubGlobal("window", {
+			location: { href: "http://localhost/" },
+			electronAPI: {
+				stageClickSoundHit: async (name: string) => ({ success: true, path: `/sfx/${name}` }),
+			},
+		});
+		vi.stubGlobal("fetch", async () => new Response(new Uint8Array([1])));
+		try {
+			await prepareClickSound(doc(true));
+			// A press and its release.
+			expect(buildSceneDescription(doc(true)).clickSound?.hits).toHaveLength(2);
+			// Its row is hidden with the cursor, like the click impact, so it must not keep sounding.
+			expect(buildSceneDescription(doc(false)).clickSound).toBeUndefined();
+		} finally {
+			telemetry.mockRestore();
+			vi.unstubAllGlobals();
+		}
 	});
 
 	it("carries depth of field: on by default, off when the project turns it off", () => {
@@ -2783,6 +2916,35 @@ describe("buildSceneDescription.audioTracks", () => {
 		expect(entries[1]).toMatchObject({ startSec: 4, trimStartSec: 6, trimEndSec: 10 });
 	});
 
+	it("stops a piece where the next one starts when a speed region sits before the cut", () => {
+		// Issue #1283. A 2x region over raw 0..2 saves 1s, so the piece after the cut lands at
+		// output 3. Played whole at 1x, raw 0..4 ran to output 4: two pieces at once for 1s.
+		const doc = { ...cutDoc([voice]) };
+		doc.legacyEditor = { speedRegions: [{ id: "s", startMs: 0, endMs: 2000, speed: 2 }] };
+		const entries = buildSceneDescription(doc).audioTracks;
+		expect(entries.map((e) => [e.startSec, e.trimStartSec, e.trimEndSec])).toEqual([
+			[0, 0, 3],
+			[3, 6, 10],
+		]);
+	});
+
+	it("applies cuts added after recording to a plain voiceover track", () => {
+		const afterRecording = cutDoc([voice]);
+		const recordedWithoutCuts = {
+			...afterRecording,
+			timeline: { ...afterRecording.timeline, trimRanges: [] },
+		};
+
+		expect(recordedWithoutCuts.audioTracks[0]).not.toHaveProperty("recordingPlaybackMap");
+		expect(buildSceneDescription(recordedWithoutCuts).audioTracks).toMatchObject([
+			{ startSec: 0, trimStartSec: 0, trimEndSec: 10, kind: "voiceover" },
+		]);
+		expect(buildSceneDescription(afterRecording).audioTracks).toMatchObject([
+			{ startSec: 0, trimStartSec: 0, trimEndSec: 4, kind: "voiceover" },
+			{ startSec: 4, trimStartSec: 6, trimEndSec: 10, kind: "voiceover" },
+		]);
+	});
+
 	it("keeps the fades on the take's outer edges across a split", () => {
 		const entries = buildSceneDescription(
 			cutDoc([{ ...voice, fadeInMs: 500, fadeOutMs: 500 }]),
@@ -2820,6 +2982,31 @@ describe("buildSceneDescription.audioTracks", () => {
 				fadeOutSec: 0,
 				kind: "music",
 			},
+		]);
+	});
+
+	it("shifts a bed placed after a cut by the cut's length", () => {
+		const entries = buildSceneDescription(
+			cutDoc([{ ...voice, kind: "music", startMs: 7000, endMs: 10_000 }]),
+		).audioTracks;
+		expect(entries).toMatchObject([{ startSec: 5, trimStartSec: 0, trimEndSec: 3 }]);
+	});
+
+	it("drops the head a cut takes off a bed that starts inside it (#1522)", () => {
+		// Raw 5..10 with 4..6 cut: the bed's first second went with the video, so the file
+		// plays on from 1s at output 4, and raw 6 still hears what it heard before the cut.
+		const bed = { ...voice, kind: "music" as const, startMs: 5000, endMs: 10_000 };
+		expect(buildSceneDescription(cutDoc([bed])).audioTracks).toMatchObject([
+			{ startSec: 4, trimStartSec: 1, trimEndSec: 5 },
+		]);
+		// Looping over a 3s file: the first repeat starts at the same 1s phase.
+		const doc = cutDoc([{ ...bed, loop: true }]);
+		doc.assets = doc.assets.map((a) => (a.id === "aud" ? { ...a, durationSec: 3 } : a));
+		expect(
+			buildSceneDescription(doc).audioTracks.map((e) => [e.startSec, e.trimStartSec, e.trimEndSec]),
+		).toEqual([
+			[4, 1, 3],
+			[6, 0, 2],
 		]);
 	});
 
@@ -2999,6 +3186,52 @@ describe("buildSceneDescription.audioTracks", () => {
 		// Its head still moves onto the compressed clock: raw 4 is 1s into a 2x
 		// stretch that began at raw 2, so output 3.
 		expect(entry.startSec).toBeCloseTo(3, 6);
+	});
+
+	it("plays a bed spanning a slowed clip as one take, on the clock, not on the ruler", () => {
+		// The document stores a track as one fragment per clip it covers, each fragment's offset
+		// advanced by the ruler time before it. Mixed fragment by fragment, the bed under a 0.5x
+		// clip played its 4 ruler seconds of file over 8 output seconds, went silent for the other
+		// 4, then came back 4 seconds behind the music it should have been playing.
+		const screen = makeAsset({ id: "scr", originalPath: "/screen.mp4", durationSec: 20 });
+		const fragment = { ...track, trackId: "trk1", startMs: 0, offsetMs: 0, endMs: 4000 };
+		const doc = makeDoc({
+			assets: [screen, audioAsset],
+			clips: [
+				makeClip({
+					id: "c1",
+					assetId: "scr",
+					sourceStartSec: 0,
+					sourceEndSec: 4,
+					timelineStartSec: 0,
+					timelineEndSec: 4,
+				}),
+				makeClip({
+					id: "c2",
+					assetId: "scr",
+					sourceStartSec: 4,
+					sourceEndSec: 8,
+					timelineStartSec: 4,
+					timelineEndSec: 8,
+				}),
+			],
+			legacyEditor: { speedRegions: [{ id: "s1", startMs: 0, endMs: 4000, speed: 0.5 }] },
+			audioTracks: [
+				{ ...fragment, clipId: "c1", sourceStartSec: 0, sourceEndSec: 4 },
+				{
+					...fragment,
+					id: "trk1-b",
+					clipId: "c2",
+					sourceStartSec: 4,
+					sourceEndSec: 8,
+					startMs: 4000,
+					endMs: 8000,
+					offsetMs: 4000,
+				},
+			],
+		});
+		const entries = buildSceneDescription(doc).audioTracks;
+		expect(entries.map((e) => [e.startSec, e.trimStartSec, e.trimEndSec])).toEqual([[0, 0, 8]]);
 	});
 
 	it("drops a track whose asset has no resolvable path", () => {
@@ -3354,5 +3587,231 @@ describe("buildSceneDescription.openingStickers", () => {
 			),
 		);
 		expect(scene.openingStickers).toEqual([]);
+	});
+});
+// --- shaderEffects -------------------------------------------------------------
+
+describe("buildSceneDescription.shaderEffects", () => {
+	const code = "fn effect(uv: vec2<f32>) -> vec4<f32> { return frame(uv); }";
+	const effect = {
+		id: "fx1",
+		name: "Tint",
+		description: "",
+		contract: 1,
+		code,
+		origin: "agent" as const,
+		params: [
+			{ type: "number" as const, name: "level", label: "", default: 1, min: 0, max: 2 },
+			{ type: "color" as const, name: "tint", label: "", default: "#000000" },
+			{ type: "toggle" as const, name: "on", label: "", default: false },
+		],
+	};
+
+	it("is omitted when there are none", () => {
+		expect(buildSceneDescription(makeDoc()).shaderEffects).toBeUndefined();
+	});
+
+	// A trim inside the region cuts it in two fragments on the source clock, but it stays one
+	// pill: both fragments carry the pill's span on the programme clock, which the trim shortened.
+	it("gives every fragment the whole pill on the programme clock, and every value", () => {
+		const doc = makeDoc({
+			assets: [makeAsset({ id: "a", originalPath: "/a.mp4" })],
+			clips: [
+				makeClip({
+					id: "c1",
+					assetId: "a",
+					sourceStartSec: 0,
+					sourceEndSec: 10,
+					timelineStartSec: 0,
+					timelineEndSec: 10,
+				}),
+			],
+			timeline: {
+				trimRanges: [
+					{ id: "t1", assetId: "a", startSec: 2, endSec: 4, reason: "", origin: "user" },
+				],
+			},
+			shaderEffects: [effect],
+			shaderEffectRanges: [
+				{
+					id: "fxr1",
+					startMs: 1000,
+					endMs: 6000,
+					effectId: "fx1",
+					values: { tint: "#ff0000", on: true },
+					target: "text",
+				},
+			],
+		});
+		const { shaderEffects } = buildSceneDescription(doc);
+		expect(shaderEffects?.map((e) => [e.startSec, e.endSec, e.clipIndex])).toEqual([
+			[1, 2, 0],
+			[4, 6, 1],
+		]);
+		for (const fragment of shaderEffects ?? []) {
+			expect(fragment).toMatchObject({
+				programmeStartSec: 1,
+				programmeEndSec: 4,
+				target: "text",
+				contract: 1,
+				code,
+				params: [
+					{ name: "level", type: "number" },
+					{ name: "tint", type: "color" },
+					{ name: "on", type: "toggle" },
+				],
+				values: { level: 1, tint: [1, 0, 0, 1], on: 1 },
+			});
+		}
+	});
+
+	const oneRegion = (extra: Record<string, unknown>) =>
+		makeDoc({
+			assets: [makeAsset({ id: "a", originalPath: "/a.mp4" })],
+			clips: [
+				makeClip({
+					id: "c1",
+					assetId: "a",
+					sourceStartSec: 0,
+					sourceEndSec: 10,
+					timelineStartSec: 0,
+					timelineEndSec: 10,
+				}),
+			],
+			shaderEffects: [effect],
+			shaderEffectRanges: [
+				{
+					id: "fxr1",
+					startMs: 1000,
+					endMs: 6000,
+					effectId: "fx1",
+					values: { level: 2 },
+					target: "image",
+					...extra,
+				},
+			],
+		});
+
+	// What keeps a project without animation on today's scene, byte for byte: no `animate` key.
+	it("leaves animate out of a fragment that animates nothing", () => {
+		const [fragment] = buildSceneDescription(oneRegion({})).shaderEffects ?? [];
+		expect(fragment).toBeDefined();
+		expect("animate" in fragment).toBe(false);
+		expect(Object.keys(fragment)).toEqual([
+			"startSec",
+			"endSec",
+			"clipIndex",
+			"programmeStartSec",
+			"programmeEndSec",
+			"target",
+			"contract",
+			"code",
+			"params",
+			"values",
+		]);
+	});
+
+	it("names the image an effect reads, and only for an effect that has one", () => {
+		const doc = oneRegion({});
+		const image = {
+			path: "/recordings/effect-images/0123456789abcdef.png",
+			width: 400,
+			height: 100,
+		};
+		const withImage = { ...doc, shaderEffects: [{ ...effect, image }] };
+		const [fragment] = buildSceneDescription(withImage).shaderEffects ?? [];
+		// The file alone: the compositor loads it and tells the shader its size itself.
+		expect(fragment.image).toBe(image.path);
+		expect("image" in (buildSceneDescription(doc).shaderEffects ?? [])[0]).toBe(false);
+	});
+
+	it("carries each animated parameter's keyframes, easings normalised for the compositor", () => {
+		const [fragment] =
+			buildSceneDescription(
+				oneRegion({
+					animate: {
+						level: [
+							{ atSec: 0, value: 0, ease: "ease-out" },
+							{ atSec: 1, value: 2, ease: { spring: { bounce: 0.2 } } },
+							{ atSec: 2, value: 1 },
+						],
+						tint: [{ atSec: 0, value: "#ff0000", ease: "ease-in-out" }],
+						on: [
+							{ atSec: 0, value: false },
+							{ atSec: 1, value: true },
+						],
+					},
+				}),
+			).shaderEffects ?? [];
+		expect(fragment.animate).toEqual({
+			level: [
+				{ atSec: 0, value: 0, bezier: [0, 0, 0.58, 1] },
+				{ atSec: 1, value: 2, spring: 0.2 },
+				{ atSec: 2, value: 1 },
+			],
+			tint: [{ atSec: 0, value: [1, 0, 0, 1], bezier: [0.42, 0, 0.58, 1] }],
+			on: [
+				{ atSec: 0, value: 0, hold: true },
+				{ atSec: 1, value: 1, hold: true },
+			],
+		});
+	});
+
+	it("drops a region whose definition is gone", () => {
+		const doc = makeDoc({
+			shaderEffectRanges: [
+				{
+					id: "fxr1",
+					startMs: 0,
+					endMs: 1000,
+					effectId: "fx_gone",
+					values: {},
+					target: "image",
+				},
+			],
+		});
+		expect(buildSceneDescription(doc).shaderEffects).toBeUndefined();
+	});
+});
+
+// --- rotationByClip ----------------------------------------------------------
+
+describe("buildSceneDescription.rotationByClip", () => {
+	it("emits rotationByClip parallel to cropByClip", () => {
+		const asset = makeAsset({ id: "a", originalPath: "/a.mp4" });
+		const upright = makeClip({
+			id: "c1",
+			assetId: "a",
+			sourceStartSec: 0,
+			sourceEndSec: 4,
+			timelineStartSec: 0,
+			timelineEndSec: 4,
+		});
+		const turned = makeClip({
+			id: "c2",
+			assetId: "a",
+			sourceStartSec: 4,
+			sourceEndSec: 8,
+			timelineStartSec: 4,
+			timelineEndSec: 8,
+			rotation: 180,
+		});
+		const scene = buildSceneDescription(makeDoc({ assets: [asset], clips: [upright, turned] }));
+		expect(scene.rotationByClip).toEqual([0, 180]);
+		expect(scene.rotationByClip).toHaveLength(scene.cropByClip.length);
+	});
+
+	it("emits all zeros when no clip is turned", () => {
+		const asset = makeAsset({ id: "a", originalPath: "/a.mp4" });
+		const clip = makeClip({
+			id: "c1",
+			assetId: "a",
+			sourceStartSec: 0,
+			sourceEndSec: 4,
+			timelineStartSec: 0,
+			timelineEndSec: 4,
+		});
+		const scene = buildSceneDescription(makeDoc({ assets: [asset], clips: [clip] }));
+		expect(scene.rotationByClip).toEqual([0]);
 	});
 });

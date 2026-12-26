@@ -3,12 +3,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useScopedT } from "@/contexts/I18nContext";
 import { mixAudioTracks, nativeMicrophoneGain } from "@/lib/audioMix";
+import { canTurnCameraOn } from "@/lib/cameraAvailability";
 import { clampMarkerToastOpacity, DEFAULT_MARKER_TOAST_OPACITY } from "@/lib/markerToast";
+import { shouldRecordMicrophone } from "@/lib/microphoneAvailability";
 import {
 	type NativeLinuxRecordingRequest,
 	portalOwnsSourceSelection,
 } from "@/lib/nativeLinuxRecording";
 import {
+	type NativeMacPresenterOverlayState,
 	type NativeMacRecordingRequest,
 	parseMacDisplayIdFromSourceId,
 	parseMacWindowIdFromSourceId,
@@ -19,7 +22,6 @@ import {
 } from "@/lib/nativeWindowsRecording";
 import type { CursorCaptureMode, RecordedVideoAssetInput } from "@/lib/recordingSession";
 import { isRegionSourceId, parseRegionSourceId } from "@/lib/regionSource";
-import { requestCameraAccess } from "@/lib/requestCameraAccess";
 import { loadUserPreferences, saveUserPreferences } from "@/lib/userPreferences";
 import { isWindowRegion, parseWindowRegion } from "@/lib/windowRegion";
 import { canRecordMicrophone } from "@/utils/platformUtils";
@@ -28,12 +30,12 @@ import {
 	DEFAULT_WEBCAM_QUALITY,
 	WEBCAM_TARGET_FRAME_RATE,
 	type WebcamQualityId,
-	webcamBitrateForStream,
 	webcamPresetFor,
 	webcamQualityFrom,
 	webcamVideoConstraints,
 } from "./webcamCaptureTarget";
 import { webcamDeviceIdentityFrom } from "./webcamDeviceIdentity";
+import { webcamRecorderOptions as cameraRecorderOptions } from "./webcamRecorderOptions";
 
 // 30 fps is plenty for screen content (video feeds are 30 fps anyway) and halves
 // both the encoder load and the bytes on disk compared with 60 fps.
@@ -103,13 +105,14 @@ const AUDIO_BITRATE_VOICE = 128_000;
 const AUDIO_BITRATE_SYSTEM = 192_000;
 
 type UseScreenRecorderReturn = {
+	webcamPreviewStream: MediaStream | null;
 	recording: boolean;
 	paused: boolean;
 	saving: boolean;
 	elapsedSeconds: number;
 	toggleRecording: () => void;
 	/** Starts recording with no countdown overlay. Used by the headless CLI runner. */
-	startRecordingImmediately: () => Promise<void>;
+	startRecordingImmediately: () => Promise<RecordingStartOutcome>;
 	togglePaused: () => void;
 	canPauseRecording: boolean;
 	restartRecording: () => void;
@@ -140,6 +143,7 @@ type UseScreenRecorderReturn = {
 	setWebcamEnabled: (enabled: boolean) => Promise<boolean>;
 	cursorCaptureMode: CursorCaptureMode;
 	setCursorCaptureMode: (mode: CursorCaptureMode) => void;
+	presenterOverlay: NativeMacPresenterOverlayState | null;
 	softwareEncoderFallbackNoticeVisible: boolean;
 	dismissSoftwareEncoderFallbackNotice: (dontShowAgain?: boolean) => void;
 	recordingPrefsLoaded: boolean;
@@ -179,21 +183,6 @@ type NativeLinuxRecordingHandle = {
 	 */
 	webcamOffsetMs: number | null;
 };
-
-/**
- * Whether the OS lists any camera at all. A Mac with no camera still grants
- * camera access, so the permission check alone lets the toggle report success
- * for a camera that can never open (#967). A failed enumeration answers `true`:
- * not knowing is not "none", and the acquire reports the real failure.
- */
-async function hasCameraDevice(): Promise<boolean> {
-	try {
-		const devices = await navigator.mediaDevices.enumerateDevices();
-		return devices.some((device) => device.kind === "videoinput");
-	} catch {
-		return true;
-	}
-}
 
 /**
  * How far AHEAD of the native screen recording the browser-recorded webcam
@@ -272,6 +261,48 @@ export async function finalizeWebcamAsset(
 	}
 }
 
+async function reportUnfinishedRecording(recordingId: number, cancelled: boolean) {
+	try {
+		await window.electronAPI?.reportRecordingOutcome?.({
+			recordingId,
+			status: cancelled ? "cancelled" : "failed",
+			message: cancelled
+				? "The recording was cancelled or discarded."
+				: "The recording could not be saved and opened. The recording bar says why.",
+		});
+	} catch (error) {
+		console.warn("Failed to report recording outcome:", error);
+	}
+}
+
+/** What became of an immediate start; a failed one flips no state a caller could watch. */
+export type RecordingStartOutcome =
+	| { kind: "started" }
+	| { kind: "cancelled" }
+	| { kind: "failed"; message: string };
+
+/** The user dismissed the system's source picker: the start stops, without an error. */
+class RecordingStartCancelled extends Error {}
+
+/**
+ * Stops a recorder whose take never started and deletes what it streamed to disk.
+ * Every start that fails or is cancelled after the webcam recorder came up goes
+ * through here: left running, it filmed the user after they had declined to share.
+ */
+function discardUnstartedRecorder(handle: RecorderHandle) {
+	try {
+		if (handle.recorder.state !== "inactive") handle.recorder.stop();
+	} catch (stopError) {
+		console.warn("Failed to stop the incomplete recording:", stopError);
+	}
+	void handle.recordedBlobPromise
+		.catch(() => undefined)
+		.then(() => handle.discard())
+		.catch((discardError) =>
+			console.warn("Failed to discard the incomplete recording:", discardError),
+		);
+}
+
 export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn {
 	const autoSave = useRef(false);
 	const invalidatedTake = useRef<number | null>(null);
@@ -289,6 +320,27 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 	 * recording is starting from — the take never begins, with nothing logged.
 	 */
 	const tRef = useRef(t);
+	useEffect(
+		() =>
+			window.electronAPI?.onRecordingAudioHealth?.((code) => {
+				const mic = code.startsWith("audio-mic-");
+				const id = mic ? "audio-mic" : "audio-system";
+				if (code.endsWith("-recovered")) {
+					toast.success(
+						mic ? tRef.current("audioHealth.micBack") : tRef.current("audioHealth.systemBack"),
+						{ id },
+					);
+				} else {
+					const message = !mic
+						? tRef.current("audioHealth.systemQuiet")
+						: code.endsWith("-missing")
+							? tRef.current("audioHealth.micMissing")
+							: tRef.current("audioHealth.micQuiet");
+					toast.warning(message, { id, duration: 8000 });
+				}
+			}),
+		[],
+	);
 	// In an effect, not during render: a render React discards still leaves a ref
 	// written there, and a later recording error would then be worded by a UI that
 	// never reached the screen.
@@ -338,6 +390,10 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 	useEffect(() => {
 		let cancelled = false;
 		let receivedNewerSnapshot = false;
+		let appliedCameraSelection: {
+			deviceId: string | undefined;
+			deviceName: string | undefined;
+		} | null = null;
 		const applyPrefs = (prefs: {
 			micEnabled: boolean;
 			micDeviceId?: string | null;
@@ -363,8 +419,23 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				new URLSearchParams(window.location.search).get("windowType") === "cli-record";
 			if (!isCliRecord) {
 				setWebcamEnabledState(prefs.camEnabled);
-				setWebcamDeviceId(prefs.camDeviceId ?? undefined);
-				setWebcamDeviceName(prefs.camDeviceName ?? undefined);
+				const deviceId = prefs.camDeviceId ?? undefined;
+				const deviceName = prefs.camDeviceName ?? undefined;
+				// The HUD resolves a stored default (null) to a concrete device locally.
+				// An audio-only save republishes that same null: applying it again would
+				// reset the resolved device, stop its stream, and visibly blink the preview.
+				const isHud =
+					new URLSearchParams(window.location.search).get("windowType") === "hud-overlay";
+				if (
+					!isHud ||
+					!appliedCameraSelection ||
+					appliedCameraSelection.deviceId !== deviceId ||
+					appliedCameraSelection.deviceName !== deviceName
+				) {
+					setWebcamDeviceId(deviceId);
+					setWebcamDeviceName(deviceName);
+					appliedCameraSelection = { deviceId, deviceName };
+				}
 			}
 			setWebcamQuality(webcamQualityFrom(prefs.camQuality));
 			setSystemAudioEnabled(prefs.systemAudioEnabled);
@@ -403,11 +474,26 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 	const webcamRecorder = useRef<RecorderHandle | null>(null);
 	const nativeWindowsRecording = useRef<NativeWindowsRecordingHandle | null>(null);
 	const nativeMacRecording = useRef<NativeMacRecordingHandle | null>(null);
+	const startingNativeMacRecordingId = useRef<number | null>(null);
+	const [presenterOverlay, setPresenterOverlay] = useState<NativeMacPresenterOverlayState | null>(
+		null,
+	);
+	useEffect(
+		() =>
+			window.electronAPI?.onNativeMacPresenterOverlayChanged?.((event) => {
+				const id = nativeMacRecording.current?.recordingId ?? startingNativeMacRecordingId.current;
+				if (id !== event.recordingId) return;
+				setPresenterOverlay({ active: event.active, cameraInterrupted: event.cameraInterrupted });
+			}),
+		[],
+	);
 	const nativeLinuxRecording = useRef<NativeLinuxRecordingHandle | null>(null);
 	const stream = useRef<MediaStream | null>(null);
 	const screenStream = useRef<MediaStream | null>(null);
 	const microphoneStream = useRef<MediaStream | null>(null);
 	const webcamStream = useRef<MediaStream | null>(null);
+	const [webcamPreviewGeneration, setWebcamPreviewGeneration] = useState(0);
+	const [webcamPreviewStream, setWebcamPreviewStream] = useState<MediaStream | null>(null);
 	const mixingContext = useRef<AudioContext | null>(null);
 	const recordingId = useRef<number>(0);
 	const accumulatedDurationMs = useRef(0);
@@ -417,6 +503,13 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 	const discardRecordingId = useRef<number | null>(null);
 	const restarting = useRef(false);
 	const countdownRunId = useRef(0);
+	/**
+	 * Held from the press until the countdown shows. Neither `countdownActive` nor
+	 * `recording` is set before then, and on Linux the portal's picker is up for that
+	 * whole wait: a second press raised a second picker, whose prepare threw away the
+	 * grant the user had just given the first (#1340).
+	 */
+	const countdownStarting = useRef<object | null>(null);
 	const cursorAccessibilityWarningShown = useRef(false);
 	const [countdownActive, setCountdownActive] = useState(false);
 	const webcamReady = useRef(false);
@@ -444,10 +537,8 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 	 * three and left the browser pipeline encoding a 2160p camera at the
 	 * monitor's rate, capped well below what the frame needs.
 	 */
-	const webcamRecorderOptions = (stream: MediaStream | null): MediaRecorderOptions => ({
-		mimeType: selectMimeType(),
-		videoBitsPerSecond: webcamBitrateForStream(stream),
-	});
+	const webcamRecorderOptions = (stream: MediaStream | null): MediaRecorderOptions =>
+		cameraRecorderOptions(stream, window.electronAPI.getPlatform());
 
 	const selectMimeType = () => {
 		// H.264 first: hardware-accelerated, so sharp real-time output. AV1/VP9 are
@@ -532,6 +623,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			track.stop();
 		});
 		webcamStream.current = null;
+		setWebcamPreviewStream(null);
 		webcamReady.current = true;
 	}, []);
 
@@ -542,24 +634,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				return true;
 			}
 
-			const accessResult = await requestCameraAccess();
-			if (!accessResult.success) {
-				toast.error(t("recording.failedCameraAccess"));
-				return false;
-			}
-
-			if (!accessResult.granted) {
-				toast.error(t("recording.cameraBlocked"));
-				return false;
-			}
-
-			if (!(await hasCameraDevice())) {
-				toast.error(t("recording.cameraNotFound"));
-				// The toggle stores nothing on failure, so clear an "on" left behind by a
-				// camera that was unplugged while it was in use.
-				void window.electronAPI?.setRecordingPrefs?.({ camEnabled: false }).catch((error) => {
-					console.warn("Failed to persist the camera preference:", error);
-				});
+			if (!(await canTurnCameraOn(t))) {
 				return false;
 			}
 
@@ -569,6 +644,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 		[t],
 	);
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: Cancel must reacquire the released Windows camera even when its settings are unchanged.
 	useEffect(() => {
 		if (!webcamEnabled) return;
 
@@ -596,6 +672,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				stream.getVideoTracks().forEach((track) => {
 					track.onended = () => {
 						webcamStream.current = null;
+						setWebcamPreviewStream(null);
 						if (!restarting.current) {
 							setWebcamEnabledState(false);
 							toast.error(t("recording.cameraDisconnected"));
@@ -603,6 +680,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 					};
 				});
 				webcamStream.current = stream;
+				setWebcamPreviewStream(stream);
 				webcamReady.current = true;
 			} catch (cameraError) {
 				if (isRecoverableWebcamConstraintError(cameraError, webcamDeviceName)) {
@@ -642,9 +720,10 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 					track.stop();
 				});
 				webcamStream.current = null;
+				setWebcamPreviewStream(null);
 			}
 		};
-	}, [webcamEnabled, webcamDeviceId, webcamDeviceName, webcamQuality, t]);
+	}, [webcamEnabled, webcamDeviceId, webcamDeviceName, webcamQuality, webcamPreviewGeneration, t]);
 
 	// What happens once a take is safely on disk. Regular mode opens the editor straight
 	// away; minimal mode asks first with a lightweight native dialog so the heavy editor
@@ -710,6 +789,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				// store-recorded-session finalizes the streams included in a successful
 				// save; the finally block discards everything else.
 				let storeSucceeded = false;
+				let handedOver = false;
 				let webcamIncludedInSave = false;
 				try {
 					const screenBlob = await activeScreenRecorder.recordedBlobPromise;
@@ -785,9 +865,15 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 					}
 
 					await finishRecordingFlow(savedPath);
+					handedOver = true;
 				} catch (error) {
 					console.error("Error saving recording:", error);
 				} finally {
+					if (!handedOver)
+						await reportUnfinishedRecording(
+							activeRecordingId,
+							discardRecordingId.current === activeRecordingId,
+						);
 					// Discard any recorder whose data wasn't part of a successful save (discarded
 					// run, failed save, or a webcam whose disk write failed while the screen still
 					// saved) so no stream or partial file is left open or orphaned.
@@ -831,6 +917,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				segmentStartedAt.current = null;
 			};
 
+			let handedOver = false;
 			try {
 				const result = await window.electronAPI.stopNativeWindowsRecording(discard);
 				if (discard || result.discarded) {
@@ -863,16 +950,14 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				if (result.webcamDropped) {
 					toast.error(tRef.current("recording.cameraCaptureUnavailable"));
 				}
-				let savedPath: string | undefined;
 				if (result.session) {
 					await window.electronAPI.setCurrentRecordingSession(result.session);
-					savedPath = result.session.screenVideoPath;
 				} else if (result.path) {
 					await window.electronAPI.setCurrentVideoPath(result.path);
-					savedPath = result.path;
 				}
 
-				await finishRecordingFlow(savedPath);
+				await finishRecordingFlow(result.session?.screenVideoPath ?? result.path);
+				handedOver = true;
 				return true;
 			} catch (error) {
 				console.error("Error saving native Windows recording:", error);
@@ -882,6 +967,8 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				clearNativeRecordingState();
 				return true;
 			} finally {
+				if (!handedOver)
+					await reportUnfinishedRecording(activeNativeRecording.recordingId, discard);
 				if (discardRecordingId.current === activeNativeRecording.recordingId) {
 					discardRecordingId.current = null;
 				}
@@ -935,6 +1022,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			};
 
 			let webcamSaved = false;
+			let handedOver = false;
 			try {
 				const result = await window.electronAPI.stopNativeMacRecording(discard);
 				const webcamResult = await webcamResultPromise;
@@ -988,6 +1076,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				}
 
 				await finishRecordingFlow(savedPath);
+				handedOver = true;
 				return true;
 			} catch (error) {
 				console.error("Error saving native macOS recording:", error);
@@ -997,6 +1086,8 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				clearNativeRecordingState();
 				return true;
 			} finally {
+				if (!handedOver)
+					await reportUnfinishedRecording(activeNativeRecording.recordingId, discard);
 				// A webcam stream that wasn't folded into a saved session has to be closed
 				// and its partial file removed, or a discarded or failed take orphans a
 				// half-written .webm now that the bytes go to disk as they arrive.
@@ -1056,6 +1147,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			};
 
 			let webcamSaved = false;
+			let handedOver = false;
 			try {
 				const result = await window.electronAPI.stopNativeLinuxRecording(discard);
 				const webcamResult = await webcamResultPromise;
@@ -1079,7 +1171,11 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 						screenVideoPath: result.path,
 						recordingId: activeNativeRecording.recordingId,
 						webcam: webcamResult.asset,
-						cursorCaptureMode,
+						// The mode main stored for the take, not the one asked for: a portal
+						// without EMBEDDED turns "system" into "editable-overlay" (#1357).
+						// This callback is also reached through the first render's
+						// stopRecording closure, so its own cursorCaptureMode is stale.
+						cursorCaptureMode: result.session?.cursorCaptureMode ?? cursorCaptureMode,
 						durationMs: webcamDurationMs,
 						...(typeof activeNativeRecording.webcamOffsetMs === "number"
 							? { webcamOffsetMs: activeNativeRecording.webcamOffsetMs }
@@ -1109,6 +1205,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				}
 
 				await finishRecordingFlow(savedPath);
+				handedOver = true;
 				return true;
 			} catch (error) {
 				console.error("Error saving native Linux recording:", error);
@@ -1118,6 +1215,8 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				clearNativeRecordingState();
 				return true;
 			} finally {
+				if (!handedOver)
+					await reportUnfinishedRecording(activeNativeRecording.recordingId, discard);
 				// A webcam stream that wasn't folded into a saved session has to be closed
 				// and its partial file removed, or a discarded or failed take orphans a
 				// half-written .webm now that the bytes go to disk as they arrive.
@@ -1256,11 +1355,10 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 
 	const safeShowCountdownOverlay = async (value: number, runId: number) => {
 		try {
-			await window.electronAPI.showCountdownOverlay(value, runId);
-			return true;
+			return await window.electronAPI.showCountdownOverlay(value, runId);
 		} catch (error) {
 			console.warn("Failed to show countdown overlay:", error);
-			return false;
+			return null;
 		}
 	};
 
@@ -1303,8 +1401,10 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 
 	const startNativeWindowsRecordingIfAvailable = async (
 		selectedSource: ProcessedDesktopSource,
+		recordMicrophone: boolean,
 		countdownRunToken?: number,
 	) => {
+		let releasedCamera = false;
 		try {
 			const platform = window.electronAPI.getPlatform();
 			if (platform !== "win32") {
@@ -1354,6 +1454,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				// screen video and audio instead of racing a separately-started browser
 				// MediaRecorder against the helper's own process-spawn/WGC-init latency.
 				stopWebcamPreviewStream();
+				releasedCamera = true;
 			}
 			const request: NativeWindowsRecordingRequest = {
 				recordingId: activeRecordingId,
@@ -1375,7 +1476,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 						enabled: systemAudioEnabled,
 					},
 					microphone: {
-						enabled: microphoneEnabled,
+						enabled: recordMicrophone,
 						deviceId: microphoneDeviceId,
 						deviceName: microphoneDeviceName,
 						// Boosted only when the mic has to sit over system audio.
@@ -1443,14 +1544,19 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			return true;
 		} catch (error) {
 			console.error("Native Windows capture failed:", error);
+			// The main process answers only once the failed helper is gone, so the camera is free.
+			if (releasedCamera) setWebcamPreviewGeneration((generation) => generation + 1);
 			throw error;
 		}
 	};
 
 	const startNativeMacRecordingIfAvailable = async (
 		selectedSource: ProcessedDesktopSource,
+		recordMicrophone: boolean,
 		countdownRunToken?: number,
 	) => {
+		// Out here so the `finally` sees it: a recorder not handed over to a take is discarded.
+		let nativeWebcamRecorder: RecorderHandle | null = null;
 		try {
 			const platform = window.electronAPI.getPlatform();
 			if (platform !== "darwin") {
@@ -1475,11 +1581,12 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			}
 
 			const activeRecordingId = Date.now();
+			startingNativeMacRecordingId.current = activeRecordingId;
+			setPresenterOverlay(null);
 			const sourceType = selectedSource.id.startsWith("window:") ? "window" : "display";
 			const displayId =
 				Number(selectedSource.display_id) || parseMacDisplayIdFromSourceId(selectedSource.id);
 			const windowId = parseMacWindowIdFromSourceId(selectedSource.id);
-			let nativeWebcamRecorder: RecorderHandle | null = null;
 			// createRecorderHandle() calls MediaRecorder.start() synchronously, so the
 			// webcam clip's first frame is captured right now -- before the native
 			// ScreenCaptureKit helper below has even been spawned. Stamp that instant
@@ -1547,7 +1654,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 						enabled: systemAudioEnabled,
 					},
 					microphone: {
-						enabled: microphoneEnabled,
+						enabled: recordMicrophone,
 						deviceId: microphoneDeviceId,
 						deviceName: microphoneDeviceName,
 						// Boosted only over system audio, like the Windows request above.
@@ -1555,7 +1662,9 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 					},
 				},
 				webcam: {
-					enabled: webcamEnabled,
+					// Report an independent camera only when its recorder actually started.
+					// The UI toggle can remain on after camera startup fails or is unavailable.
+					enabled: Boolean(nativeWebcamRecorder),
 					// Same pairing rule as the Windows path; here the stream is still
 					// open, so the identity can be read at the point of use.
 					...readWebcamDeviceIdentity(),
@@ -1576,13 +1685,22 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			}
 			if (!isCountdownRunActive(countdownRunToken)) {
 				await window.electronAPI.stopNativeMacRecording(true);
+				// The main process already counted this take as started.
+				await reportUnfinishedRecording(result.recordingId, true);
 				return true;
+			}
+			if (result.presenterOverlay) {
+				// A live transition received while start was pending is newer than this snapshot.
+				setPresenterOverlay((current) => current ?? result.presenterOverlay ?? null);
 			}
 			if (result.microphoneDefaulted) {
 				toast.error(t("recording.microphoneDefaulted"));
 			}
 			if (result.microphoneUnavailable) {
 				toast.error(t("recording.microphoneUnavailable"));
+			}
+			if (result.microphoneNotFound) {
+				toast.error(t("rec.noMicrophoneFound"));
 			}
 
 			// The IPC call above only resolves once the helper's stdout confirms its
@@ -1602,16 +1720,23 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				),
 			};
 			webcamRecorder.current = nativeWebcamRecorder;
+			nativeWebcamRecorder = null;
 			accumulatedDurationMs.current = 0;
-			segmentStartedAt.current = Date.now();
+			// From the file's first frame, not from this reply, so the timer reads what the
+			// file holds however late the reply arrives (#901).
+			segmentStartedAt.current = result.startedAtMs ?? Date.now();
 			allowAutoFinalize.current = true;
 			setRecording(true);
 			setPaused(false);
 			setElapsedSeconds(0);
 			return true;
 		} catch (error) {
+			setPresenterOverlay(null);
 			console.error("Native macOS capture failed:", error);
 			throw error;
+		} finally {
+			startingNativeMacRecordingId.current = null;
+			if (nativeWebcamRecorder) discardUnstartedRecorder(nativeWebcamRecorder);
 		}
 	};
 
@@ -1635,7 +1760,10 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 	 * is the one negotiated at the start, so a divergence in audio or cursor
 	 * settings would record something the second call never asked for.
 	 */
-	const buildNativeLinuxRequest = (recordingId?: number): NativeLinuxRecordingRequest => ({
+	const buildNativeLinuxRequest = (
+		recordMicrophone: boolean,
+		recordingId?: number,
+	): NativeLinuxRecordingRequest => ({
 		...(recordingId === undefined ? {} : { recordingId }),
 		video: {
 			// No bitrate on purpose. TARGET_WIDTH/HEIGHT are the app's 4K ceiling,
@@ -1648,7 +1776,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 		audio: {
 			system: { enabled: systemAudioEnabled },
 			microphone: {
-				enabled: microphoneEnabled,
+				enabled: recordMicrophone,
 				// The device LABEL, not the id. Chromium's deviceId is an opaque
 				// per-origin hash that means nothing to PipeWire, whereas on a
 				// PipeWire system the label IS the node's `node.description` — which
@@ -1665,9 +1793,12 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 	});
 
 	const startNativeLinuxRecordingIfAvailable = async (
+		recordMicrophone: boolean,
 		countdownRunToken?: number,
 		preparedRecordingId?: number | null,
 	) => {
+		// Out here so the `finally` sees it: a recorder not handed over to a take is discarded.
+		let nativeWebcamRecorder: RecorderHandle | null = null;
 		try {
 			const platform = window.electronAPI.getPlatform();
 			if (platform !== "linux") {
@@ -1698,7 +1829,6 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			// discard it — negotiating a second portal session, and raising a
 			// second picker, for a grant it already had.
 			const activeRecordingId = preparedRecordingId ?? Date.now();
-			let nativeWebcamRecorder: RecorderHandle | null = null;
 			let nativeWebcamRecorderStartedAtMs: number | null = null;
 			if (webcamEnabled) {
 				await waitForWebcamReady();
@@ -1721,13 +1851,18 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			}
 
 			const result = await window.electronAPI.startNativeLinuxRecording(
-				buildNativeLinuxRequest(activeRecordingId),
+				buildNativeLinuxRequest(recordMicrophone, activeRecordingId),
 			);
+			if (result.cancelled) {
+				throw new RecordingStartCancelled();
+			}
 			if (!result.success || !result.recordingId) {
 				throw new Error(result.error ?? "Native Linux capture failed.");
 			}
 			if (!isCountdownRunActive(countdownRunToken)) {
 				await window.electronAPI.stopNativeLinuxRecording(true);
+				// The main process already counted this take as started.
+				await reportUnfinishedRecording(result.recordingId, true);
 				return true;
 			}
 
@@ -1746,6 +1881,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				),
 			};
 			webcamRecorder.current = nativeWebcamRecorder;
+			nativeWebcamRecorder = null;
 			accumulatedDurationMs.current = 0;
 			segmentStartedAt.current = Date.now();
 			allowAutoFinalize.current = true;
@@ -1754,16 +1890,31 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			setElapsedSeconds(0);
 			return true;
 		} catch (error) {
-			console.error("Native Linux capture failed:", error);
+			if (!(error instanceof RecordingStartCancelled)) {
+				console.error("Native Linux capture failed:", error);
+			}
 			throw error;
+		} finally {
+			if (nativeWebcamRecorder) discardUnstartedRecorder(nativeWebcamRecorder);
 		}
 	};
 
 	const startRecordCountdown = async () => {
-		if (countdownActive || recording) {
+		if (countdownActive || recording || countdownStarting.current) {
 			return;
 		}
+		const starting = {};
+		countdownStarting.current = starting;
+		try {
+			await runRecordCountdown();
+		} finally {
+			if (countdownStarting.current === starting) {
+				countdownStarting.current = null;
+			}
+		}
+	};
 
+	const runRecordCountdown = async () => {
 		autoSave.current = false;
 		invalidatedTake.current = null;
 		const runId = countdownRunId.current + 1;
@@ -1824,6 +1975,21 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			console.warn("Failed to preflight macOS cursor accessibility before countdown:", error);
 		}
 
+		// The disk goes before the picker and the countdown: a take the disk has no room
+		// for is refused before anything is asked of the user, as a voice-over is.
+		try {
+			const storage = await window.electronAPI.checkRecordingStorage?.();
+			if (storage && !storage.success) {
+				if (isCountdownRunActive(runId)) toast.error(storage.error);
+				return;
+			}
+		} catch (error) {
+			console.warn("Failed to check the recordings folder before the countdown:", error);
+		}
+		if (!isCountdownRunActive(runId)) {
+			return;
+		}
+
 		// THE PICKER GOES BEFORE THE COUNTDOWN. On Wayland the compositor's dialog
 		// is the source chooser, and it only appears once the portal session is
 		// started — so counting down first meant counting down before the user had
@@ -1838,10 +2004,14 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 		if (portalOwnsSource) {
 			try {
 				const prepared = await window.electronAPI.prepareNativeLinuxRecording(
-					buildNativeLinuxRequest(),
+					buildNativeLinuxRequest(await shouldRecordMicrophone(microphoneEnabled)),
 				);
 				if (prepared.success && typeof prepared.recordingId === "number") {
 					preparedRecordingId = prepared.recordingId;
+				} else if (prepared.reason === "portal-cancelled") {
+					// The user said no to sharing. Falling through counted down, then
+					// asked again from the start below (rc.3 Linux pass).
+					return;
 				} else if (prepared.reason) {
 					console.info(`Native Linux capture was not prepared: ${prepared.reason}`);
 				}
@@ -1860,6 +2030,8 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			return;
 		}
 
+		// From here `countdownActive` takes over, and a press cancels the countdown.
+		countdownStarting.current = null;
 		setCountdownActive(true);
 
 		let overlayHiddenBeforeStart = false;
@@ -1880,10 +2052,13 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			}
 
 			const values = [3, 2, 1];
-			const overlayShown = await safeShowCountdownOverlay(values[0], runId);
+			let overlayShown = await safeShowCountdownOverlay(values[0], runId);
+			if (countdownRunId.current !== runId) return;
 
-			if (countdownRunId.current !== runId) {
-				return;
+			if (overlayShown === false) {
+				// The hidden renderer may have subscribed just after the first show timed out.
+				overlayShown = await safeShowCountdownOverlay(values[0], runId);
+				if (countdownRunId.current !== runId || overlayShown !== true) return;
 			}
 
 			for (const value of values) {
@@ -1934,14 +2109,31 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 	const startRecording = async (
 		countdownRunToken?: number,
 		preparedRecordingId?: number | null,
-	) => {
+	): Promise<RecordingStartOutcome> => {
 		const platform = window.electronAPI.getPlatform();
 		const browserCursorCaptureMode = effectiveBrowserCursorMode(platform, cursorCaptureMode);
+		let browserStartClaimed = false;
+		let browserRecorderStarted = false;
+		let browserPreviewCaptureToken: number | undefined;
 
 		try {
 			if (!isCountdownRunActive(countdownRunToken)) {
 				teardownMedia();
-				return;
+				return { kind: "cancelled" };
+			}
+			// Every path below records into the same folder, so one check covers them all. A
+			// take that fills the disk is otherwise lost only when it is saved. A countdown
+			// (the only caller with a token) already checked, before its picker.
+			if (countdownRunToken === undefined) {
+				const storage = await window.electronAPI.checkRecordingStorage?.();
+				if (storage && !storage.success) {
+					throw new Error(storage.error);
+				}
+			}
+			// Resolved once, for whichever path records the take (#995).
+			const recordMicrophone = await shouldRecordMicrophone(microphoneEnabled);
+			if (microphoneEnabled && !recordMicrophone) {
+				toast.error(t("rec.noMicrophoneFound"));
 			}
 
 			// BEFORE THE SOURCE GATE, on purpose. On Wayland the portal raises its
@@ -1951,14 +2143,20 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			// question this platform never asks the app. It returns false when the
 			// native helper is missing, and the browser fallback below does need a
 			// source, so the gate still guards the path that uses one.
-			if (await startNativeLinuxRecordingIfAvailable(countdownRunToken, preparedRecordingId)) {
-				return;
+			if (
+				await startNativeLinuxRecordingIfAvailable(
+					recordMicrophone,
+					countdownRunToken,
+					preparedRecordingId,
+				)
+			) {
+				return { kind: "started" };
 			}
 
 			const selectedSource = await window.electronAPI.getSelectedSource();
 			if (!selectedSource) {
 				alert(t("recording.selectSource"));
-				return;
+				return { kind: "failed", message: "No screen or window was selected" };
 			}
 
 			if (
@@ -1973,15 +2171,30 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 					throw new Error(tDialogs("regionInvalid"));
 				if (platform !== "win32") throw new Error(tDialogs("regionUnavailable"));
 			}
-			if (await startNativeWindowsRecordingIfAvailable(selectedSource, countdownRunToken)) {
-				return;
+			if (
+				await startNativeWindowsRecordingIfAvailable(
+					selectedSource,
+					recordMicrophone,
+					countdownRunToken,
+				)
+			) {
+				return { kind: "started" };
 			}
-			// Never let a region reach getDisplayMedia, even if a future native
-			// availability branch starts returning false.
 			if (isWindowRegion(selectedSource.id) || isRegionSourceId(selectedSource.id))
 				throw new Error(tDialogs("regionUnavailable"));
-			if (await startNativeMacRecordingIfAvailable(selectedSource, countdownRunToken)) {
-				return;
+			if (
+				await startNativeMacRecordingIfAvailable(
+					selectedSource,
+					recordMicrophone,
+					countdownRunToken,
+				)
+			) {
+				return { kind: "started" };
+			}
+
+			// The browser fallback cannot exclude a Linux preview from a monitor stream.
+			if (platform === "linux") {
+				browserPreviewCaptureToken = await window.electronAPI.prepareCameraPreviewCapture?.();
 			}
 
 			// Capture screen + microphone in parallel: the gap between the two
@@ -2041,7 +2254,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 				} as unknown as MediaStreamConstraints);
 			})();
 
-			const micCapture: Promise<MediaStream | null> = microphoneEnabled
+			const micCapture: Promise<MediaStream | null> = recordMicrophone
 				? (async () => {
 						try {
 							return await navigator.mediaDevices.getUserMedia({
@@ -2091,7 +2304,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 
 			if (!isCountdownRunActive(countdownRunToken)) {
 				teardownMedia();
-				return;
+				return { kind: "cancelled" };
 			}
 
 			if (webcamEnabled) {
@@ -2117,7 +2330,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 
 			if (!isCountdownRunActive(countdownRunToken)) {
 				teardownMedia();
-				return;
+				return { kind: "cancelled" };
 			}
 
 			stream.current = new MediaStream();
@@ -2156,7 +2369,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 
 			if (!isCountdownRunActive(countdownRunToken)) {
 				teardownMedia();
-				return;
+				return { kind: "cancelled" };
 			}
 
 			let {
@@ -2180,9 +2393,23 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			const hasAudio = stream.current.getAudioTracks().length > 0;
 			if (!isCountdownRunActive(countdownRunToken)) {
 				teardownMedia();
-				return;
+				return { kind: "cancelled" };
 			}
 
+			// Reserve the take before constructing MediaRecorder. Start cursor sampling below
+			// as before, so this handshake does not shift the cursor/video time origin.
+			const claim = await window.electronAPI.setRecordingState(
+				true,
+				undefined,
+				browserCursorCaptureMode,
+				true,
+			);
+			if (!claim.success) throw new Error(claim.error ?? "The recording could not start.");
+			browserStartClaimed = true;
+			if (!isCountdownRunActive(countdownRunToken)) {
+				teardownMedia();
+				return { kind: "cancelled" };
+			}
 			recordingId.current = Date.now();
 			const activeRecordingId = recordingId.current;
 			screenRecorder.current = createRecorderHandle(
@@ -2221,6 +2448,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			setRecording(true);
 			setPaused(false);
 			setElapsedSeconds(0);
+			browserRecorderStarted = true;
 			window.electronAPI?.setRecordingState(true, recordingId.current, browserCursorCaptureMode);
 
 			const activeScreenRecorder = screenRecorder.current;
@@ -2242,22 +2470,46 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 					{ once: true },
 				);
 			}
+			return { kind: "started" };
 		} catch (error) {
-			console.error("Failed to start recording:", error);
+			const startCancelled = error instanceof RecordingStartCancelled;
+			window.electronAPI?.setRecordingState?.(false);
 			const errorMsg = error instanceof Error ? error.message : "Failed to start recording";
-			if (errorMsg.includes("Permission denied") || errorMsg.includes("NotAllowedError")) {
-				toast.error(t("recording.permissionDenied"));
-			} else {
-				toast.error(errorMsg);
+			if (!startCancelled) {
+				console.error("Failed to start recording:", error);
+				if (errorMsg.includes("Permission denied") || errorMsg.includes("NotAllowedError")) {
+					toast.error(t("recording.permissionDenied"));
+				} else {
+					toast.error(errorMsg);
+				}
 			}
 			setRecording(false);
 			setPaused(false);
 			setElapsedSeconds(0);
 			accumulatedDurationMs.current = 0;
 			segmentStartedAt.current = null;
+			const failedRecorders = [screenRecorder.current, webcamRecorder.current];
 			screenRecorder.current = null;
 			webcamRecorder.current = null;
+			allowAutoFinalize.current = false;
+			for (const failed of failedRecorders) {
+				if (failed) discardUnstartedRecorder(failed);
+			}
 			teardownMedia();
+			return startCancelled ? { kind: "cancelled" } : { kind: "failed", message: errorMsg };
+		} finally {
+			if (browserStartClaimed && !browserRecorderStarted) {
+				await window.electronAPI.setRecordingState(false).catch((error) => {
+					console.warn("Failed to release the recording start:", error);
+				});
+			}
+			if (browserPreviewCaptureToken !== undefined && !browserRecorderStarted) {
+				await window.electronAPI
+					.restoreCameraPreviewCapture?.(browserPreviewCaptureToken)
+					.catch((error) => {
+						console.warn("Failed to restore the idle camera preview:", error);
+					});
+			}
 		}
 	};
 
@@ -2472,6 +2724,24 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 		void startRecordCountdown();
 	};
 
+	/**
+	 * The second half of Restart. The previous take is already gone by now: every
+	 * capture path holds one take at a time, so it is discarded before this one is
+	 * asked for. A start that did not begin has to say so, or the take is lost
+	 * without a word (#995).
+	 */
+	const startRecordingAfterRestart = async () => {
+		await startRecording();
+		if (
+			!nativeWindowsRecording.current &&
+			!nativeMacRecording.current &&
+			!nativeLinuxRecording.current &&
+			!screenRecorder.current
+		) {
+			toast.error(t("recording.restartFailed"));
+		}
+	};
+
 	const restartRecording = async () => {
 		if (restarting.current) return;
 
@@ -2481,7 +2751,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			discardRecordingId.current = activeRecordingId;
 			try {
 				await finalizeNativeWindowsRecording(true);
-				await startRecording();
+				await startRecordingAfterRestart();
 			} finally {
 				restarting.current = false;
 			}
@@ -2493,7 +2763,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			discardRecordingId.current = activeRecordingId;
 			try {
 				await finalizeNativeMacRecording(true);
-				await startRecording();
+				await startRecordingAfterRestart();
 			} finally {
 				restarting.current = false;
 			}
@@ -2505,7 +2775,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			discardRecordingId.current = activeRecordingId;
 			try {
 				await finalizeNativeLinuxRecording(true);
-				await startRecording();
+				await startRecordingAfterRestart();
 			} finally {
 				restarting.current = false;
 			}
@@ -2544,7 +2814,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 		await Promise.all(stopPromises);
 
 		try {
-			await startRecording();
+			await startRecordingAfterRestart();
 		} finally {
 			restarting.current = false;
 		}
@@ -2573,7 +2843,11 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 			const activeRecordingId = recordingId.current;
 			discardRecordingId.current = activeRecordingId;
 			allowAutoFinalize.current = false;
-			void finalizeNativeWindowsRecording(true);
+			void finalizeNativeWindowsRecording(true).then((stopped) => {
+				// Only Cancel returns to an idle camera. Restart hands it straight back
+				// to the helper, so it must not open a competing renderer session.
+				if (stopped) setWebcamPreviewGeneration((generation) => generation + 1);
+			});
 			return;
 		}
 		if (nativeMacRecording.current) {
@@ -2673,6 +2947,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 	}, [dropRecordingMarker]);
 
 	return {
+		webcamPreviewStream,
 		recording,
 		paused,
 		saving,
@@ -2705,6 +2980,7 @@ export function useScreenRecorder(stopAfterSeconds = 0): UseScreenRecorderReturn
 		setWebcamEnabled,
 		cursorCaptureMode,
 		setCursorCaptureMode,
+		presenterOverlay,
 		softwareEncoderFallbackNoticeVisible,
 		dismissSoftwareEncoderFallbackNotice,
 		recordingPrefsLoaded,

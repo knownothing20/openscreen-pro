@@ -378,7 +378,12 @@
 		"done": "Fertig",
 		"ratio": "Verhältnis",
 		"cropVideo": "Video zuschneiden",
-		"lockAspectRatio": "Seitenverhältnis sperren"
+		"lockAspectRatio": "Seitenverhältnis sperren",
+		"x": "X (px)",
+		"y": "Y (px)",
+		"width": "Breite (px)",
+		"height": "Höhe (px)",
+		"position": "Position und Größe des Ausschnitts in Pixeln"
 	},
 	"zoom": {
 		"position": {
@@ -415,6 +420,7 @@
 	},
 	"audio": {
 		"outputGain": "Ausgangspegel",
+		"muteRecording": "Aufnahme stummschalten",
 		"help": "Stimmen werden automatisch auf eine Standardlautheit gebracht. Passe den Ausgangspegel davon ausgehend an; er gilt in der Vorschau und im Export identisch.",
 		"reset": "Audio zurücksetzen",
 		"title": "Audio"
@@ -459,6 +465,9 @@
 		"model3dTip": "Zeichnet den Standard-Cursor als 3D-Objekt mit Schatten",
 		"clickImpact": "Klick-Impuls",
 		"clickImpactTip": "Der Bildschirm bewegt sich bei jedem Klick ein wenig",
+		"clickSound": "Mausklicks",
+		"clickSoundTip": "Jeder Klick ist im Video zu hören",
+		"clickSoundVolume": "Klicklautstärke",
 		"help": "Cursor-Darstellung aus der aufgezeichneten Telemetrie: Stil, Größe, Glättung, Bewegungsunschärfe und Klick-Federung.",
 		"size": "Größe",
 		"title": "Cursor",

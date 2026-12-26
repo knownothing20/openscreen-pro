@@ -1,6 +1,7 @@
 {
 	"actions": {
 		"cancel": "Cancelar",
+		"tryAgain": "Tentar novamente",
 		"save": "Salvar",
 		"delete": "Deletar",
 		"close": "Fechar",
@@ -9,10 +10,9 @@
 		"done": "Concluir",
 		"open": "Abrir",
 		"checkForUpdates": "Verificar atualizações",
-		"updateSettings": "Configurações de atualização",
-		"updateModeNotify": "Avisar quando houver uma atualização",
-		"updateModeDownload": "Baixar atualizações automaticamente",
-		"updateModeDownloadAndInstall": "Baixar e instalar atualizações automaticamente",
+		"update": "Atualizar",
+		"updateTo": "Atualizar para {{version}}",
+		"usagePing": "Enviar contagem de uso anônima",
 		"viewRelease": "Ver versão",
 		"downloadUpdate": "Baixar atualização",
 		"restartNow": "Reiniciar agora",
@@ -55,11 +55,13 @@
 		"available": "O OpenScreen {{latestVersion}} está disponível. Você está usando a versão {{currentVersion}}.",
 		"current": "O OpenScreen está atualizado ({{currentVersion}}).",
 		"readyToInstall": "O OpenScreen {{latestVersion}} foi baixado. Reinicie para concluir a instalação.",
-		"downloaded": "O OpenScreen {{latestVersion}} foi baixado.",
 		"blockedRecording": "Conclua a gravação antes de instalar a atualização.",
 		"blockedLocation": "Mova o OpenScreen para a pasta Aplicativos antes de atualizar.",
 		"failed": "Não foi possível verificar atualizações.",
 		"downloadFailed": "Não foi possível baixar a atualização."
+	},
+	"usagePing": {
+		"notSaved": "O OpenScreen não conseguiu salvar esta escolha, então ela não mudou."
 	},
 	"units": {
 		"pixelsPerSecond": "{{value}} pixels/s",
@@ -74,5 +76,9 @@
 		"screen": "Tela",
 		"virtual": "Tela virtual",
 		"unknown": "Gravação de tela"
+	},
+	"presenterOverlay": {
+		"interruptedTitle": "A gravação da câmera pode estar incompleta",
+		"interruptedDescription": "A Sobreposição do Apresentador pode ter interrompido a câmera. Desative-a e grave novamente."
 	}
 }

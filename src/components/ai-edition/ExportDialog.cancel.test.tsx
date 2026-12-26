@@ -15,7 +15,7 @@ vi.mock("@/native", () => ({
 	})),
 	exportMultiNative: vi.fn(),
 	exportGifNative: vi.fn(),
-	cancelGifExportNative: vi.fn(async () => ({ accepted: true })),
+	cancelExportNative: vi.fn(async () => ({ accepted: true })),
 	useIsCpuCompositor: () => false,
 }));
 vi.mock("@/native/sceneDescription", () => ({
@@ -25,10 +25,11 @@ vi.mock("@/native/sceneDescription", () => ({
 
 import { toast } from "sonner";
 import { I18nProvider } from "@/contexts/I18nContext";
+import { LOCALE_STORAGE_KEY } from "@/i18n/config";
 import { type AxcutDocument, axcutSchemaVersion } from "@/lib/ai-edition/schema";
-import { cancelGifExportNative, exportGifNative } from "@/native";
+import { cancelExportNative, exportGifNative, exportMultiNative } from "@/native";
 import { NativeBridgeRequestError } from "@/native/client";
-import type { CompositorExportGifResult } from "@/native/contracts";
+import type { CompositorExportGifResult, CompositorExportResult } from "@/native/contracts";
 import { ExportDialog } from "./ExportDialog";
 
 const DOC: AxcutDocument = {
@@ -118,22 +119,76 @@ async function start() {
 	return { ...view, id };
 }
 
-describe("GIF export cancellation", () => {
+function pendingMp4Export() {
+	let resolve!: (stats: CompositorExportResult) => void;
+	let reject!: (error: Error) => void;
+	const result = new Promise<CompositorExportResult>((yes, no) => {
+		resolve = yes;
+		reject = no;
+	});
+	vi.mocked(exportMultiNative).mockReturnValueOnce(result);
+	return { resolve, reject };
+}
+
+async function startMp4() {
+	render(
+		<I18nProvider>
+			<ExportDialog open onClose={onClose} document={DOC} />
+		</I18nProvider>,
+	);
+	fireEvent.click(screen.getByRole("button", { name: "Export MP4" }));
+	await waitFor(() => expect(exportMultiNative).toHaveBeenCalledOnce());
+	const id = vi.mocked(exportMultiNative).mock.calls[0][5];
+	expect(id).toMatch(/^[A-Za-z0-9_-]+$/);
+	return id as string;
+}
+
+describe("export cancellation", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		vi.mocked(cancelGifExportNative).mockResolvedValue({ accepted: true });
+		vi.mocked(cancelExportNative).mockResolvedValue({ accepted: true });
 		onClose = vi.fn();
 		unsubscribe = vi.fn();
 		window.electronAPI = {
 			getEncoderPrefs: vi.fn(async () => ({ device: "auto" })),
 			pickExportSavePath: vi.fn(async () => ({ path: "/tmp/result.gif" })),
+			starPromptExportFinished: vi.fn(async () => ({ offer: false, store: false })),
 			onNativeExportProgress: vi.fn((cb) => {
 				progress = cb;
 				return unsubscribe;
 			}),
 		} as unknown as Window["electronAPI"];
 	});
-	afterEach(cleanup);
+	afterEach(() => {
+		cleanup();
+		localStorage.removeItem(LOCALE_STORAGE_KEY);
+	});
+
+	it("localizes native validation failures in both the panel and notification", async () => {
+		localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+		const job = pendingMp4Export();
+		render(
+			<I18nProvider>
+				<ExportDialog open onClose={onClose} document={DOC} />
+			</I18nProvider>,
+		);
+		fireEvent.click(screen.getByRole("button", { name: "导出 MP4" }));
+		await waitFor(() => expect(exportMultiNative).toHaveBeenCalledOnce());
+		await act(async () =>
+			job.reject(
+				new NativeBridgeRequestError({
+					code: "INTERNAL_ERROR",
+					retryable: false,
+					message:
+						"validating exported video: The exported video has no decodable displayable frames. The destination has not been replaced.",
+				}),
+			),
+		);
+		const message = "无法验证导出的视频。目标文件未被替换，请重试导出。";
+		expect(screen.getByText(message)).toBeVisible();
+		expect(toast.error).toHaveBeenCalledWith("导出失败", { description: message });
+		expect(window.electronAPI.starPromptExportFinished).not.toHaveBeenCalled();
+	});
 
 	it("enables Cancel immediately, waits for cleanup and returns to the same options", async () => {
 		const job = pendingExport();
@@ -141,10 +196,10 @@ describe("GIF export cancellation", () => {
 		const cancel = screen.getByRole("button", { name: "Cancel" });
 		expect(cancel).toBeEnabled();
 		fireEvent.click(cancel);
-		await waitFor(() => expect(cancelGifExportNative).toHaveBeenCalledWith(id));
+		await waitFor(() => expect(cancelExportNative).toHaveBeenCalledWith(id));
 		expect(cancel).toBeDisabled();
 		fireEvent.click(cancel);
-		expect(cancelGifExportNative).toHaveBeenCalledOnce();
+		expect(cancelExportNative).toHaveBeenCalledOnce();
 		expect(screen.queryByRole("button", { name: "Export GIF" })).not.toBeInTheDocument();
 		await act(async () =>
 			job.reject(
@@ -193,13 +248,15 @@ describe("GIF export cancellation", () => {
 		expect(screen.getByRole("dialog").textContent).toBe(before);
 		act(() => progress(75, nextId));
 		expect(screen.getByRole("dialog").textContent).not.toBe(before);
+		expect(window.electronAPI.starPromptExportFinished).not.toHaveBeenCalled();
 		await act(async () => second.resolve(STATS));
+		expect(window.electronAPI.starPromptExportFinished).toHaveBeenCalledExactlyOnceWith();
 		expect(screen.getByText("/tmp/result.gif")).toBeVisible();
 		expect(toast.success).toHaveBeenCalledOnce();
 	});
 
 	it("surfaces a rejected cancel request instead of keeping the progress view", async () => {
-		vi.mocked(cancelGifExportNative).mockRejectedValueOnce(new Error("cancel ipc failed"));
+		vi.mocked(cancelExportNative).mockRejectedValueOnce(new Error("cancel ipc failed"));
 		pendingExport();
 		await start();
 		fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -209,8 +266,48 @@ describe("GIF export cancellation", () => {
 		expect(screen.queryByText(/Exporting your video/i)).not.toBeInTheDocument();
 	});
 
+	it("cancels an MP4 mid-render and returns to the same options", async () => {
+		const job = pendingMp4Export();
+		const id = await startMp4();
+		const cancel = screen.getByRole("button", { name: "Cancel" });
+		expect(cancel).toBeEnabled();
+		fireEvent.click(cancel);
+		await waitFor(() => expect(cancelExportNative).toHaveBeenCalledWith(id));
+		expect(cancel).toBeDisabled();
+		await act(async () =>
+			job.reject(
+				new NativeBridgeRequestError({
+					code: "CANCELLED",
+					message: "cancelled",
+					retryable: false,
+				}),
+			),
+		);
+		expect(screen.getByRole("button", { name: "Export MP4" })).toBeEnabled();
+		expect(onClose).not.toHaveBeenCalled();
+		expect(toast.success).not.toHaveBeenCalled();
+		expect(toast.error).not.toHaveBeenCalled();
+	});
+
+	it("goes back to the progress when native refuses the cancel", async () => {
+		// An addon built before MP4 cancellation refuses every cancel; the export runs on.
+		vi.mocked(cancelExportNative).mockResolvedValue({ accepted: false });
+		const job = pendingMp4Export();
+		const id = await startMp4();
+		const cancel = screen.getByRole("button", { name: "Cancel" });
+		fireEvent.click(cancel);
+		await waitFor(() => expect(cancelExportNative).toHaveBeenCalledWith(id));
+		await waitFor(() => expect(cancel).toBeEnabled());
+		// 10 s at the default 60 fps: 60 frames is 10%.
+		act(() => progress(60, id));
+		expect(screen.getByText("10%")).toBeVisible();
+		await act(async () => job.resolve(STATS));
+		expect(screen.getByText("/tmp/result.gif")).toBeVisible();
+		expect(toast.success).toHaveBeenCalledOnce();
+	});
+
 	it("reports success when native publication wins the race", async () => {
-		vi.mocked(cancelGifExportNative).mockResolvedValue({ accepted: false });
+		vi.mocked(cancelExportNative).mockResolvedValue({ accepted: false });
 		const job = pendingExport();
 		await start();
 		fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -234,7 +331,7 @@ describe("GIF export cancellation", () => {
 		const job = pendingExport();
 		const { id, unmount } = await start();
 		unmount();
-		expect(cancelGifExportNative).toHaveBeenCalledWith(id);
+		expect(cancelExportNative).toHaveBeenCalledWith(id);
 		await act(async () => job.resolve(STATS));
 		expect(toast.success).not.toHaveBeenCalled();
 		expect(toast.error).not.toHaveBeenCalled();

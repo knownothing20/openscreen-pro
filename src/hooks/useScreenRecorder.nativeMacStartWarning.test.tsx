@@ -19,11 +19,17 @@ type ElectronAPI = Window["electronAPI"];
 const SOURCE = { id: "screen:0:0", name: "Screen 1", display_id: "1", thumbnail: "" };
 
 let api: Record<string, ReturnType<typeof vi.fn>>;
+let emitPresenterOverlay:
+	| ((event: { recordingId: number; active: boolean; cameraInterrupted: boolean }) => void)
+	| undefined;
+let unsubscribePresenterOverlay: ReturnType<typeof vi.fn>;
 let emitSystemAudioUnavailable: (() => void) | undefined;
 let openAccessibilitySettings: ReturnType<typeof vi.fn>;
 
 function stubElectronAPI(systemAudioEnabled = false) {
 	emitSystemAudioUnavailable = undefined;
+	emitPresenterOverlay = undefined;
+	unsubscribePresenterOverlay = vi.fn();
 	openAccessibilitySettings = vi.fn(async () => undefined);
 	api = {
 		getRecordingPrefs: vi.fn(async () => ({
@@ -45,6 +51,12 @@ function stubElectronAPI(systemAudioEnabled = false) {
 			recordingId: 7,
 			microphoneDefaulted: true,
 		})),
+		onNativeMacPresenterOverlayChanged: vi.fn(
+			(callback: NonNullable<typeof emitPresenterOverlay>) => {
+				emitPresenterOverlay = callback;
+				return unsubscribePresenterOverlay;
+			},
+		),
 		onNativeMacSystemAudioUnavailable: vi.fn((callback: () => void) => {
 			emitSystemAudioUnavailable = callback;
 			return vi.fn();
@@ -67,6 +79,11 @@ async function settle(ms = 0) {
 }
 
 beforeEach(() => {
+	localStorage.setItem(
+		"openscreen_user_preferences",
+		JSON.stringify({ prefsVersion: 2, instantRecord: false }),
+	);
+
 	vi.useFakeTimers();
 	stubElectronAPI();
 	vi.mocked(toast.error).mockClear();
@@ -105,6 +122,22 @@ describe("useScreenRecorder native macOS start warnings", () => {
 		expect(toast.error).toHaveBeenCalledWith("recording.microphoneDefaulted");
 	});
 
+	it("does not start a take the disk has no room for", async () => {
+		api.checkRecordingStorage = vi.fn(async () => ({ success: false, error: "only 12 MB free" }));
+		const view = renderHook(() => useScreenRecorder());
+		await settle();
+
+		await act(async () => {
+			view.result.current.toggleRecording();
+		});
+		await settle(3_500);
+
+		expect(api.checkRecordingStorage).toHaveBeenCalledOnce();
+		expect(api.startNativeMacRecording).not.toHaveBeenCalled();
+		expect(view.result.current.recording).toBe(false);
+		expect(toast.error).toHaveBeenCalledWith("only 12 MB free");
+	});
+
 	it("says so when the helper records without the microphone", async () => {
 		api.startNativeMacRecording.mockResolvedValue({
 			success: true,
@@ -121,6 +154,25 @@ describe("useScreenRecorder native macOS start warnings", () => {
 
 		expect(view.result.current.recording).toBe(true);
 		expect(toast.error).toHaveBeenCalledWith("recording.microphoneUnavailable");
+	});
+
+	// The helper's own check (#995): macOS lists no audio input, so it records without one.
+	it("says so when the helper finds no audio input", async () => {
+		api.startNativeMacRecording.mockResolvedValue({
+			success: true,
+			recordingId: 7,
+			microphoneNotFound: true,
+		});
+		const view = renderHook(() => useScreenRecorder());
+		await settle();
+
+		await act(async () => {
+			view.result.current.toggleRecording();
+		});
+		await settle(3_500);
+
+		expect(view.result.current.recording).toBe(true);
+		expect(toast.error).toHaveBeenCalledWith("rec.noMicrophoneFound");
 	});
 
 	it("warns about unavailable system audio while keeping the screen recording active", async () => {
@@ -140,6 +192,66 @@ describe("useScreenRecorder native macOS start warnings", () => {
 
 		expect(toast.warning).toHaveBeenCalledWith("recording.systemAudioUnavailable");
 		expect(view.result.current.recording).toBe(true);
+	});
+
+	// A Mac with no audio input recorded the first take with the microphone "on", and the
+	// take after a Restart never started (#995). A stored "on" must not reach the helper.
+	it("never asks the helper for a microphone the OS does not list, on Restart either", async () => {
+		api.setRecordingPrefs = vi.fn(async () => undefined);
+		Object.defineProperty(navigator, "mediaDevices", {
+			configurable: true,
+			value: { enumerateDevices: vi.fn(async () => []) },
+		});
+		try {
+			const view = renderHook(() => useScreenRecorder());
+			await settle();
+
+			await act(async () => {
+				view.result.current.toggleRecording();
+			});
+			await settle(3_500);
+			expect(view.result.current.recording).toBe(true);
+
+			await act(async () => {
+				await view.result.current.restartRecording();
+			});
+			await settle();
+
+			expect(api.startNativeMacRecording).toHaveBeenCalledTimes(2);
+			for (const [request] of api.startNativeMacRecording.mock.calls) {
+				expect(request.audio.microphone.enabled).toBe(false);
+			}
+			expect(api.setRecordingPrefs).toHaveBeenCalledWith({ micEnabled: false });
+			expect(toast.error).toHaveBeenCalledWith("rec.noMicrophoneFound");
+			expect(toast.error).not.toHaveBeenCalledWith("recording.restartFailed");
+		} finally {
+			Reflect.deleteProperty(navigator, "mediaDevices");
+		}
+	});
+
+	it("says the previous take was discarded when the take after a Restart never starts", async () => {
+		const view = renderHook(() => useScreenRecorder());
+		await settle();
+
+		await act(async () => {
+			view.result.current.toggleRecording();
+		});
+		await settle(3_500);
+		expect(view.result.current.recording).toBe(true);
+
+		api.startNativeMacRecording.mockResolvedValue({
+			success: false,
+			error: "Timed out waiting for native macOS capture to start",
+		});
+
+		await act(async () => {
+			await view.result.current.restartRecording();
+		});
+		await settle();
+
+		expect(api.stopNativeMacRecording).toHaveBeenCalledWith(true);
+		expect(api.startNativeMacRecording).toHaveBeenCalledTimes(2);
+		expect(toast.error).toHaveBeenCalledWith("recording.restartFailed");
 	});
 
 	// macOS 13 and 14 have no `captureMicrophone`: a saved "mic on" would ask for the
@@ -258,7 +370,27 @@ describe("useScreenRecorder native macOS start warnings", () => {
 		expect(view.result.current.recording).toBe(true);
 	});
 
+	// The file starts at the helper's first frame, however late the start reply lands (#901).
+	it("counts the HUD timer from the helper's first frame, not from the start reply", async () => {
+		api.startNativeMacRecording.mockImplementation(async () => ({
+			success: true,
+			recordingId: 9,
+			startedAtMs: Date.now() - 20_000,
+		}));
+		const view = renderHook(() => useScreenRecorder());
+		await settle();
+
+		await act(async () => {
+			view.result.current.toggleRecording();
+		});
+		await settle(3_500);
+
+		expect(view.result.current.recording).toBe(true);
+		expect(view.result.current.elapsedSeconds).toBe(20);
+	});
+
 	it("does not warn after the recording start is cancelled", async () => {
+		api.reportRecordingOutcome = vi.fn(async () => ({ success: true }));
 		let resolveStart:
 			| ((result: Awaited<ReturnType<ElectronAPI["startNativeMacRecording"]>>) => void)
 			| null = null;
@@ -284,6 +416,125 @@ describe("useScreenRecorder native macOS start warnings", () => {
 		});
 
 		expect(api.stopNativeMacRecording).toHaveBeenCalledWith(true);
+		// The main process counted the take as started: waitForRecording must not keep waiting on it.
+		expect(api.reportRecordingOutcome).toHaveBeenCalledWith(
+			expect.objectContaining({ recordingId: 8, status: "cancelled" }),
+		);
 		expect(toast.error).not.toHaveBeenCalled();
+	});
+});
+
+describe("Presenter Overlay event lifetime", () => {
+	it("ignores other takes and never stops a recording because of an effect", async () => {
+		const view = renderHook(() => useScreenRecorder());
+		await settle();
+		await act(async () => {
+			view.result.current.toggleRecording();
+		});
+		await settle(3_500);
+		await act(async () => {
+			emitPresenterOverlay?.({ recordingId: 8, active: true, cameraInterrupted: true });
+		});
+		expect(view.result.current.presenterOverlay).toBeNull();
+		await act(async () => {
+			emitPresenterOverlay?.({ recordingId: 7, active: true, cameraInterrupted: false });
+		});
+		expect(view.result.current.presenterOverlay).toEqual({
+			active: true,
+			cameraInterrupted: false,
+		});
+		expect(view.result.current.recording).toBe(true);
+		expect(api.stopNativeMacRecording).not.toHaveBeenCalled();
+		view.unmount();
+		expect(unsubscribePresenterOverlay).toHaveBeenCalledOnce();
+	});
+	it("preserves transitions arriving before the start response instead of overwriting them", async () => {
+		let finishStart:
+			| ((value: {
+					success: boolean;
+					recordingId: number;
+					presenterOverlay: { active: boolean; cameraInterrupted: boolean };
+			  }) => void)
+			| undefined;
+		api.startNativeMacRecording.mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					finishStart = resolve;
+				}),
+		);
+		const view = renderHook(() => useScreenRecorder());
+		await settle();
+		await act(async () => {
+			view.result.current.toggleRecording();
+		});
+		await settle(3_500);
+		const request = api.startNativeMacRecording.mock.calls[0][0];
+		expect(request.webcam.enabled).toBe(false);
+		await act(async () => {
+			emitPresenterOverlay?.({
+				recordingId: request.recordingId,
+				active: true,
+				cameraInterrupted: false,
+			});
+			finishStart?.({
+				success: true,
+				recordingId: request.recordingId,
+				presenterOverlay: { active: false, cameraInterrupted: false },
+			});
+		});
+		expect(view.result.current.presenterOverlay).toEqual({
+			active: true,
+			cameraInterrupted: false,
+		});
+		expect(view.result.current.recording).toBe(true);
+	});
+	it("clears the previous take's warning on restart", async () => {
+		api.startNativeMacRecording.mockImplementation(async (request) => ({
+			success: true,
+			recordingId: request.recordingId,
+			presenterOverlay: { active: false, cameraInterrupted: false },
+		}));
+		const view = renderHook(() => useScreenRecorder());
+		await settle();
+		await act(async () => {
+			view.result.current.toggleRecording();
+		});
+		await settle(3_500);
+		const firstId = api.startNativeMacRecording.mock.calls[0][0].recordingId;
+		await act(async () => {
+			emitPresenterOverlay?.({ recordingId: firstId, active: false, cameraInterrupted: true });
+		});
+		expect(view.result.current.presenterOverlay?.cameraInterrupted).toBe(true);
+		await act(async () => {
+			await view.result.current.restartRecording();
+		});
+		await settle();
+		expect(api.startNativeMacRecording).toHaveBeenCalledTimes(2);
+		expect(view.result.current.presenterOverlay).toEqual({
+			active: false,
+			cameraInterrupted: false,
+		});
+		await act(async () => {
+			emitPresenterOverlay?.({ recordingId: firstId, active: true, cameraInterrupted: true });
+		});
+		expect(view.result.current.presenterOverlay).toEqual({
+			active: false,
+			cameraInterrupted: false,
+		});
+	});
+
+	it("accepts the start snapshot when no live event reached the renderer", async () => {
+		api.startNativeMacRecording.mockResolvedValue({
+			success: true,
+			recordingId: 7,
+			presenterOverlay: { active: true, cameraInterrupted: true },
+		});
+		const view = renderHook(() => useScreenRecorder());
+		await settle();
+		await act(async () => {
+			view.result.current.toggleRecording();
+		});
+		await settle(3_500);
+		expect(view.result.current.presenterOverlay).toEqual({ active: true, cameraInterrupted: true });
 	});
 });

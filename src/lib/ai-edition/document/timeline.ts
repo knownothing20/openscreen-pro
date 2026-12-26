@@ -4,7 +4,14 @@
 // or a new document with updated clips.
 
 import { clampToBound } from "../../projectDefaults";
-import type { AxcutClip, AxcutDocument, AxcutTranscript, AxcutTrimRange } from "../schema";
+import { type ClipRotation, clipRotation } from "../clipRotation";
+import type {
+	AxcutClip,
+	AxcutClipCropRegion,
+	AxcutDocument,
+	AxcutTranscript,
+	AxcutTrimRange,
+} from "../schema";
 
 /**
  * What `resolvePlaybackSegments` returns: a clip-shaped slice of playable film.
@@ -15,6 +22,7 @@ import type { AxcutClip, AxcutDocument, AxcutTranscript, AxcutTrimRange } from "
  */
 export type PlaybackSegment = AxcutClip;
 
+import { pruneUnusedShaderEffects } from "../shaderEffects";
 import { type Interval, subtractInterval } from "../timeline/intervals";
 import { keptRawSpans } from "../timeline/programme-time";
 import {
@@ -25,12 +33,15 @@ import {
 } from "../timeline/timelineMap";
 import { dropTrimPillsByIds, trimAppliesToClip } from "../timeline/trim-mapping";
 import {
+	cutTakeHead,
 	dropUnusedGeneratedMedia,
+	preserveMusicTailsAfterClipEdit,
 	reanchorAudioTracks,
 	removeAudioTrack,
 	separateAudioLanes,
 } from "./audioTracks";
 import { createId } from "./ids";
+import { layoutAt, layoutRuns, materializeLayouts, removeLayoutChange } from "./layout";
 
 /** The region families a delete can target by id. Shared with the store so "which kinds
  *  exist" has exactly one definition. `trim` is a source-time cut; the rest are pill-merged
@@ -41,10 +52,12 @@ export type RegionKind =
 	| "trim"
 	| "annotation"
 	| "speed"
-	| "cameraFullscreen"
 	| "cameraMotion"
 	| "screenMotion"
-	| "audio";
+	| "layout"
+	| "cameraFullscreen"
+	| "audio"
+	| "shaderEffect";
 
 /** Length a clip is given before its media has been probed. Lives here, in the pure
  *  document layer, because that layer decides which clips are still waiting for a real
@@ -332,6 +345,44 @@ export function projectRawTimelineSecToPlayback(
 	return landed ?? outCursor + Math.max(0, rawSec - lastRawEnd);
 }
 
+/**
+ * Inverse of {@link projectRawTimelineSecToPlayback}: the raw ruler second that plays at output
+ * second `outSec`. A moment on a cut's edge lands on the kept side that follows it.
+ */
+export function projectPlaybackSecToRawTimeline(
+	clips: AxcutClip[],
+	trimRanges: AxcutTrimRange[],
+	outSec: number,
+	speedRegions: PlaybackSpeedRegion[] = [],
+): number {
+	const ordered = [...clips].sort((a, b) => a.timelineStartSec - b.timelineStartSec);
+	let outCursor = 0;
+	let lastRawEnd = 0;
+	for (const seg of keptRawSpans(ordered, trimRanges)) {
+		const segOut = outputDurationOfRawSpan(seg.startSec, seg.endSec, speedRegions);
+		if (outSec < outCursor + segOut) {
+			// Walk the constant-speed pieces the forward projection sums.
+			const edges = new Set<number>([seg.startSec, seg.endSec]);
+			for (const region of speedRegions) {
+				for (const edge of [region.startMs / 1000, region.endMs / 1000]) {
+					if (edge > seg.startSec && edge < seg.endSec) edges.add(edge);
+				}
+			}
+			const sorted = [...edges].sort((a, b) => a - b);
+			let left = Math.max(0, outSec - outCursor);
+			for (let i = 0; i < sorted.length - 1; i++) {
+				const pieceOut = outputDurationOfRawSpan(sorted[i], sorted[i + 1], speedRegions);
+				if (left < pieceOut) return sorted[i] + (left / pieceOut) * (sorted[i + 1] - sorted[i]);
+				left -= pieceOut;
+			}
+			return seg.endSec;
+		}
+		outCursor += segOut;
+		lastRawEnd = seg.endSec;
+	}
+	return lastRawEnd + Math.max(0, outSec - outCursor);
+}
+
 export function invertIntervals(intervals: Interval[], durationSec: number): Interval[] {
 	const cuts: Interval[] = [];
 	let cursor = 0;
@@ -379,12 +430,20 @@ export function mapAllRegionCollections(
 		? (legacy?.cameraFullscreenRegions as StoredRegion[])
 		: undefined;
 
-	return {
+	// A clip edit can take a shader effect's last fragment with it: its definition goes too.
+	return pruneUnusedShaderEffects({
 		...document,
+		...(document.layoutRegions
+			? { layoutRegions: fn(document.layoutRegions, "layout") as AxcutDocument["layoutRegions"] }
+			: {}),
 		zoomRanges: fn(
 			document.zoomRanges as unknown as StoredRegion[],
 			"zoom",
 		) as unknown as AxcutDocument["zoomRanges"],
+		shaderEffectRanges: fn(
+			(document.shaderEffectRanges ?? []) as unknown as StoredRegion[],
+			"fxr",
+		) as unknown as AxcutDocument["shaderEffectRanges"],
 		annotations: fn(
 			document.annotations as unknown as StoredRegion[],
 			"ann",
@@ -403,10 +462,14 @@ export function mapAllRegionCollections(
 		// pills unloadable.
 		audioTracks: separateAudioLanes(
 			reanchorAudioTracks(
-				fn(
-					document.audioTracks as unknown as StoredRegion[],
-					"audio",
-				) as unknown as AxcutDocument["audioTracks"],
+				preserveMusicTailsAfterClipEdit(
+					document.audioTracks,
+					fn(
+						document.audioTracks as unknown as StoredRegion[],
+						"audio",
+					) as unknown as AxcutDocument["audioTracks"],
+					document.timeline.clips,
+				),
 				document.timeline.clips,
 				() => createId("audio"),
 			),
@@ -443,7 +506,7 @@ export function mapAllRegionCollections(
 							: {}),
 					}
 				: document.legacyEditor,
-	};
+	});
 }
 
 /** A clamped fragment this short has no surviving content — treat it as fully
@@ -505,7 +568,7 @@ function rederiveAnchoredRegion<
 	if (!span) return [];
 	return [
 		{
-			...region,
+			...cutTakeHead(region, sourceStartSec - region.sourceStartSec),
 			sourceStartSec,
 			sourceEndSec,
 			startMs: Math.round(span.startSec * 1000),
@@ -753,10 +816,12 @@ function sameInterval(a: Interval, b: Interval): boolean {
 function anchoredRegionsOf(document: AxcutDocument): Array<{ id: string; clipId: string }> {
 	const legacy = document.legacyEditor as Record<string, unknown> | null;
 	const collections: StoredRegion[][] = [
+		...(document.layoutRegions ? [document.layoutRegions] : []),
 		document.zoomRanges as unknown as StoredRegion[],
 		document.annotations as unknown as StoredRegion[],
 		(legacy?.speedRegions as StoredRegion[] | undefined) ?? [],
 		(legacy?.cameraFullscreenRegions as StoredRegion[] | undefined) ?? [],
+		(document.shaderEffectRanges ?? []) as unknown as StoredRegion[],
 	];
 	return collections
 		.flat()
@@ -1021,8 +1086,7 @@ export function moveClip(
 	return withClipsChanged(document, reordered);
 }
 
-// ponytail: duplicate a clip (preserves the original). Used for "split this
-// clip into two" or "make a copy". Mirrors axcut's
+// ponytail: duplicate a clip (preserves the original): "make a copy". Mirrors axcut's
 // apps/server/src/lib/timeline.ts#duplicateClip.
 //
 // The copy takes its own COPY of the original's trims, re-anchored to the new clip id.
@@ -1033,6 +1097,11 @@ export function moveClip(
 // afterwards, which is the point: editing the copy's cut no longer edits the original's.
 // Only ANCHORED trims are copied — an un-anchored one already reaches the copy through
 // the asset-wide fallback, so copying it would cut the same span twice.
+//
+// The modifiers anchored to the clip are copied the same way, across every collection
+// `mapAllRegionCollections` walks; `withClipsChanged` then places the copies on the new
+// clip. Imported audio is left out on purpose: a take is media on its own lane, not an
+// effect on the clip.
 export function duplicateClip(
 	document: AxcutDocument,
 	clipId: string,
@@ -1055,16 +1124,152 @@ export function duplicateClip(
 	const copiedTrims = document.timeline.trimRanges
 		.filter((t) => t.clipId === original.id)
 		.map((t) => ({ ...t, id: createId("trim"), clipId: copy.id }));
+	const withModifiers = mapAllRegionCollections(document, (regions, prefix) =>
+		prefix === "audio"
+			? regions
+			: [
+					...regions,
+					...regions
+						.filter((region) => hasCompleteClipAnchor(region) && region.clipId === original.id)
+						.map((region) => ({ ...region, id: createId(prefix), clipId: copy.id })),
+				],
+	);
 	return withClipsChanged(
 		{
-			...document,
+			...withModifiers,
 			timeline: {
-				...document.timeline,
-				trimRanges: [...document.timeline.trimRanges, ...copiedTrims],
+				...withModifiers.timeline,
+				trimRanges: [...withModifiers.timeline.trimRanges, ...copiedTrims],
 			},
 		},
 		next,
 	);
+}
+
+/**
+ * The single mutator for "place a clip of this asset at this position": the media panel's drop
+ * onto the timeline and the agent's `insertClip`. `index` counts the clips before it (0 first,
+ * `clips.length` last) and is clamped. The new clip goes through `withClipsChanged` like every
+ * other clip edit, so one whose media meets a neighbour's is folded into it. Pure.
+ */
+export function insertAssetClip(
+	document: AxcutDocument,
+	index: number,
+	clip: Pick<AxcutClip, "id" | "assetId" | "sourceStartSec" | "origin" | "reason"> & {
+		sourceEndSec: number;
+	},
+): AxcutDocument {
+	const length = clip.sourceEndSec - clip.sourceStartSec;
+	const clips = [...document.timeline.clips];
+	clips.splice(Math.max(0, Math.min(clips.length, index)), 0, {
+		...clip,
+		timelineStartSec: 0,
+		timelineEndSec: length,
+		wordRefs: [],
+	});
+	const insertionTime =
+		document.timeline.clips[index]?.timelineStartSec ??
+		Math.max(0, (document.timeline.clips.at(-1)?.timelineEndSec ?? 0) - 0.0001);
+	const withLayouts: AxcutDocument = document.layoutRegions?.length
+		? {
+				...document,
+				layoutRegions: [
+					...materializeLayouts(document),
+					{
+						id: createId("layout"),
+						clipId: clip.id,
+						sourceStartSec: clip.sourceStartSec,
+						sourceEndSec: clip.sourceEndSec,
+						startMs: 0,
+						endMs: length * 1000,
+						preset: layoutAt(document, insertionTime),
+					},
+				],
+			}
+		: document;
+	return withClipsChanged(withLayouts, clips);
+}
+
+/**
+ * The single mutator for a clip's crop alone (the agent's crop-only `setClipRange`); with a range,
+ * `setClipSourceRange` takes the crop in the same pass.
+ * `null` clears it back to the full frame rather than storing the identity region. Through
+ * `withClipsChanged`, since crop is the one property that keeps two meeting clips apart. An
+ * unknown `clipId` is a no-op. Pure.
+ */
+export function setClipCrop(
+	document: AxcutDocument,
+	clipId: string,
+	cropRegion: AxcutClipCropRegion | null,
+): AxcutDocument {
+	return withClipsChanged(
+		document,
+		document.timeline.clips.map((c) =>
+			c.id === clipId ? { ...c, cropRegion: cropRegion ?? undefined } : c,
+		),
+	);
+}
+
+/**
+ * The single mutator for a clip's rotation, shared by the Edit clip dialog and the agent's
+ * `setClipRange`: `0` removes the field, `180` sets it. Turning the clip moves its content to
+ * the mirrored point, so the clip's own zoom focus and footage-space privacy blurs (freehand
+ * outline included) follow it; frame-space annotations, text and arrows do not turn. Clamped
+ * at 0 like `turnCropRegion`: a box flush against the far edge would turn to -5e-15.
+ *
+ * It does not relay or fold the clips: the caller follows it with `setClipSourceRange` or
+ * `setClipCrop`, which do, so a clip turned in the same edit that makes its media meet an
+ * upright neighbour is not swallowed by it. An unknown `clipId` is a no-op. Pure.
+ */
+export function setClipRotation(
+	document: AxcutDocument,
+	clipId: string,
+	rotation: ClipRotation,
+): AxcutDocument {
+	const current = document.timeline.clips.find((c) => c.id === clipId);
+	const turning = !!current && clipRotation(current) !== rotation;
+	return {
+		...document,
+		timeline: {
+			...document.timeline,
+			clips: document.timeline.clips.map((c) => {
+				if (c.id !== clipId) return c;
+				const { rotation: _old, ...rest } = c;
+				return rotation === 180 ? { ...rest, rotation: 180 as const } : rest;
+			}),
+		},
+		zoomRanges: turning
+			? document.zoomRanges.map((z) =>
+					z.clipId === clipId
+						? { ...z, focus: { ...z.focus, cx: 1 - z.focus.cx, cy: 1 - z.focus.cy } }
+						: z,
+				)
+			: document.zoomRanges,
+		annotations: turning
+			? document.annotations.map((a) =>
+					a.clipId === clipId && a.type === "blur" && a.space !== "frame"
+						? {
+								...a,
+								position: {
+									x: Math.max(0, 100 - a.position.x - a.size.width),
+									y: Math.max(0, 100 - a.position.y - a.size.height),
+								},
+								...(a.blurData?.freehandPoints
+									? {
+											blurData: {
+												...a.blurData,
+												freehandPoints: a.blurData.freehandPoints.map((p) => ({
+													x: Math.max(0, 100 - p.x),
+													y: Math.max(0, 100 - p.y),
+												})),
+											},
+										}
+									: {}),
+							}
+						: a,
+				)
+			: document.annotations,
+	};
 }
 
 /**
@@ -1074,24 +1279,35 @@ export function duplicateClip(
  * place instead of being re-derived per façade, which is what let the three drift apart
  * (stale width, un-clamped pills). Pure — a plain document→document transform.
  *
- * Recipe: clamp + order the range, zero the clip's timeline extent so `resequenceClips`
- * recomputes its RAW length from the new source window (a raw clip's timeline length equals
- * its source length), lay everything back-to-back, then `rederiveRegionMs` clamps every
- * anchored pill to the clip's kept window (dropping what the trim removed) and refreshes the
- * derived ms of the clips that reflowed. An unknown `clipId` is a no-op.
+ * Recipe: clamp + order the range, refresh the clip's raw timeline length from its new source
+ * window before `withClipsChanged` can join it to a neighbour, lay everything back-to-back,
+ * then `rederiveRegionMs` clamps anchored pills to the kept window (dropping removed content)
+ * and refreshes the derived ms of the clips that reflowed. An unknown `clipId` is a no-op.
+ *
+ * `cropRegion` is the Edit modal's crop, set in the same pass: `undefined` leaves it, `null`
+ * clears it. One pass, because the fold decides on range AND crop together: a range applied
+ * first can fold the clip into a neighbour whose crop the new one would have told apart.
  */
 export function setClipSourceRange(
 	document: AxcutDocument,
 	clipId: string,
 	sourceStartSec: number,
 	sourceEndSec: number,
+	cropRegion?: AxcutClipCropRegion | null,
 ): AxcutDocument {
 	const clamp = (n: number) => (Number.isFinite(n) ? Math.max(0, n) : 0);
 	const lo = Math.min(clamp(sourceStartSec), clamp(sourceEndSec));
 	const hi = Math.max(clamp(sourceStartSec), clamp(sourceEndSec));
 	const arr = document.timeline.clips.map((c) =>
 		c.id === clipId
-			? { ...c, sourceStartSec: lo, sourceEndSec: hi, timelineStartSec: 0, timelineEndSec: 0 }
+			? {
+					...c,
+					sourceStartSec: lo,
+					sourceEndSec: hi,
+					timelineStartSec: 0,
+					timelineEndSec: hi - lo,
+					...(cropRegion === undefined ? {} : { cropRegion: cropRegion ?? undefined }),
+				}
 			: c,
 	);
 	return withClipsChanged(document, arr);
@@ -1117,7 +1333,10 @@ export function removeRegion(document: AxcutDocument, kind: RegionKind, id: stri
 				zoomRanges: dropPillById(document.zoomRanges, id) as AxcutDocument["zoomRanges"],
 			};
 		case "annotation":
-			return { ...document, annotations: dropPillById(document.annotations, id) };
+			return {
+				...document,
+				annotations: dropPillById(document.annotations, id, { annotations: true }),
+			};
 		case "audio":
 			// Not `dropPillById`: an audio track's fragments are grouped by
 			// `trackId`, and deleting the pill has to take the asset with it when
@@ -1141,6 +1360,8 @@ export function removeRegion(document: AxcutDocument, kind: RegionKind, id: stri
 			);
 			return { ...document, legacyEditor: { ...legacy, speedRegions: prev } };
 		}
+		case "layout":
+			return removeLayoutChange(document, id);
 		case "cameraFullscreen": {
 			const legacy = (document.legacyEditor as Record<string, unknown>) ?? {};
 			const prev = dropPillById(
@@ -1162,6 +1383,12 @@ export function removeRegion(document: AxcutDocument, kind: RegionKind, id: stri
 				screenMotionRegions: document.screenMotionRegions.filter((region) => region.id !== id),
 			};
 		}
+		case "shaderEffect":
+			// The definition goes with its last region: no dead code stays in the document.
+			return pruneUnusedShaderEffects({
+				...document,
+				shaderEffectRanges: dropPillById(document.shaderEffectRanges ?? [], id),
+			});
 		default: {
 			// ponytail: exhaustive — TS errors here if a new RegionKind is added.
 			const exhaustive: never = kind;
@@ -1213,6 +1440,14 @@ const EDIT_REGIONS: Record<
 	cameraFullscreen: {
 		count: (d) => legacyRegionCount(d, "cameraFullscreenRegions"),
 		clear: (d) => withLegacyRegionsCleared(d, "cameraFullscreenRegions"),
+	},
+	layout: {
+		count: (d) => Math.max(0, layoutRuns(d).length - 1),
+		clear: (d) => ({ ...d, layoutRegions: [] }),
+	},
+	shaderEffect: {
+		count: (d) => (d.shaderEffectRanges ?? []).length,
+		clear: (d) => ({ ...d, shaderEffectRanges: [], shaderEffects: [] }),
 	},
 };
 
@@ -1302,9 +1537,9 @@ function joinContiguous(clips: AxcutClip[]): {
 	return { clips: out, absorbed };
 }
 
-/** Same media, media timecodes that meet, same framing. Crop is the only property a clip
- *  carries that two otherwise-identical neighbours could legitimately disagree on, so it is
- *  the whole of the guard. */
+/** Same media, media timecodes that meet, same framing. Crop and rotation are the only
+ *  properties a clip carries that two otherwise-identical neighbours could legitimately
+ *  disagree on, so they are the whole of the guard. */
 function joinable(left: AxcutClip, right: AxcutClip): boolean {
 	// A deliberate cut survives every later clip edit: the user said these are two shots.
 	if (left.hardCutAfter === true) return false;
@@ -1312,7 +1547,8 @@ function joinable(left: AxcutClip, right: AxcutClip): boolean {
 		left.assetId === right.assetId &&
 		left.sourceEndSec !== undefined &&
 		Math.abs(left.sourceEndSec - right.sourceStartSec) < 1e-6 &&
-		JSON.stringify(left.cropRegion ?? null) === JSON.stringify(right.cropRegion ?? null)
+		JSON.stringify(left.cropRegion ?? null) === JSON.stringify(right.cropRegion ?? null) &&
+		(left.rotation ?? 0) === (right.rotation ?? 0)
 	);
 }
 
@@ -1384,15 +1620,20 @@ export function reanchorAcrossCut(
  *  zoom, an annotation, an audio take and a camera or screen move all name a clip the same
  *  way, and an id that no longer exists has to stop being named. */
 function reanchorRows(document: AxcutDocument, absorbed: Map<string, string>): AxcutDocument {
-	const moved = mapAllRegionCollections(document, (regions) =>
+	const relabel = <T extends StoredRegion>(regions: T[]): T[] =>
 		regions.map((region) =>
 			hasCompleteClipAnchor(region) && absorbed.has(region.clipId)
 				? { ...region, clipId: absorbed.get(region.clipId) as string }
 				: region,
-		),
-	);
+		);
+	const moved = mapAllRegionCollections(document, relabel);
 	return {
 		...moved,
+		// Relabelled and nothing more. The walk above also re-cuts every take, but against the
+		// clips as they were, which put the absorbed id straight back and the rederive that
+		// follows dropped what the absorbed clip carried (#1011). That rederive re-cuts them
+		// against the joined clips.
+		audioTracks: relabel(document.audioTracks),
 		timeline: {
 			...moved.timeline,
 			trimRanges: moved.timeline.trimRanges.map((trim) =>

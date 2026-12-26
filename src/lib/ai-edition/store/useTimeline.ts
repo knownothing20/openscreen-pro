@@ -3,7 +3,7 @@
 // speed regions. Each add creates a 2-second region at the current playhead
 // (a reasonable default for the user to then resize).
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { toFileUrl } from "@/components/video-editor/projectPersistence";
 import type {
@@ -18,6 +18,7 @@ import {
 	zoomSpotlightDefaults,
 	zoomSpotlightOf,
 } from "@/lib/ai-edition/timeline/zoomSpotlight";
+import type { LayoutPreset } from "../../layoutTypes";
 import { DEFAULT_TEXT_PLATE } from "../annotations/background";
 import { fitTextBox } from "../annotations/placement";
 import { parseCameraMotionRegion } from "../cameraMotion/parse";
@@ -26,6 +27,7 @@ import {
 	DEFAULT_CAMERA_MOTION_TIMING,
 } from "../cameraMotion/presets";
 import type { CameraMotionRegionTiming, CameraMotionTarget } from "../cameraMotion/resolve";
+import type { ClipRotation } from "../clipRotation";
 import {
 	collapseTracksToPills,
 	patchAudioTrack,
@@ -35,6 +37,15 @@ import {
 } from "../document/audioTracks";
 import { createId } from "../document/ids";
 import {
+	addLayoutChange as addLayoutChangeInDocument,
+	applyLayoutSpan,
+	defaultLayoutPreset,
+	layoutRuns as getLayoutRuns,
+	legacyCameraRegions,
+	moveLayoutBoundary as moveLayoutBoundaryInDocument,
+	setLayoutPreset as setLayoutPresetInDocument,
+} from "../document/layout";
+import {
 	removeMarker as removeMarkerInDocument,
 	setMarkerLabel as setMarkerLabelInDocument,
 } from "../document/markers";
@@ -43,6 +54,7 @@ import {
 	clearEditRegions,
 	countEditRegions,
 	duplicateClip as duplicateClipInDocument,
+	insertAssetClip,
 	moveClip as moveClipInDocument,
 	PLACEHOLDER_DURATION_SEC,
 	type RegionKind,
@@ -51,11 +63,16 @@ import {
 	removeClip as removeClipInDocument,
 	removeRegion as removeRegionInDocument,
 	resequenceClips,
+	setClipRotation,
 	setClipSourceRange,
-	withClipsChanged,
 } from "../document/timeline";
 import { defaultOpeningSequence, type OpeningSequence } from "../opening/opening";
-import type { AxcutAudioTrack, AxcutClipCropRegion, AxcutDocument } from "../schema";
+import type {
+	AxcutAudioTrack,
+	AxcutClipCropRegion,
+	AxcutDocument,
+	AxcutShaderEffectRange,
+} from "../schema";
 import { parseScreenMotionRegion } from "../screenMotion/parse";
 import {
 	DEFAULT_SCREEN_MOTION_TIMING,
@@ -67,14 +84,25 @@ import type {
 	ScreenMotionRegionTiming,
 	ScreenMotionTarget,
 } from "../screenMotion/resolve";
+import {
+	findShaderEffect,
+	pruneUnusedShaderEffects,
+	storedShaderEffectValues,
+} from "../shaderEffects";
 import { appendAutoZoomSuggestions } from "../timeline/apply-auto-zooms";
 import { hasAnyClipWithCamera } from "../timeline/camera";
 import { probeAudioDuration, probeVideoDimensions, probeVideoDuration } from "../timeline/duration";
+import {
+	type AnnotationTrackDrop,
+	annotationDropLayers,
+	annotationTrackPills,
+} from "../timeline/regionTracks";
 import {
 	anchorRegionsWithDerivedMs,
 	dropPillsByIds,
 	replacePillSpan,
 	resolvePillIds,
+	resolveRegionIds,
 } from "../timeline/timelineMap";
 import { dropTrimPillsByIds, resolveTimelineSpanToTrim } from "../timeline/trim-mapping";
 import { MAX_ZOOM_SCALE, MIN_ZOOM_SCALE } from "../timeline/zoom-scale";
@@ -111,6 +139,12 @@ const DEFAULT_NEW_REGION_SEC = 2;
  *                     not add a second, unrelated message on top.
  */
 export type PasteMotionOutcome = "saved" | "unchanged" | "invalidTarget" | "saveFailed";
+// The on-load dimension backfill runs in the background, so it can wait far longer than an
+// insert's 5 s probe. It has to: the Linux recorder writes fragmented MP4 with no index, and
+// Chromium walks every fragment before `loadedmetadata`, which takes well past 5 s on a long
+// take (#1610). A failure is retried on a later document change, a bounded number of times.
+const DIMS_PROBE_TIMEOUT_MS = 60_000;
+const DIMS_PROBE_ATTEMPTS = 3;
 
 // NaN-guarded floors. Timeline inputs arrive from drag deltas and persisted
 // documents, both of which can carry NaN; every action needs the same guard.
@@ -131,18 +165,19 @@ interface RegionHandle {
 	id: string;
 }
 
-type Clip = AxcutDocument["timeline"]["clips"][number];
-
 /**
- * Patch every region under the pill `id` belongs to. A payload edit must hit them all,
- * or the pieces of one pill would disagree — and then, by the merge rule, visibly split.
+ * Patch the region `id` belongs to: every fragment of it across clip junctions, or the
+ * pieces of one region would disagree and, by the merge rule, visibly split. Not the whole
+ * pill: a region that merely matches and touches it is another region, left alone so the
+ * pill separates (#1017, see `resolveRegionIds`).
  */
-function patchPillById<T extends { id: string; startMs: number; endMs: number }>(
+function patchRegionById<T extends { id: string; startMs: number; endMs: number; clipId?: string }>(
 	regions: T[],
 	id: string,
 	patch: Partial<T>,
+	annotations = false,
 ): T[] {
-	const under = new Set(resolvePillIds(regions, id));
+	const under = new Set(resolveRegionIds(regions, id, 0.001, { annotations }));
 	return regions.map((r) => (under.has(r.id) ? { ...r, ...patch } : r));
 }
 
@@ -195,6 +230,40 @@ function playheadSec(): number {
 function focusEffectDefaults(): FocusEffect {
 	return { ...FOCUS_EFFECT_DEFAULT, center: { ...FOCUS_EFFECT_DEFAULT.center } };
 }
+/** What the inspector changes on an effect region: its parameter values, or its target. */
+export interface ShaderEffectPatch {
+	values?: Record<string, unknown>;
+	target?: AxcutShaderEffectRange["target"];
+}
+
+/** Every fragment of the effect pill `id` (one region, cut at clip boundaries), patched alike so
+ *  it stays one pill. Values keep only what differs from the definition's defaults. `null` when
+ *  the region or its definition is gone. */
+function patchShaderEffectPill(
+	doc: AxcutDocument,
+	id: string,
+	patch: ShaderEffectPatch,
+): AxcutDocument | null {
+	const ranges = doc.shaderEffectRanges ?? [];
+	const region = ranges.find((r) => r.id === id);
+	const definition = region ? findShaderEffect(doc, region.effectId) : null;
+	if (!region || !definition) return null;
+	const ids = new Set(resolvePillIds(ranges, id));
+	return {
+		...doc,
+		shaderEffectRanges: ranges.map((r) =>
+			ids.has(r.id)
+				? {
+						...r,
+						...(patch.values
+							? { values: storedShaderEffectValues(definition, { ...r.values, ...patch.values }) }
+							: {}),
+						...(patch.target ? { target: patch.target } : {}),
+					}
+				: r,
+		),
+	};
+}
 
 export function useTimeline() {
 	const ts = useScopedT("settings");
@@ -245,6 +314,8 @@ export function useTimeline() {
 	// drag on one pane leave a stale rollback for the other.
 	const openingRollbackRef = useRef<AxcutDocument | null>(null);
 	const openingLiveRef = useRef<AxcutDocument | null>(null);
+	const shaderEffectRollbackRef = useRef<AxcutDocument | null>(null);
+	const shaderEffectLiveRef = useRef<AxcutDocument | null>(null);
 
 	// A drag does not always end in a commit: `ZoomFocusOverlay` unmounts the moment
 	// `focusMode` flips to "auto", so `endDrag` never runs and the snapshot outlives the
@@ -261,6 +332,8 @@ export function useTimeline() {
 		annotationLiveRef.current = null;
 		motionTargetRollbackRef.current = null;
 		motionTargetLiveRef.current = null;
+		shaderEffectRollbackRef.current = null;
+		shaderEffectLiveRef.current = null;
 	}, [projectId]);
 
 	const hasDoc = document !== null && projectId !== null;
@@ -286,10 +359,14 @@ export function useTimeline() {
 	// cropped clip could show under ORIGINAL while an un-probed 16:9 sibling was missing entirely.
 	// Probe once on load and persist via saveDocument with `history: false` (a write the user
 	// never made must not be what the next Ctrl+Z reverses), so the fix sticks and every consumer
-	// agrees without each re-probing on its own (what the export dialog used to do). Attempt each
-	// asset at most once per session, even on failure, so a file that can't be probed doesn't
-	// spin the effect on every document change.
+	// agrees without each re-probing on its own (what the export dialog used to do). A failed
+	// probe is tried again on a later document change, up to DIMS_PROBE_ATTEMPTS per session, so
+	// one slow open is not final (#1610) and an unreadable file still doesn't spin the effect.
 	const probedAssetIdsRef = useRef<Set<string>>(new Set());
+	const dimsProbeAttemptsRef = useRef<Map<string, number>>(new Map());
+	// Batches write one after another: two that waited on the same save would each re-read the
+	// same document, and the second save would drop the first one's dimensions.
+	const dimsWriteRef = useRef<Promise<void>>(Promise.resolve());
 	useEffect(() => {
 		if (!document) return;
 		const usedAssetIds = new Set(document.timeline.clips.map((c) => c.assetId));
@@ -307,7 +384,8 @@ export function useTimeline() {
 			(a) =>
 				usedAssetIds.has(a.id) &&
 				(needsScreen(a) || needsCamera(a)) &&
-				!probedAssetIdsRef.current.has(a.id),
+				!probedAssetIdsRef.current.has(a.id) &&
+				(dimsProbeAttemptsRef.current.get(a.id) ?? 0) < DIMS_PROBE_ATTEMPTS,
 		);
 		if (missing.length === 0) return;
 		// No cleanup cancels this. The effect re-runs on EVERY document change, and a fresh
@@ -320,54 +398,86 @@ export function useTimeline() {
 		void (async () => {
 			type Dims = { width: number; height: number };
 			const probed: Record<string, { video?: Dims; camera?: Dims }> = {};
+			// Reserve the whole batch before the first await: a run triggered while an earlier
+			// asset is still probing must not pick up a later one and probe it twice.
+			for (const a of missing) probedAssetIdsRef.current.add(a.id);
+			// A path toFileUrl cannot encode (a lone surrogate throws) is a failed probe, not a
+			// throw that skips the cleanup below and strands the whole reserved batch.
+			const probe = async (path: string) => {
+				try {
+					return await probeVideoDimensions(toFileUrl(path), DIMS_PROBE_TIMEOUT_MS);
+				} catch {
+					return null;
+				}
+			};
 			for (const a of missing) {
-				probedAssetIdsRef.current.add(a.id);
 				const entry: { video?: Dims; camera?: Dims } = {};
+				let failed = false;
 				if (needsScreen(a)) {
-					const dims = await probeVideoDimensions(toFileUrl(a.originalPath));
+					const dims = await probe(a.originalPath);
 					if (dims) entry.video = dims;
+					else failed = true;
 				}
 				// Probed independently of the screen: one file being unreadable must not cost
 				// the other its dimensions, and a camera-less asset simply skips this.
 				if (a.cameraTrack && needsCamera(a)) {
-					const dims = await probeVideoDimensions(toFileUrl(a.cameraTrack.sourcePath));
+					const dims = await probe(a.cameraTrack.sourcePath);
 					if (dims) entry.camera = dims;
+					else failed = true;
 				}
 				if (entry.video || entry.camera) probed[a.id] = entry;
+				// Unmarked so a later document change retries what is still missing. Only a failed
+				// probe counts toward the limit: a save deferred below must stay retryable.
+				if (failed) {
+					probedAssetIdsRef.current.delete(a.id);
+					dimsProbeAttemptsRef.current.set(a.id, (dimsProbeAttemptsRef.current.get(a.id) ?? 0) + 1);
+				}
 			}
 			if (Object.keys(probed).length === 0) return;
-			// The store only takes a document once its save returns, so a write still in flight
-			// (the fresh-recording auto-zooms, typically) is invisible here. Building on the store
-			// before it lands and saving after it would erase it. Wait it out; on a timeout,
-			// write nothing and let a later run probe again.
-			if ((await waitForDocumentSaves()) === "timeout") {
-				for (const id of Object.keys(probed)) probedAssetIdsRef.current.delete(id);
-				return;
-			}
-			// Re-read fresh state so a concurrent edit made while probing isn't stomped.
-			const current = useProjectStore.getState().document;
-			if (!current || current.project.id !== originatingProjectId) return;
-			// `history: false` — see the comment above: a backfill nobody asked for must
-			// not become the thing the next Ctrl+Z reverses.
-			await useProjectStore.getState().saveDocument(
-				{
-					...current,
-					assets: current.assets.map((a) => {
-						const found = probed[a.id];
-						if (!found) return a;
-						return {
-							...a,
-							...(found.video
-								? { video: { codec: "unknown", fps: 0, ...a.video, ...found.video } }
-								: {}),
-							...(found.camera && a.cameraTrack
-								? { cameraTrack: { ...a.cameraTrack, ...found.camera } }
-								: {}),
-						};
-					}),
-				},
-				{ history: false },
-			);
+			dimsWriteRef.current = dimsWriteRef.current
+				.then(async () => {
+					// The store only takes a document once its save returns, so a write still in flight
+					// (the fresh-recording auto-zooms, typically) is invisible here. Building on the store
+					// before it lands and saving after it would erase it. Wait it out; on a timeout,
+					// write nothing and let a later run probe again.
+					if ((await waitForDocumentSaves()) === "timeout") {
+						for (const id of Object.keys(probed)) probedAssetIdsRef.current.delete(id);
+						return;
+					}
+					// Re-read fresh state so a concurrent edit made while probing isn't stomped.
+					const current = useProjectStore.getState().document;
+					if (!current || current.project.id !== originatingProjectId) return;
+					// `history: false` — see the comment above: a backfill nobody asked for must
+					// not become the thing the next Ctrl+Z reverses.
+					const saved = await saveWithDeadline(
+						useProjectStore.getState().saveDocument(
+							{
+								...current,
+								assets: current.assets.map((a) => {
+									const found = probed[a.id];
+									if (!found) return a;
+									return {
+										...a,
+										...(found.video
+											? { video: { codec: "unknown", fps: 0, ...a.video, ...found.video } }
+											: {}),
+										...(found.camera && a.cameraTrack
+											? { cameraTrack: { ...a.cameraTrack, ...found.camera } }
+											: {}),
+									};
+								}),
+							},
+							{ history: false },
+						),
+					);
+					// A failed save (disk full, say), or one that never settles, leaves the dims unwritten:
+					// a later change retries them without counting a failed probe. The deadline keeps a
+					// hung save from stalling every batch queued behind it.
+					if (saved !== true)
+						for (const id of Object.keys(probed)) probedAssetIdsRef.current.delete(id);
+				})
+				// A failed write must not stall the next batch.
+				.catch(() => undefined);
 		})();
 	}, [document]);
 
@@ -566,7 +676,7 @@ export function useTimeline() {
 					textAlign: "center",
 					textAnimation: "none",
 				},
-				zIndex: document.annotations.length + 1,
+				zIndex: Math.max(0, ...document.annotations.map((a) => a.zIndex)) + 1,
 			};
 			const frameAspect = resolveAspectRatioValue(
 				document,
@@ -1180,23 +1290,50 @@ export function useTimeline() {
 			if (!hasAnyClipWithCamera(document.assets, document.timeline.clips)) return;
 			const timeMs = Math.round(playheadSec() * 1000);
 			const endMs = timeMs + Math.round(durationSec * 1000);
-			const legacy = (document.legacyEditor as Record<string, unknown>) ?? {};
-			const prev = (legacy.cameraFullscreenRegions as unknown[]) ?? [];
-			const next: AxcutDocument = {
-				...document,
-				legacyEditor: {
-					...legacy,
-					cameraFullscreenRegions: [
-						...prev,
-						...anchorRegionsWithDerivedMs(
-							[{ id: createId("camfull"), startMs: timeMs, endMs }],
-							document.timeline.clips,
-							() => createId("camfull"),
-						),
-					],
-				},
-			};
+			const next = applyLayoutSpan(document, timeMs / 1000, endMs / 1000, "camera-only");
 			await saveDocument(next, { history: true });
+		},
+		[document, saveDocument],
+	);
+
+	const addLayoutChange = useCallback(
+		async (preset: LayoutPreset, timeSec = playheadSec()) => {
+			if (!document) return;
+			const next = addLayoutChangeInDocument(document, timeSec, preset);
+			if (next === document) return;
+			if (!(await saveDocument(next, { history: true }))) return;
+			const run = getLayoutRuns(next).find((r) => timeSec >= r.start && timeSec < r.end);
+			setClipSelection(null);
+			if (run && (getLayoutRuns(next).length > 1 || run.member.legacyCamera)) {
+				setClipSelection(null);
+				setSelection({ kind: "layout", id: run.ids[0] });
+				setMultiSelection([{ kind: "layout", id: run.ids[0] }]);
+			} else {
+				setSelection(null);
+				setMultiSelection([]);
+			}
+		},
+		[document, saveDocument],
+	);
+
+	const setLayoutPreset = useCallback(
+		async (id: string, preset: LayoutPreset) => {
+			if (!document) return;
+			const next = setLayoutPresetInDocument(document, id, preset);
+			if (next === document) return;
+			if (!(await saveDocument(next, { history: true }))) return;
+			// A merge can retire the selected fragment's id.
+			setSelection(null);
+			setMultiSelection([]);
+		},
+		[document, saveDocument],
+	);
+
+	const moveLayoutBoundary = useCallback(
+		async (id: string, timeSec: number) => {
+			if (!document) return;
+			const next = moveLayoutBoundaryInDocument(document, id, timeSec);
+			if (next !== document) await saveDocument(next, { history: true });
 		},
 		[document, saveDocument],
 	);
@@ -1365,7 +1502,7 @@ export function useTimeline() {
 				saveDocument(
 					{
 						...doc,
-						zoomRanges: patchPillById(doc.zoomRanges, id, patch) as AxcutDocument["zoomRanges"],
+						zoomRanges: patchRegionById(doc.zoomRanges, id, patch) as AxcutDocument["zoomRanges"],
 					},
 					{ history: true, historyBase },
 				),
@@ -1425,7 +1562,7 @@ export function useTimeline() {
 			};
 			const next: AxcutDocument = {
 				...doc,
-				zoomRanges: patchPillById(doc.zoomRanges, id, {
+				zoomRanges: patchRegionById(doc.zoomRanges, id, {
 					focus: edit.focus,
 				}) as AxcutDocument["zoomRanges"],
 			};
@@ -1481,7 +1618,7 @@ export function useTimeline() {
 				// again. When the writes since carried the focus along, there is nothing to add.
 				next = {
 					...doc,
-					zoomRanges: patchPillById(doc.zoomRanges, edit.id, {
+					zoomRanges: patchRegionById(doc.zoomRanges, edit.id, {
 						focus: edit.focus,
 					}) as AxcutDocument["zoomRanges"],
 				};
@@ -1616,22 +1753,41 @@ export function useTimeline() {
 	);
 
 	const updateAnnotationSpan = useCallback(
-		async (id: string, startMs: number, endMs: number) => {
+		async (id: string, startMs: number, endMs: number, drop?: AnnotationTrackDrop) => {
 			if (!document) return;
-			const s = finiteMs(startMs);
-			const e = finiteMs(endMs);
-			const next: AxcutDocument = {
-				...document,
-				annotations: replacePillSpan(
-					document.annotations,
-					id,
-					Math.min(s, e),
-					Math.max(s, e),
-					document.timeline.clips,
-					() => createId("ann"),
-				),
-			};
-			await saveDocument(next, { history: true });
+			const s = Math.min(finiteMs(startMs), finiteMs(endMs));
+			const e = Math.max(finiteMs(startMs), finiteMs(endMs));
+			const pills = annotationTrackPills(document.annotations);
+			const pill = pills.find((p) => p.ids.includes(id));
+			if (!pill) return;
+			const layers = drop
+				? annotationDropLayers(pills, pill.id, { start: s / 1000, end: e / 1000 }, drop)
+				: new Map<string, number>();
+			const layerByRegion = new Map(
+				pills.flatMap((p) => p.ids.map((regionId) => [regionId, layers.get(p.id)] as const)),
+			);
+			const annotations = document.annotations.map((a) => {
+				const layer = layerByRegion.get(a.id);
+				return layer === undefined ? a : { ...a, zIndex: layer };
+			});
+			// Span and compositing order persist together as one undo step.
+			await saveDocument(
+				{
+					...document,
+					annotations: replacePillSpan(
+						annotations,
+						id,
+						s,
+						e,
+						document.timeline.clips,
+						() => createId("ann"),
+						0.001,
+						{},
+						{ annotations: true },
+					),
+				},
+				{ history: true },
+			);
 		},
 		[document, saveDocument],
 	);
@@ -1648,7 +1804,7 @@ export function useTimeline() {
 			if (annotationLiveRef.current !== doc) annotationRollbackRef.current = doc;
 			const next: AxcutDocument = {
 				...doc,
-				annotations: patchPillById(doc.annotations, id, patch),
+				annotations: patchRegionById(doc.annotations, id, patch, true),
 			};
 			setDocument(next, { history: false });
 			annotationLiveRef.current = next;
@@ -1724,30 +1880,87 @@ export function useTimeline() {
 			if (!document) return;
 			const s = finiteMs(startMs);
 			const e = finiteMs(endMs);
-			const legacy = (document.legacyEditor as Record<string, unknown>) ?? {};
-			const prev = ((legacy.cameraFullscreenRegions as unknown[]) ?? []) as Array<{
-				id: string;
-				startMs: number;
-				endMs: number;
-			}>;
+			const runs = getLayoutRuns(document);
+			const index = runs.findIndex((r) => r.ids.includes(id));
+			if (index < 0) return;
+			const base = applyLayoutSpan(
+				document,
+				runs[index].start,
+				runs[index].end,
+				runs[index - 1]?.member.preset ?? defaultLayoutPreset(document),
+			);
+			const next = applyLayoutSpan(
+				base,
+				Math.min(s, e) / 1000,
+				Math.max(s, e) / 1000,
+				"camera-only",
+			);
+			await saveDocument(next, { history: true });
+		},
+		[document, saveDocument],
+	);
+
+	const updateShaderEffectSpan = useCallback(
+		async (id: string, startMs: number, endMs: number) => {
+			if (!document) return;
+			const s = finiteMs(startMs);
+			const e = finiteMs(endMs);
+			// Clamped against the neighbouring effects: one effect runs at a time.
 			const next: AxcutDocument = {
 				...document,
-				legacyEditor: {
-					...legacy,
-					cameraFullscreenRegions: replacePillSpan(
-						prev,
-						id,
-						Math.min(s, e),
-						Math.max(s, e),
-						document.timeline.clips,
-						() => createId("camfull"),
-					),
-				},
+				shaderEffectRanges: replacePillSpan(
+					document.shaderEffectRanges ?? [],
+					id,
+					Math.min(s, e),
+					Math.max(s, e),
+					document.timeline.clips,
+					() => createId("fxr"),
+				),
 			};
 			await saveDocument(next, { history: true });
 		},
 		[document, saveDocument],
 	);
+
+	// A discrete inspector edit (the target, a toggle): one save, one undo step.
+	const updateShaderEffect = useCallback(
+		async (id: string, patch: ShaderEffectPatch) => {
+			if (!document) return;
+			const next = patchShaderEffectPill(document, id, patch);
+			if (next) await saveDocument(next, { history: true });
+		},
+		[document, saveDocument],
+	);
+
+	// A continuous one (a slider, a colour): local writes while it lasts, then one save and one
+	// undo step from `commitShaderEffectChange`. The annotations' live path, for effects.
+	const updateShaderEffectLive = useCallback(
+		(id: string, patch: ShaderEffectPatch) => {
+			const doc = useProjectStore.getState().document;
+			if (!doc) return;
+			const next = patchShaderEffectPill(doc, id, patch);
+			if (!next) return;
+			if (shaderEffectLiveRef.current !== doc) shaderEffectRollbackRef.current = doc;
+			setDocument(next, { history: false });
+			shaderEffectLiveRef.current = next;
+		},
+		[setDocument],
+	);
+
+	// `commitAnnotationChange`, for the effect refs: the pre-gesture document is the undo
+	// target, recorded only if the write lands, and put back if it does not.
+	const commitShaderEffectChange = useCallback(async () => {
+		const doc = useProjectStore.getState().document;
+		if (!doc) return;
+		const rollback = shaderEffectLiveRef.current === doc ? shaderEffectRollbackRef.current : null;
+		shaderEffectRollbackRef.current = null;
+		shaderEffectLiveRef.current = null;
+		if (!(await saveDocument(doc, { history: true, historyBase: rollback })) && rollback) {
+			useProjectStore.setState((state) =>
+				state.document === doc ? { document: rollback, revision: state.revision + 1 } : {},
+			);
+		}
+	}, [saveDocument]);
 
 	const updateSpeedValue = useCallback(
 		async (id: string, speed: number) => {
@@ -1763,7 +1976,7 @@ export function useTimeline() {
 				...document,
 				legacyEditor: {
 					...legacy,
-					speedRegions: patchPillById(prev, id, { speed }),
+					speedRegions: patchRegionById(prev, id, { speed }),
 				},
 			};
 			await saveDocument(next, { history: true });
@@ -1822,6 +2035,9 @@ export function useTimeline() {
 			const cameraFullscreenIds = new Set(
 				handles.filter((h) => h.kind === "cameraFullscreen").map((h) => h.id),
 			);
+			const shaderEffectIds = new Set(
+				handles.filter((h) => h.kind === "shaderEffect").map((h) => h.id),
+			);
 			const legacy = (document.legacyEditor as Record<string, unknown>) ?? {};
 			const prevSpeed = dropPillsByIds(
 				(legacy.speedRegions as Array<{ id: string; startMs: number; endMs: number }>) ?? [],
@@ -1832,10 +2048,18 @@ export function useTimeline() {
 					[],
 				cameraFullscreenIds,
 			);
-			const next: AxcutDocument = {
+			let next: AxcutDocument = pruneUnusedShaderEffects({
 				...document,
 				zoomRanges: dropPillsByIds(document.zoomRanges, zoomIds) as AxcutDocument["zoomRanges"],
-				annotations: dropPillsByIds(document.annotations, annotationIds),
+				annotations: dropPillsByIds(document.annotations, annotationIds, { annotations: true }),
+				...(shaderEffectIds.size > 0
+					? {
+							shaderEffectRanges: dropPillsByIds(
+								document.shaderEffectRanges ?? [],
+								shaderEffectIds,
+							),
+						}
+					: {}),
 				timeline: {
 					...document.timeline,
 					// Whole-pill delete, same as the zoom/annotation lines above — a trim grown
@@ -1851,7 +2075,13 @@ export function useTimeline() {
 					speedIds.size > 0 || cameraFullscreenIds.size > 0
 						? { ...legacy, speedRegions: prevSpeed, cameraFullscreenRegions: prevCameraFullscreen }
 						: document.legacyEditor,
-			};
+			});
+			// Layout deletion closes a change; it must never punch a hole in the partition.
+			const layoutIds = new Set(handles.filter((h) => h.kind === "layout").map((h) => h.id));
+			for (const run of getLayoutRuns(next).reverse()) {
+				if (run.ids.some((id) => layoutIds.has(id)))
+					next = removeRegionInDocument(next, "layout", run.ids[0]);
+			}
 			if (!(await saveDocument(next, { history: true }))) return;
 			setSelection(null);
 			setMultiSelection([]);
@@ -1998,6 +2228,11 @@ export function useTimeline() {
 	// section was never touched (leave the stored value alone); `null` clears it back to
 	// "no crop" (full frame) rather than storing the identity region explicitly.
 	//
+	// Rotation follows the same rule: `undefined` leaves the stored value, `0` removes the
+	// field, `180` sets it. It goes in before the source range, because `setClipSourceRange`
+	// joins contiguous clips: a trim that makes the media meet an upright neighbour must not
+	// let that neighbour swallow a clip turned in the same Apply.
+	//
 	// The document is read from the store, not off the render closure, so this composes
 	// with `useSequentialTimelineOps`: queued behind another timeline write, it still sees
 	// what that write committed. Same reason as `setTrimEntries` / `insertClipAt`.
@@ -2007,22 +2242,12 @@ export function useTimeline() {
 			sourceStartSec: number,
 			sourceEndSec: number,
 			cropRegion?: AxcutClipCropRegion | null,
+			rotation?: ClipRotation,
 		) => {
 			const doc = useProjectStore.getState().document;
 			if (!doc) return;
-			const ranged = setClipSourceRange(doc, clipId, sourceStartSec, sourceEndSec);
-			const next: AxcutDocument =
-				cropRegion === undefined
-					? ranged
-					: {
-							...ranged,
-							timeline: {
-								...ranged.timeline,
-								clips: ranged.timeline.clips.map((c) =>
-									c.id === clipId ? { ...c, cropRegion: cropRegion ?? undefined } : c,
-								),
-							},
-						};
+			const turned = rotation === undefined ? doc : setClipRotation(doc, clipId, rotation);
+			const next = setClipSourceRange(turned, clipId, sourceStartSec, sourceEndSec, cropRegion);
 			await saveDocument(next, { history: true });
 		},
 		[saveDocument],
@@ -2088,9 +2313,9 @@ export function useTimeline() {
 					...(needsDims ? { video: { codec: "unknown", fps: 0, ...a.video, ...probedDims } } : {}),
 				};
 			});
-			// `history: false`. Nothing about this write is a user action: `addAsset` never
-			// populates `durationSec`, so EVERY freshly imported asset lands at the 60s
-			// placeholder and fires this probe. Recording it put a placeholder-length clip
+			// `history: false`. Nothing about this write is a user action: an asset whose
+			// import probe failed (or one from an older project) has no `durationSec`, so it
+			// lands at the 60s placeholder and fires this probe. Recording it put a placeholder-length clip
 			// on the undo stack a beat after the drop, so the first Ctrl+Z snapped the clip
 			// back to 60s instead of removing it — and a probe resolving after the user
 			// had already undone wiped `future`, destroying redo from a background write.
@@ -2127,22 +2352,15 @@ export function useTimeline() {
 			// durationSec we use it; otherwise we fall back to the placeholder
 			// and let the background probe correct it.
 			const knownDuration = asset.durationSec ?? PLACEHOLDER_DURATION_SEC;
-			const newClip: Clip = {
+			const newClip = {
 				id: createId("clip"),
 				assetId,
 				sourceStartSec: 0,
 				sourceEndSec: knownDuration,
-				timelineStartSec: 0,
-				timelineEndSec: knownDuration,
-				wordRefs: [],
-				origin: "user",
+				origin: "user" as const,
 				reason: "Inserted from media panel",
 			};
-			const oldClips = currentDoc.timeline.clips;
-			const arr = [...oldClips];
-			const at = Math.max(0, Math.min(arr.length, index));
-			arr.splice(at, 0, newClip);
-			const finalDoc = withClipsChanged(currentDoc, arr);
+			const finalDoc = insertAssetClip(currentDoc, index, newClip);
 			if (!(await saveDocument(finalDoc, { history: true }))) return;
 			setClipSelection(newClip.id);
 
@@ -2238,14 +2456,15 @@ export function useTimeline() {
 		? readSpeedRegions<{ id: string; startMs: number; endMs: number; speed: number }>(document)
 		: [];
 
-	const cameraFullscreenRegions = hasDoc
-		? (((document.legacyEditor as Record<string, unknown> | null)
-				?.cameraFullscreenRegions as Array<{
-				id: string;
-				startMs: number;
-				endMs: number;
-			}>) ?? [])
-		: [];
+	const cameraFullscreenRegions = useMemo(
+		() => (document ? legacyCameraRegions(document) : []),
+		[document],
+	);
+	const layoutSegments = useMemo(() => (document ? getLayoutRuns(document) : []), [document]);
+
+	// One region per effect, never two at once; each names its definition.
+	const shaderEffectRanges = hasDoc ? (document.shaderEffectRanges ?? []) : [];
+	const shaderEffects = hasDoc ? (document.shaderEffects ?? []) : [];
 
 	// --- Timeline audio tracks (issue #350) -------------------------------------
 	// CLIP-ANCHORED like every region above: one user-visible track is one pill
@@ -2324,7 +2543,15 @@ export function useTimeline() {
 	// track's own — `anchorAudioTrackFragments` re-derives each fragment's
 	// advance from the new geometry.
 	const placeAudioTrack = useCallback(
-		async (trackId: string, span: { startMs: number; endMs: number; offsetMs?: number }) => {
+		async (
+			trackId: string,
+			span: {
+				startMs: number;
+				endMs: number;
+				offsetMs?: number;
+				mode?: "move" | "resize" | "resize-start" | "slip";
+			},
+		) => {
 			const doc = useProjectStore.getState().document;
 			if (!doc) return;
 			// The door replaces the whole group, so the survivors no longer need naming here.
@@ -2346,12 +2573,13 @@ export function useTimeline() {
 			// A resize stops the dragged edge at the neighbour; a move keeps the take's
 			// duration and parks it against the wall. Cropping a take because it was
 			// dragged somewhere crowded would lose audio the user never asked to lose.
-			const next = placeAudioTrackInDocument(
-				doc,
-				moved,
-				() => createId("audio"),
-				span.offsetMs === undefined ? "move" : "resize",
-			);
+			const lengthChanged = moved.endMs - moved.startMs !== pill.endMs - pill.startMs;
+			const placementMode =
+				span.mode ?? (lengthChanged || span.offsetMs !== undefined ? "resize" : "move");
+			const next =
+				placementMode === "slip"
+					? patchAudioTrack(doc, trackId, { offsetMs: moved.offsetMs })
+					: placeAudioTrackInDocument(doc, moved, () => createId("audio"), placementMode);
 			if (next === doc) return;
 			await saveDocument(next, { history: true });
 		},
@@ -2443,6 +2671,12 @@ export function useTimeline() {
 		// (`visibleMarkersFor`), so a trim that hides one is undone by the next render
 		// rather than by a write.
 		markers: document?.markers ?? [],
+		shaderEffectRanges,
+		shaderEffects,
+		layoutSegments,
+		addLayoutChange,
+		setLayoutPreset,
+		moveLayoutBoundary,
 		clips: document?.timeline.clips ?? [],
 		assets: document?.assets ?? [],
 		// The timeline marks where the user has ADDED words — text with no audio behind it.
@@ -2522,6 +2756,10 @@ export function useTimeline() {
 		updateSpeedSpan,
 		updateSpeedValue,
 		updateCameraFullscreenSpan,
+		updateShaderEffectSpan,
+		updateShaderEffect,
+		updateShaderEffectLive,
+		commitShaderEffectChange,
 		// T19 — drives the preview video during trim-edge resize.
 		setCurrentTime: useProjectStore((s) => s.setCurrentTime),
 	};

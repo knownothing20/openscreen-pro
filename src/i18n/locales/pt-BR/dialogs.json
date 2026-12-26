@@ -78,28 +78,37 @@
 	"fileDialogs": {
 		"saveGif": "Salvar GIF Exportado",
 		"saveVideo": "Salvar Vídeo Exportado",
-		"selectVideo": "Selecionar Arquivo de Vídeo",
+		"selectVideoOrImage": "Selecionar Vídeo ou Imagem",
 		"selectAudio": "Selecionar arquivo de áudio",
 		"saveProject": "Salvar Projeto OpenScreen",
 		"openProject": "Abrir Projeto OpenScreen",
 		"gifImage": "Imagem GIF",
 		"mp4Video": "Vídeo MP4",
-		"videoFiles": "Arquivos de Vídeo",
+		"videoAndImageFiles": "Vídeos e Imagens",
 		"audioFiles": "Arquivos de áudio",
 		"openscreenProject": "Projeto OpenScreen",
-		"allFiles": "Todos os Arquivos"
+		"allFiles": "Todos os Arquivos",
+		"selectRecordingsFolder": "Selecionar pasta de gravações"
+	},
+	"recording": {
+		"lowDiskSpace": "Espaço em disco insuficiente para iniciar a gravação (apenas {{availableMb}} MB livres). Libere espaço ou escolha outra pasta de gravações e tente novamente.",
+		"folderUnavailable": "Não é possível acessar a pasta de gravações {{path}}. Reconecte a unidade dela ou escolha outra pasta no modo Gravar.",
+		"captureInterrupted": "A captura de tela parou inesperadamente após {{duration}}. A parte gravada até então foi salva.",
+		"captureLost": "A captura de tela parou inesperadamente e nada utilizável foi gravado.",
+		"audioLost": "Não foi possível gravar parte do áudio, então a gravação foi salva sem ele."
+	},
+	"regionUnavailable": "Gravação de região indisponível. A captura da tela inteira foi bloqueada. Verifique o módulo de captura do Windows.",
+	"postRecording": {
+		"edit": "Editar",
+		"message": "Sua gravação foi salva.",
+		"title": "Gravação concluída",
+		"save": "Salvar",
+		"detail": "Arquivo: {{fileName}}\nSalvar: mostrar o arquivo na pasta e ficar pronto para outra gravação\nEditar: abrir o editor para continuar"
 	},
 	"windowRegionName": "Área da janela {{width}}×{{height}}",
+	"windowLayoutChanged": "Window layout changed. Preview and confirm the crop again.",
 	"windowChanged": "Restaure a janela e selecione novamente.",
 	"windowStopped": "Janela minimizada, fechada ou redimensionada. Salvando.",
 	"regionName": "Região {{width}}×{{height}}",
-	"regionInvalid": "Selecione a área novamente em uma única tela.",
-	"regionUnavailable": "Gravação de região indisponível. A captura da tela inteira foi bloqueada. Verifique o módulo de captura do Windows.",
-	"postRecording": {
-		"title": "Gravação concluída",
-		"message": "Sua gravação foi salva.",
-		"detail": "Arquivo: {{fileName}}\nSalvar: mostrar o arquivo na pasta e ficar pronto para outra gravação\nEditar: abrir o editor para continuar",
-		"save": "Salvar",
-		"edit": "Editar"
-	}
+	"regionInvalid": "Selecione a área novamente em uma única tela."
 }

@@ -9,7 +9,8 @@
 //!   1. VAAPI   — the broadest hardware path on Linux (AMD, Intel, and NVIDIA
 //!                through nvidia-vaapi-driver).
 //!   2. Vulkan  — VK_KHR_video_encode_queue. Newer, and on RADV it needs
-//!                `RADV_PERFTEST=video_encode`; see [`prepare_environment`].
+//!                `RADV_PERFTEST=video_encode` / `RADV_EXPERIMENTAL=video_encode`;
+//!                see [`prepare_environment`].
 //!   3. libopenh264 — software. Always available, always last.
 //!
 //! WHY VAAPI IS GUARDED BY A dlsym. The vendored ffmpeg 8.1 calls `vaMapBuffer2`,
@@ -91,6 +92,40 @@ impl Backend {
             Self::Software => ff::AV_PIX_FMT_YUV420P,
         }
     }
+
+    /// The highest QP the encoder's rate control may pick, or `None` to leave
+    /// the codec's own ceiling (51) in place.
+    ///
+    /// THE FIRST KEYFRAME, NOT THE BITRATE. On AMD (VCN through Mesa's VA-API
+    /// driver) the rate control gives the first IDR of a session about eight
+    /// times the average frame budget, whatever the VBV size, its initial
+    /// fullness or the peak rate say — all three were varied and none moved it.
+    /// When the picture needs more than that, the macroblock-level control
+    /// raises QP down the frame to stay inside it: a 866x628 terminal window at
+    /// the default 3.3 Mbit/s came out QP 13 at the top and 51 for the whole
+    /// lower half, unreadable, in a 54 KB frame. The next frames repair it, but
+    /// the editor opens on frame 0, so that is the picture the user sees.
+    /// Later keyframes are fine (95 KB at QP 20-25 in the same file): it is only
+    /// the session's first one that has no history to be budgeted from.
+    ///
+    /// ffmpeg passes `qmax` as `VAEncMiscParameterRateControl::max_qp`, which
+    /// the firmware honours: the same frame comes out QP 13-30, 70 KB, and
+    /// 41 dB PSNR against the source instead of 29, while the first second
+    /// costs the same within 2% because the following P-frames have less to
+    /// repair. QP 30 rarely binds otherwise — about 3% of the macroblocks of a
+    /// real 1080p60 take sat above it, in bursts of change — and where it does
+    /// it buys quality with bitrate (a 1080p segment starved at 3 Mbit/s came
+    /// out at 5.6 instead of 4.2), the right trade for a file the editor
+    /// re-encodes.
+    ///
+    /// VAAPI only, because VAAPI is where it was measured. Vulkan (rung 2) and
+    /// libopenh264 keep their defaults.
+    fn max_qp(self) -> Option<i32> {
+        match self {
+            Self::Vaapi => Some(30),
+            Self::Vulkan | Self::Software => None,
+        }
+    }
 }
 
 /// Order of preference. Public so the probe can be driven from a test or from
@@ -100,20 +135,27 @@ pub const LADDER: [Backend; 3] = [Backend::Vaapi, Backend::Vulkan, Backend::Soft
 /// Must run before anything creates a Vulkan instance — which, in this process,
 /// means before the first `av_hwdevice_ctx_create`.
 ///
-/// Mesa gates RADV's video encode queues behind a perf-test flag; without it
+/// Mesa gates RADV's video encode queues behind a flag; without it
 /// `h264_vulkan` fails with "Device does not support the VK_KHR_video_encode_queue
-/// extension" on hardware that supports it perfectly well. Setting the variable
-/// only affects this process, and drivers that do not know it ignore it. An
-/// existing value is left alone so a developer can experiment.
+/// extension" on hardware that supports it perfectly well.
+///
+/// Mesa 24.1+ renamed `RADV_PERFTEST=video_encode` to `RADV_EXPERIMENTAL=video_encode`,
+/// deprecating the older variable. We populate both so older and newer Mesa versions
+/// both enable the queue. Setting the variables only affects this process, and
+/// drivers that do not know them ignore them. Any existing value is preserved.
 pub fn prepare_environment() {
-    const KEY: &str = "RADV_PERFTEST";
-    match std::env::var(KEY) {
-        Ok(existing) if existing.split(',').any(|flag| flag.trim() == "video_encode") => {}
-        Ok(existing) if !existing.is_empty() => {
-            std::env::set_var(KEY, format!("{existing},video_encode"));
+    fn add_flag(key: &str, flag: &str) {
+        match std::env::var(key) {
+            Ok(existing) if existing.split(',').any(|f| f.trim() == flag) => {}
+            Ok(existing) if !existing.is_empty() => {
+                std::env::set_var(key, format!("{existing},{flag}"));
+            }
+            _ => std::env::set_var(key, flag),
         }
-        _ => std::env::set_var(KEY, "video_encode"),
     }
+
+    add_flag("RADV_PERFTEST", "video_encode");
+    add_flag("RADV_EXPERIMENTAL", "video_encode");
 }
 
 /// True when libva is new enough that libavutil's VA-API code will not abort.
@@ -123,16 +165,181 @@ pub fn prepare_environment() {
 /// against, and what matters is what is loadable here and now.
 fn vaapi_is_safe_to_probe() -> bool {
     // SAFETY: dlopen/dlsym with a literal name; every pointer is checked before
-    // use and the handle is closed on both paths.
+    // use and the handle is closed on both paths. csrc/ffmpeg_accessors.c
+    // provides a vaMapBuffer2 -> vaMapBuffer compatibility bridge for libva < 2.22.
     unsafe {
         let handle = dlopen(c"libva.so.2".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
         if handle.is_null() {
             return false;
         }
         let symbol = dlsym(handle, c"vaMapBuffer2".as_ptr());
+        let fallback = if symbol.is_null() {
+            dlsym(handle, c"vaMapBuffer".as_ptr())
+        } else {
+            symbol
+        };
         dlclose(handle);
-        !symbol.is_null()
+        !fallback.is_null()
     }
+}
+
+/// True when the Vulkan device behind `device` has a queue family that encodes
+/// H.264 — the exact lookup `h264_vulkan` makes in `avcodec_open2` (issue #1340).
+///
+/// WHY ASK BEFORE OPENING. A driver can advertise VK_KHR_video_encode_queue on
+/// a GPU with no H.264 encode queue (RADV on an AMD Carrizo, in the report).
+/// ffmpeg 8.1 then fails with "Encoding of h264 is not supported by this device" and
+/// segfaults while freeing the half-built encoder, so the ladder never reaches
+/// libopenh264. Asking Vulkan first turns that crash into a skipped rung.
+///
+/// Read through Vulkan itself rather than `AVVulkanDeviceContext::qf`, because
+/// that struct needs the Vulkan headers to bind and the build does not have
+/// them. Only its first four pointer-sized fields are read: `alloc`,
+/// `get_proc_addr`, `inst` and `phys_dev`, in that order in the vendored 8.1.
+///
+/// SAFETY: `device` is a live AV_HWDEVICE_TYPE_VULKAN device context.
+unsafe fn vulkan_can_encode_h264(device: *mut ff::AVBufferRef) -> bool {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct DeviceHead {
+        alloc: *const c_void,
+        get_proc_addr: Option<GetInstanceProcAddr>,
+        instance: *mut c_void,
+        physical_device: *mut c_void,
+    }
+    #[repr(C)]
+    struct QueueFamilyVideoProperties {
+        s_type: i32,
+        p_next: *mut c_void,
+        codec_operations: u32,
+    }
+    #[repr(C)]
+    struct QueueFamilyProperties2 {
+        s_type: i32,
+        p_next: *mut c_void,
+        queue_flags: u32,
+        queue_count: u32,
+        timestamp_valid_bits: u32,
+        min_image_transfer_granularity: [u32; 3],
+    }
+    type GetInstanceProcAddr =
+        unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char) -> *const c_void;
+    type GetQueueFamilyProperties2 =
+        unsafe extern "C" fn(*mut c_void, *mut u32, *mut QueueFamilyProperties2);
+
+    const STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2: i32 = 1_000_059_005;
+    const STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR: i32 = 1_000_023_012;
+    const QUEUE_VIDEO_ENCODE_BIT_KHR: u32 = 0x40;
+    const VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR: u32 = 0x0001_0000;
+
+    let context = (*device).data as *const ff::AVHWDeviceContext;
+    let head = (*context).hwctx as *const DeviceHead;
+    let Some(get_proc_addr) = (*head).get_proc_addr else {
+        return false;
+    };
+    let query = get_proc_addr(
+        (*head).instance,
+        c"vkGetPhysicalDeviceQueueFamilyProperties2".as_ptr(),
+    );
+    if query.is_null() {
+        return false;
+    }
+    let query: GetQueueFamilyProperties2 = std::mem::transmute(query);
+
+    let mut count = 0u32;
+    query((*head).physical_device, &mut count, ptr::null_mut());
+    let mut video: Vec<QueueFamilyVideoProperties> = (0..count)
+        .map(|_| QueueFamilyVideoProperties {
+            s_type: STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR,
+            p_next: ptr::null_mut(),
+            codec_operations: 0,
+        })
+        .collect();
+    let mut families: Vec<QueueFamilyProperties2> = video
+        .iter_mut()
+        .map(|video| QueueFamilyProperties2 {
+            s_type: STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2,
+            p_next: (video as *mut QueueFamilyVideoProperties).cast(),
+            queue_flags: 0,
+            queue_count: 0,
+            timestamp_valid_bits: 0,
+            min_image_transfer_granularity: [0; 3],
+        })
+        .collect();
+    query((*head).physical_device, &mut count, families.as_mut_ptr());
+
+    families.iter().zip(&video).take(count as usize).any(|(family, video)| {
+        family.queue_flags & QUEUE_VIDEO_ENCODE_BIT_KHR != 0
+            && video.codec_operations & VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR != 0
+    })
+}
+
+/// True for a Vulkan device whose H.264 encode opens but writes a broken file.
+///
+/// RADV on the Raven family (Raven, Picasso, Raven2: VCN 1.0) advertises an
+/// H.264 encode queue once `video_encode` is enabled, and `h264_vulkan` opens on
+/// it, but the take comes out with blocks of older content stuck in the picture
+/// and few distinct frames (issue #1465, a Ryzen 5 3550H). libopenh264 records
+/// the same screen cleanly, so the ladder must fall through to it.
+///
+/// Mesa names these devices "... (RADV RAVEN)" and "... (RADV RAVEN2)".
+// ponytail: matched by name on one report; widen to other VCN generations only
+// if a take from one shows the same corruption.
+fn vulkan_encode_is_broken_on(device_name: &str) -> bool {
+    device_name.contains("(RADV RAVEN")
+}
+
+/// The `deviceName` of the physical device behind `device`, read the same way
+/// as [`vulkan_can_encode_h264`]: through Vulkan, from the first four fields of
+/// `AVVulkanDeviceContext`. Empty if Vulkan does not expose the query.
+///
+/// SAFETY: `device` is a live AV_HWDEVICE_TYPE_VULKAN device context.
+unsafe fn vulkan_device_name(device: *mut ff::AVBufferRef) -> String {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct DeviceHead {
+        alloc: *const c_void,
+        get_proc_addr: Option<GetInstanceProcAddr>,
+        instance: *mut c_void,
+        physical_device: *mut c_void,
+    }
+    /// `VkPhysicalDeviceProperties`: the fields up to `deviceName`, then room for
+    /// the rest (824 bytes in all on 64-bit), which is not read.
+    #[repr(C, align(8))]
+    struct Properties {
+        api_version: u32,
+        driver_version: u32,
+        vendor_id: u32,
+        device_id: u32,
+        device_type: i32,
+        device_name: [std::ffi::c_char; 256],
+        rest: [u8; 1024],
+    }
+    type GetInstanceProcAddr =
+        unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char) -> *const c_void;
+    type GetProperties = unsafe extern "C" fn(*mut c_void, *mut Properties);
+
+    let context = (*device).data as *const ff::AVHWDeviceContext;
+    let head = (*context).hwctx as *const DeviceHead;
+    let Some(get_proc_addr) = (*head).get_proc_addr else {
+        return String::new();
+    };
+    let query = get_proc_addr((*head).instance, c"vkGetPhysicalDeviceProperties".as_ptr());
+    if query.is_null() {
+        return String::new();
+    }
+    let query: GetProperties = std::mem::transmute(query);
+    let mut properties: Properties = std::mem::zeroed();
+    query((*head).physical_device, &mut properties);
+    // The zeroed tail guarantees a terminator even from a driver that filled all
+    // 256 bytes of the name.
+    let last = properties.device_name.len() - 1;
+    properties.device_name[last] = 0;
+    CStr::from_ptr(properties.device_name.as_ptr())
+        .to_string_lossy()
+        .into_owned()
 }
 
 const RTLD_LAZY: i32 = 1;
@@ -355,6 +562,9 @@ impl VideoEncoder {
             (*codec_ctx).framerate = ff::AVRational { num: params.fps, den: 1 };
             (*codec_ctx).pix_fmt = backend.codec_pixel_format();
             (*codec_ctx).bit_rate = params.bitrate;
+            if let Some(max_qp) = backend.max_qp() {
+                (*codec_ctx).qmax = max_qp;
+            }
             // What the samples are (see `ensure_sws` and the dmabuf VPP), said in
             // the stream so no player has to guess from the frame size (#926).
             (*codec_ctx).color_range = ff::AVCOL_RANGE_MPEG;
@@ -451,6 +661,17 @@ impl VideoEncoder {
                 "av_hwdevice_ctx_create: {}",
                 ff::err_to_string(created)
             ));
+        }
+        if device_type == ff::AV_HWDEVICE_TYPE_VULKAN && !vulkan_can_encode_h264(self.hw_device) {
+            return Err("the Vulkan device has no H.264 encode queue".to_owned());
+        }
+        if device_type == ff::AV_HWDEVICE_TYPE_VULKAN {
+            let name = vulkan_device_name(self.hw_device);
+            if vulkan_encode_is_broken_on(&name) {
+                return Err(format!(
+                    "h264_vulkan corrupts its output on {name} (VCN 1.0, issue #1465)"
+                ));
+            }
         }
 
         self.hw_frames = ff::av_hwframe_ctx_alloc(self.hw_device);
@@ -693,6 +914,7 @@ impl VideoEncoder {
 
     /// [`Self::stage`] then [`Self::encode_staged`], for callers with nothing to
     /// gain from the split.
+    #[cfg(test)]
     pub fn submit(
         &mut self,
         pixels: &[u8],
@@ -820,6 +1042,7 @@ impl VideoEncoder {
     }
 
     /// Threads libswscale actually granted, once a frame has been submitted.
+    #[cfg(test)]
     pub fn sws_threads(&self) -> i64 {
         self.sws_threads
     }
@@ -1159,7 +1382,11 @@ impl Muxer {
 
             let muxer = Self { fmt, tracks: Vec::new(), header_written: false };
 
-            let opened = ff::avio_open(&mut (*fmt).pb, path_c.as_ptr(), ff::AVIO_FLAG_WRITE as i32);
+            let pb = ff::osc_avformat_pb(fmt);
+            if pb.is_null() {
+                return Err("FFmpeg did not expose the output IO context".to_owned());
+            }
+            let opened = ff::avio_open(pb, path_c.as_ptr(), ff::AVIO_FLAG_WRITE as i32);
             if opened < 0 {
                 return Err(format!(
                     "avio_open({}): {}",
@@ -1236,7 +1463,10 @@ impl Muxer {
             // the value it CHOSE, not the value we asked for — using ours
             // produces a file whose duration is wrong by the ratio between them.
             for track in &mut self.tracks {
-                let stream = *(*self.fmt).streams.add(track.index as usize);
+                let stream = ff::osc_avformat_stream(self.fmt, track.index as u32);
+                if stream.is_null() {
+                    return Err(format!("FFmpeg output stream {} disappeared", track.index));
+                }
                 track.stream_time_base = (*stream).time_base;
             }
         }
@@ -1292,8 +1522,9 @@ impl Drop for Muxer {
             if self.header_written {
                 ff::av_write_trailer(self.fmt);
             }
-            if !(*self.fmt).pb.is_null() {
-                ff::avio_closep(&mut (*self.fmt).pb);
+            let pb = ff::osc_avformat_pb(self.fmt);
+            if !pb.is_null() && !(*pb).is_null() {
+                ff::avio_closep(pb);
             }
             ff::avformat_free_context(self.fmt);
             self.fmt = ptr::null_mut();
@@ -1400,6 +1631,34 @@ mod tests {
             })
             .expect("finish");
         assert!(packets > 0, "encoder produced no packets at all");
+    }
+
+    #[test]
+    fn only_vaapi_caps_the_qp_and_the_cap_reaches_the_codec() {
+        // The first VAAPI keyframe of a window take came out QP 51 across its
+        // lower half; `max_qp` is the fix (see its comment). The other rungs
+        // were not measured, so they must keep the codec's own default.
+        assert_eq!(Backend::Vaapi.max_qp(), Some(30));
+        assert_eq!(Backend::Vulkan.max_qp(), None);
+        assert_eq!(Backend::Software.max_qp(), None);
+
+        let params = || VideoParams { width: 320, height: 240, fps: 60, bitrate: 2_000_000 };
+        let software = VideoEncoder::open(params(), Some(Backend::Software), |_, _| {})
+            .expect("libopenh264 must open");
+        // SAFETY: the context is owned by `software`, alive for this read.
+        let software_qmax = unsafe { (*software.codec_context()).qmax };
+        assert_eq!(software_qmax, -1, "libopenh264 must keep its default ceiling");
+
+        // Opportunistic: only a machine with a usable VA-API driver can open it,
+        // which CI cannot. Where it opens, the cap must have survived avcodec_open2.
+        match VideoEncoder::open(params(), Some(Backend::Vaapi), |_, _| {}) {
+            Ok(vaapi) => {
+                // SAFETY: as above.
+                let vaapi_qmax = unsafe { (*vaapi.codec_context()).qmax };
+                assert_eq!(vaapi_qmax, 30, "the VAAPI rate control must be capped");
+            }
+            Err(error) => eprintln!("VAAPI part skipped: {error}"),
+        }
     }
 
     #[test]
@@ -1567,7 +1826,8 @@ mod tests {
             let mut video_frames = 0;
             let mut second_frame_at = 0.0;
             while ff::av_read_frame(input, packet) >= 0 {
-                let stream = *(*input).streams.add((*packet).stream_index as usize);
+                let stream = ff::osc_avformat_stream(input, (*packet).stream_index as u32);
+                assert!(!stream.is_null(), "packet stream index must be valid");
                 if (*(*stream).codecpar).codec_type == ff::AVMEDIA_TYPE_VIDEO {
                     if video_frames == 1 {
                         let base = (*stream).time_base;
@@ -1580,7 +1840,7 @@ mod tests {
             }
             let mut packet = packet;
             ff::av_packet_free(&mut packet);
-            let streams = (*input).nb_streams;
+            let streams = ff::osc_avformat_nb_streams(input);
             ff::avformat_close_input(&mut input);
             (streams, video_frames, second_frame_at)
         };
@@ -1596,15 +1856,37 @@ mod tests {
     }
 
     #[test]
-    fn radv_perftest_is_added_without_clobbering_an_existing_value() {
+    fn vulkan_is_skipped_on_vcn1_radv_only() {
+        assert!(vulkan_encode_is_broken_on("AMD Radeon Vega 8 Graphics (RADV RAVEN)"));
+        assert!(vulkan_encode_is_broken_on("AMD Radeon Vega 3 Graphics (RADV RAVEN2)"));
+        assert!(!vulkan_encode_is_broken_on("AMD Radeon Graphics (RADV RENOIR)"));
+        assert!(!vulkan_encode_is_broken_on("AMD Radeon RX 7600 (RADV NAVI33)"));
+        assert!(!vulkan_encode_is_broken_on("NVIDIA GeForce GTX 1650"));
+        assert!(!vulkan_encode_is_broken_on(""));
+    }
+
+    #[test]
+    fn radv_flags_are_added_without_clobbering_an_existing_value() {
         std::env::set_var("RADV_PERFTEST", "gpl");
+        std::env::set_var("RADV_EXPERIMENTAL", "other");
         prepare_environment();
-        let value = std::env::var("RADV_PERFTEST").unwrap();
-        assert!(value.contains("gpl"), "existing flags must survive: {value}");
-        assert!(value.contains("video_encode"), "{value}");
+        let perftest = std::env::var("RADV_PERFTEST").unwrap();
+        assert!(perftest.contains("gpl"), "existing flags must survive: {perftest}");
+        assert!(perftest.contains("video_encode"), "{perftest}");
+
+        let experimental = std::env::var("RADV_EXPERIMENTAL").unwrap();
+        assert!(
+            experimental.contains("other"),
+            "existing flags must survive: {experimental}"
+        );
+        assert!(experimental.contains("video_encode"), "{experimental}");
+
         // Idempotent: a second call must not append a duplicate.
         prepare_environment();
-        assert_eq!(std::env::var("RADV_PERFTEST").unwrap(), value);
+        assert_eq!(std::env::var("RADV_PERFTEST").unwrap(), perftest);
+        assert_eq!(std::env::var("RADV_EXPERIMENTAL").unwrap(), experimental);
+
         std::env::remove_var("RADV_PERFTEST");
+        std::env::remove_var("RADV_EXPERIMENTAL");
     }
 }

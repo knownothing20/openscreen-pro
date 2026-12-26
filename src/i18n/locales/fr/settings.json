@@ -378,7 +378,12 @@
 		"done": "Terminer",
 		"ratio": "Ratio",
 		"cropVideo": "Recadrer la vidéo",
-		"lockAspectRatio": "Verrouiller le ratio"
+		"lockAspectRatio": "Verrouiller le ratio",
+		"x": "X (px)",
+		"y": "Y (px)",
+		"width": "Largeur (px)",
+		"height": "Hauteur (px)",
+		"position": "Position et taille du recadrage en pixels"
 	},
 	"zoom": {
 		"position": {
@@ -415,6 +420,7 @@
 	},
 	"audio": {
 		"outputGain": "Niveau de sortie",
+		"muteRecording": "Couper le son de l'enregistrement",
 		"help": "Les voix sont automatiquement ramenées à une sonie standard. Ajustez le niveau de sortie à partir de là ; il s’applique à l’identique dans l’aperçu et à l’export.",
 		"reset": "Réinitialiser l’audio",
 		"title": "Audio"
@@ -459,6 +465,9 @@
 		"model3dTip": "Dessine le curseur par défaut comme un objet 3D avec une ombre",
 		"clickImpact": "Impact du clic",
 		"clickImpactTip": "L'écran bouge un peu à chaque clic",
+		"clickSound": "Clics souris",
+		"clickSoundTip": "Chaque clic est audible dans la vidéo",
+		"clickSoundVolume": "Volume des clics",
 		"help": "Rendu du curseur à partir de la télémétrie enregistrée : thème, taille, lissage, flou de mouvement et rebond au clic.",
 		"size": "Taille",
 		"title": "Curseur",

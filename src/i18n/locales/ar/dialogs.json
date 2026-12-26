@@ -78,28 +78,37 @@
 	"fileDialogs": {
 		"saveGif": "حفظ GIF المصدر",
 		"saveVideo": "حفظ الفيديو المصدر",
-		"selectVideo": "حدد ملف فيديو",
+		"selectVideoOrImage": "حدد ملف فيديو أو صورة",
 		"selectAudio": "اختر ملف صوت",
 		"saveProject": "حفظ مشروع OpenScreen",
 		"openProject": "فتح مشروع OpenScreen",
 		"gifImage": "صورة GIF",
 		"mp4Video": "فيديو MP4",
-		"videoFiles": "ملفات فيديو",
+		"videoAndImageFiles": "ملفات الفيديو والصور",
 		"audioFiles": "ملفات الصوت",
 		"openscreenProject": "مشروع OpenScreen",
-		"allFiles": "جميع الملفات"
+		"allFiles": "جميع الملفات",
+		"selectRecordingsFolder": "اختر مجلد التسجيلات"
+	},
+	"recording": {
+		"lowDiskSpace": "لا توجد مساحة تخزين كافية لبدء التسجيل (لا يتوفر سوى {{availableMb}} ميجابايت). حرر بعض المساحة أو اختر مجلد تسجيلات آخر، ثم حاول مرة أخرى.",
+		"folderUnavailable": "تعذّر الوصول إلى مجلد التسجيلات {{path}}. أعد توصيل محرّك الأقراص الخاص به، أو اختر مجلدًا آخر في وضع «تسجيل».",
+		"captureInterrupted": "توقف التقاط الشاشة بشكل غير متوقع بعد {{duration}}. تم حفظ الجزء الذي سُجّل حتى تلك اللحظة.",
+		"captureLost": "توقف التقاط الشاشة بشكل غير متوقع، ولم يُسجَّل أي شيء قابل للاستخدام.",
+		"audioLost": "تعذّر تسجيل جزء من الصوت، لذا حُفظ التسجيل بدونه."
+	},
+	"regionUnavailable": "تسجيل المنطقة غير متاح. تم منع تسجيل الشاشة بأكملها. تحقق من أداة التسجيل في Windows.",
+	"postRecording": {
+		"edit": "تحرير",
+		"message": "تم حفظ التسجيل.",
+		"title": "اكتمل التسجيل",
+		"save": "حفظ",
+		"detail": "الملف: {{fileName}}\nحفظ: إظهار الملف في مجلده والبقاء جاهزًا لتسجيل جديد\nتحرير: فتح المحرر لمتابعة العمل"
 	},
 	"windowRegionName": "منطقة النافذة {{width}}×{{height}}",
+	"windowLayoutChanged": "Window layout changed. Preview and confirm the crop again.",
 	"windowChanged": "استعد النافذة وأعد التحديد.",
 	"windowStopped": "تم تصغير النافذة أو إغلاقها أو تغيير حجمها. جارٍ الحفظ.",
 	"regionName": "منطقة {{width}}×{{height}}",
-	"regionInvalid": "حدّد المنطقة من جديد ضمن شاشة واحدة.",
-	"regionUnavailable": "تسجيل المنطقة غير متاح. تم منع تسجيل الشاشة بأكملها. تحقق من أداة التسجيل في Windows.",
-	"postRecording": {
-		"title": "اكتمل التسجيل",
-		"message": "تم حفظ التسجيل.",
-		"detail": "الملف: {{fileName}}\nحفظ: إظهار الملف في مجلده والبقاء جاهزًا لتسجيل جديد\nتحرير: فتح المحرر لمتابعة العمل",
-		"save": "حفظ",
-		"edit": "تحرير"
-	}
+	"regionInvalid": "حدّد المنطقة من جديد ضمن شاشة واحدة."
 }
